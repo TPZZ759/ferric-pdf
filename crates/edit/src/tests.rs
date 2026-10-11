@@ -2028,3 +2028,34 @@ fn group_move_budget_refusals_keep_the_original_page_selectable() {
         assert_eq!(editable_objects(&doc, 0).unwrap(), objects, "refusal retains a usable inventory");
     }
 }
+
+#[test]
+fn invisible_text_fonts_are_type3_with_unicode_meanings_and_are_reused_by_name() {
+    let mut doc = fixture();
+    let content = b"/OCR BMC\nBT\n3 Tr\n/PCOcr1 1 Tf\n10 0 0 10 50 50 Tm\n<0102> Tj\nET\nEMC\n".to_vec();
+    let fonts = vec![("PCOcr1".to_string(), vec!["Ł".to_string(), "日".to_string()])];
+    stamp_invisible_text(&mut doc, 0, "OCR", content.clone(), &fonts).unwrap();
+    let doc = reopen(&doc);
+    let font_dict = |doc: &Document| {
+        let p = &pdfcraft_model::pages(doc)[0];
+        let res = doc.resolve(p.dict.get(b"Resources").unwrap());
+        doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone()
+    };
+    let all = font_dict(&doc);
+    assert!(all.contains(b"PCHelv") && all.contains(b"F1"), "the page keeps its fonts");
+    let font_ref = all.get(b"PCOcr1").unwrap().clone();
+    let f = doc.resolve(&font_ref).as_dict().unwrap().clone();
+    assert_eq!(f.name(b"Subtype"), Some(&b"Type3"[..]));
+    let map = String::from_utf8_lossy(&stream_bytes(&doc, f.get(b"ToUnicode").unwrap()).unwrap()).into_owned();
+    assert!(map.contains("<01> <0141>") && map.contains("<02> <65E5>"), "{map}");
+    assert!(streams(&doc, 0).iter().any(|s| s.contains("/PCOcr1 1 Tf")));
+    // Stamping again with the same font name reuses the font; nothing is repointed.
+    let mut doc = doc;
+    stamp_invisible_text(&mut doc, 0, "OCR", content.clone(), &fonts).unwrap();
+    assert_eq!(font_dict(&doc).get(b"PCOcr1"), Some(&font_ref));
+    // Empty or oversized glyph lists and missing pages are refused before anything changes.
+    let too_many = vec![("PCOcr2".to_string(), vec!["x".to_string(); 256])];
+    assert!(stamp_invisible_text(&mut doc, 0, "OCR", content.clone(), &too_many).is_err());
+    assert!(stamp_invisible_text(&mut doc, 0, "OCR", content.clone(), &[("PCOcr3".to_string(), Vec::new())]).is_err());
+    assert_eq!(stamp_invisible_text(&mut doc, 9, "OCR", content, &fonts), Err(EditError::NoSuchPage(9)));
+}

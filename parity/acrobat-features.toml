@@ -6436,11 +6436,11 @@ title = "OCR document language selection"
 area = "I"
 tier = "P0"
 milestone = "M10"
-status = "partial"
+status = "shipped"
 commands = ["ocr.recognize"]
 tools = ["ocr_recognize"]
-evidence = ["crates/ui-egui/tests/ocr.rs::recognize_text_dialog_adds_searchable_text"]
-notes = "Language choice exists, but the models read only the Latin alphabet without accents (English)."
+evidence = ["crates/ui-egui/tests/ocr.rs::recognize_text_dialog_adds_searchable_text", "crates/ocr/src/lib.rs::every_language_has_a_model_and_a_unique_code", "crates/ocr/src/lib.rs::text_helvetica_cannot_encode_uses_invisible_fonts_one_em_per_character", "crates/edit/src/tests.rs::invisible_text_fonts_are_type3_with_unicode_meanings_and_are_reused_by_name"]
+notes = "66 languages on PaddleOCR PP-OCR models (pure-Rust rten): one model for Chinese, Japanese and accented Latin; packs for Korean, Cyrillic, East Slavic, Arabic-script, Devanagari, Thai, Tamil, Telugu, Greek. Text layer uses invisible Type 3 fonts with ToUnicode for non-WinAnsi text. Missing: Hebrew, Vietnamese, automatic language detection, mixed-script lines across packs; the Arabic pack drops Western digits."
 
 [[feature]]
 id = "ocr.searchable-image"

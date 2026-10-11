@@ -98,9 +98,9 @@ features total).
 
 | Capability | Acrobat | PdfCraft | Fidelity |
 |---|---|---|---|
-| Searchable image (invisible text layer) | yes | yes (Tr 3 text fitted to word boxes) | good for English |
+| Searchable image (invisible text layer) | yes | yes (Tr 3 text fitted to word boxes; invisible Type 3 fonts with ToUnicode for any script) | good |
 | Editable text and images output | yes | no | none |
-| Languages | dozens (Latin with accents, Cyrillic, Greek, CJK, Arabic, Hebrew, Indic) | Latin without accents only (ocrs models) | **basic** (#744) |
+| Languages | dozens (Latin with accents, Cyrillic, Greek, CJK, Arabic, Hebrew, Indic) | 66: Latin with accents, Chinese, Japanese, Korean, Cyrillic, Greek, Arabic script, Devanagari, Thai, Tamil, Telugu (PP-OCR models). No Hebrew or Vietnamese | **good** (#744) |
 | Deskew, rotation, despeckle, background and halo removal, descreen | yes | no | none |
 | Camera images (edges, perspective, whiteboard, card) | yes | no | none |
 | MRC (adaptive) compression, PDF/A output of scans | yes | no | none |

@@ -1,30 +1,183 @@
 //! pdfcraft-ocr — Scan & OCR ▸ Recognize text (L4).
 //!
-//! Recognition runs the ocrs engine (MIT/Apache-2.0) with its pre-trained models (CC-BY-SA-4.0,
-//! fetched by `cargo xtask models`; see ATTRIBUTION.toml). The caller renders a page to pixels;
-//! [`Ocr::recognize`] finds the words in them, and [`text_layer`] turns words placed in user space
-//! into page content: invisible text (rendering mode 3) over each word, so the page becomes a
-//! searchable image (Acrobat's "Searchable Image (Exact)": the image is left untouched).
+//! Recognition runs PaddleOCR's PP-OCR models (Apache-2.0, fetched by `cargo xtask models`; see
+//! ATTRIBUTION.toml) on the pure-Rust rten engine, which reads their ONNX files directly. The
+//! caller renders a page to pixels; [`Ocr::recognize_language`] finds the lines of text in them
+//! (the detection model), reads each line (the recognition model for the document's language)
+//! and places every word. [`text_layer`] turns words placed in user space into page content:
+//! invisible text (rendering mode 3) over each word, so the page becomes a searchable image
+//! (Acrobat's "Searchable Image (Exact)": the image is left untouched).
 //!
-//! The models read the Latin alphabet (English and other languages written without accents).
+//! One recognition model reads Chinese, Japanese and the Latin alphabet with its accents (French,
+//! German, Polish, Czech, Turkish, …); optional script packs read Korean, Cyrillic, Arabic,
+//! Devanagari, Thai, Tamil, Telugu and Greek ([`Script`]).
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod det;
+mod image;
+mod rec;
+
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub use pdfcraft_fonts::helvetica_width;
 
-/// The model files, as named in ATTRIBUTION.toml.
-pub const DETECTION_MODEL: &str = "text-detection.rten";
-pub const RECOGNITION_MODEL: &str = "text-recognition.rten";
+/// The model files, as named in ATTRIBUTION.toml: text detection, and the recognition model
+/// (with its character list) for Chinese, Japanese and Latin-alphabet languages.
+pub const DETECTION_MODEL: &str = "ppocr-det.onnx";
+pub const RECOGNITION_MODEL: &str = "ppocr-rec.onnx";
+pub const RECOGNITION_DICT: &str = "ppocr-rec.yml";
 
-/// The recognition model's alphabet, as it was trained (ocrs-models' `DEFAULT_ALPHABET`): its
-/// output classes follow this order. The ocrs crate's own copy has an `E` where the training had
-/// `€`, which made a scanned "€250" read as "E250".
-pub const ALPHABET: &str = " 0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~€ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/// The writing systems the recognition models read, one model each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Script {
+    /// Chinese, Japanese and the Latin alphabet (with accents), plus Greek letters in Latin text.
+    Main,
+    Korean,
+    /// Bulgarian, Serbian, Macedonian, Kazakh, Kyrgyz, Mongolian, Tajik and other Cyrillic
+    /// alphabets.
+    Cyrillic,
+    /// Russian, Ukrainian and Belarusian.
+    EastSlavic,
+    /// Arabic, Persian, Urdu, Pashto, Uyghur (read right to left).
+    Arabic,
+    Devanagari,
+    Thai,
+    Tamil,
+    Telugu,
+    Greek,
+}
 
-/// The languages the models read (ISO 639-1); all use the Latin alphabet without accents.
-pub const LANGUAGES: &[(&str, &str)] = &[("en", "English")];
+impl Script {
+    pub const ALL: [Script; 10] = [
+        Script::Main,
+        Script::Korean,
+        Script::Cyrillic,
+        Script::EastSlavic,
+        Script::Arabic,
+        Script::Devanagari,
+        Script::Thai,
+        Script::Tamil,
+        Script::Telugu,
+        Script::Greek,
+    ];
+
+    /// The model's file name without extension: `<stem>.onnx` and its `<stem>.yml`.
+    pub fn stem(self) -> &'static str {
+        match self {
+            Script::Main => "ppocr-rec",
+            Script::Korean => "ppocr-rec-korean",
+            Script::Cyrillic => "ppocr-rec-cyrillic",
+            Script::EastSlavic => "ppocr-rec-eslav",
+            Script::Arabic => "ppocr-rec-arabic",
+            Script::Devanagari => "ppocr-rec-devanagari",
+            Script::Thai => "ppocr-rec-thai",
+            Script::Tamil => "ppocr-rec-tamil",
+            Script::Telugu => "ppocr-rec-telugu",
+            Script::Greek => "ppocr-rec-greek",
+        }
+    }
+
+    /// Whether lines are read right to left.
+    pub fn rtl(self) -> bool {
+        self == Script::Arabic
+    }
+}
+
+/// The document languages recognition reads (ISO 639-1, or BCP 47 where a script or region
+/// matters), with their English names: English (the default) first, then alphabetically.
+pub const LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("af", "Afrikaans"),
+    ("sq", "Albanian"),
+    ("ar", "Arabic"),
+    ("eu", "Basque"),
+    ("be", "Belarusian"),
+    ("bs", "Bosnian"),
+    ("bg", "Bulgarian"),
+    ("ca", "Catalan"),
+    ("zh-Hans", "Chinese (Simplified)"),
+    ("zh-Hant", "Chinese (Traditional)"),
+    ("hr", "Croatian"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
+    ("nl", "Dutch"),
+    ("eo", "Esperanto"),
+    ("et", "Estonian"),
+    ("fil", "Filipino"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("gl", "Galician"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("is", "Icelandic"),
+    ("id", "Indonesian"),
+    ("ga", "Irish"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("kk", "Kazakh"),
+    ("ko", "Korean"),
+    ("ky", "Kyrgyz"),
+    ("la", "Latin"),
+    ("lv", "Latvian"),
+    ("lt", "Lithuanian"),
+    ("mk", "Macedonian"),
+    ("ms", "Malay"),
+    ("mt", "Maltese"),
+    ("mr", "Marathi"),
+    ("mn", "Mongolian"),
+    ("ne", "Nepali"),
+    ("nb", "Norwegian"),
+    ("ps", "Pashto"),
+    ("fa", "Persian"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("sa", "Sanskrit"),
+    ("sr", "Serbian (Cyrillic)"),
+    ("sr-Latn", "Serbian (Latin)"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("es", "Spanish"),
+    ("sw", "Swahili"),
+    ("sv", "Swedish"),
+    ("tg", "Tajik"),
+    ("ta", "Tamil"),
+    ("te", "Telugu"),
+    ("th", "Thai"),
+    ("tr", "Turkish"),
+    ("uk", "Ukrainian"),
+    ("ur", "Urdu"),
+    ("ug", "Uyghur"),
+    ("cy", "Welsh"),
+];
+
+/// The model that reads `language` (a code from [`LANGUAGES`]).
+pub fn script(language: &str) -> Option<Script> {
+    Some(match language {
+        "ko" => Script::Korean,
+        "ru" | "uk" | "be" => Script::EastSlavic,
+        "bg" | "sr" | "mk" | "kk" | "ky" | "mn" | "tg" => Script::Cyrillic,
+        "ar" | "fa" | "ur" | "ps" | "ug" => Script::Arabic,
+        "hi" | "mr" | "ne" | "sa" => Script::Devanagari,
+        "th" => Script::Thai,
+        "ta" => Script::Tamil,
+        "te" => Script::Telugu,
+        "el" => Script::Greek,
+        l if LANGUAGES.iter().any(|x| x.0 == l) => Script::Main,
+        _ => return None,
+    })
+}
+
+/// The English name of `language`.
+pub fn language_name(language: &str) -> &str {
+    LANGUAGES.iter().find(|l| l.0 == language).map_or(language, |l| l.1)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum OcrError {
@@ -32,6 +185,11 @@ pub enum OcrError {
     /// `cargo xtask models`). The UI catalogs key this exact text.
     #[error("the text recognition models are not installed (reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them)")]
     NoModels,
+    /// A script pack that isn't installed.
+    #[error("the text recognition model for {0} is not installed (reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds it)")]
+    NoLanguageModel(String),
+    #[error("text recognition doesn't read {0:?}")]
+    UnknownLanguage(String),
     #[error("loading {0}: {1}")]
     Load(String, String),
     #[error("text recognition failed: {0}")]
@@ -40,18 +198,32 @@ pub enum OcrError {
     EmptyImage,
 }
 
-/// Where the two model files are.
+/// Where the model files are.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Models {
+    pub dir: PathBuf,
     pub detection: PathBuf,
     pub recognition: PathBuf,
 }
 
 impl Models {
-    /// The models in `dir`, if both files are there.
+    /// The models in `dir`, if detection and the main recognition model (with its character
+    /// list) are there. Script packs are optional.
     pub fn in_dir(dir: &Path) -> Option<Models> {
-        let m = Models { detection: dir.join(DETECTION_MODEL), recognition: dir.join(RECOGNITION_MODEL) };
-        (m.detection.is_file() && m.recognition.is_file()).then_some(m)
+        let m = Models { dir: dir.to_path_buf(), detection: dir.join(DETECTION_MODEL), recognition: dir.join(RECOGNITION_MODEL) };
+        (m.detection.is_file() && m.recognition.is_file() && dir.join(RECOGNITION_DICT).is_file()).then_some(m)
+    }
+
+    /// The recognition model and character list for `script`, if installed.
+    pub fn recognizer(&self, script: Script) -> Option<(PathBuf, PathBuf)> {
+        let onnx = self.dir.join(format!("{}.onnx", script.stem()));
+        let yml = self.dir.join(format!("{}.yml", script.stem()));
+        (onnx.is_file() && yml.is_file()).then_some((onnx, yml))
+    }
+
+    /// The languages whose recognition model is installed.
+    pub fn languages(&self) -> Vec<&'static str> {
+        LANGUAGES.iter().filter(|(code, _)| script(code).is_some_and(|s| self.recognizer(s).is_some())).map(|l| l.0).collect()
     }
 
     /// Look for the models: `$PDFCRAFT_MODELS`, then where the release packages install them
@@ -101,24 +273,95 @@ impl Line {
     pub fn text(&self) -> String {
         self.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
     }
+
+    /// The box around all the words.
+    fn bounds(&self) -> [f32; 4] {
+        self.words.iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |a, w| {
+            [a[0].min(w.rect[0]), a[1].min(w.rect[1]), a[2].max(w.rect[2]), a[3].max(w.rect[3])]
+        })
+    }
 }
 
-/// A loaded recogniser. Loading takes a moment; keep one and reuse it.
+/// The page's skew, as the slope of its text lines (median over lines of several words, within
+/// ±0.2: about 11°). A scan fed in a little crooked has every line sloping the same way.
+fn skew(lines: &[Line]) -> f32 {
+    let centre = |w: &Word| ((w.rect[0] + w.rect[2]) / 2.0, (w.rect[1] + w.rect[3]) / 2.0);
+    let mut slopes: Vec<f32> = lines
+        .iter()
+        .filter_map(|l| {
+            let first = l.words.iter().min_by(|a, b| a.rect[0].total_cmp(&b.rect[0]))?;
+            let last = l.words.iter().max_by(|a, b| a.rect[2].total_cmp(&b.rect[2]))?;
+            let ((x0, y0), (x1, y1)) = (centre(first), centre(last));
+            let h = l.bounds()[3] - l.bounds()[1];
+            (x1 - x0 > 4.0 * h.max(1.0)).then(|| (y1 - y0) / (x1 - x0))
+        })
+        .filter(|s| s.is_finite())
+        .collect();
+    slopes.sort_by(f32::total_cmp);
+    slopes.get(slopes.len() / 2).copied().unwrap_or(0.0).clamp(-0.2, 0.2)
+}
+
+/// Put lines in reading order: top to bottom, and lines side by side on the page (at the same
+/// height, within half a line) left to right, or right to left. Positions are measured along and
+/// across the page's text direction ([`skew`]), so a crooked scan reads in the same order.
+fn reading_order(mut lines: Vec<Line>, rtl: bool) -> Vec<Line> {
+    lines.retain(|l| !l.words.is_empty());
+    let slope = skew(&lines);
+    let norm = (1.0 + slope * slope).sqrt();
+    /// A line's centre along the lines and down the page, and its height, deskewed.
+    struct Place {
+        along: f32,
+        down: f32,
+        height: f32,
+    }
+    let place = |l: &Line| {
+        let b = l.bounds();
+        let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+        let height = l.words.iter().map(|w| w.rect[3] - w.rect[1]).fold(0f32, f32::max) / norm;
+        Place { along: (cx + cy * slope) / norm, down: (cy - cx * slope) / norm, height }
+    };
+    let mut placed: Vec<(Place, Line)> = lines.into_iter().map(|l| (place(&l), l)).collect();
+    placed.sort_by(|a, b| a.0.down.total_cmp(&b.0.down));
+    let mut rows: Vec<Vec<(Place, Line)>> = Vec::new();
+    for item in placed {
+        let joins = rows.last().and_then(|row| row.first()).is_some_and(|(f, _)| (item.0.down - f.down).abs() <= 0.5 * f.height.min(item.0.height));
+        match rows.last_mut() {
+            Some(row) if joins => row.push(item),
+            _ => rows.push(vec![item]),
+        }
+    }
+    rows.into_iter()
+        .flat_map(|mut row| {
+            row.sort_by(|a, b| if rtl { b.0.along.total_cmp(&a.0.along) } else { a.0.along.total_cmp(&b.0.along) });
+            row.into_iter().map(|(_, l)| l)
+        })
+        .collect()
+}
+
+/// A loaded recogniser. Loading takes a moment; keep one and reuse it. Script packs load the
+/// first time a document in their language is read.
 pub struct Ocr {
-    engine: ocrs::OcrEngine,
+    models: Models,
+    detector: det::Detector,
+    main: Arc<rec::Recognizer>,
+    packs: Mutex<HashMap<Script, Arc<rec::Recognizer>>>,
+}
+
+fn load_model(p: &Path) -> Result<rten::Model, OcrError> {
+    rten::Model::load_file(p).map_err(|e| OcrError::Load(p.display().to_string(), e.to_string()))
+}
+
+fn load_recognizer(onnx: &Path, yml: &Path, script: Script) -> Result<rec::Recognizer, OcrError> {
+    let text = std::fs::read_to_string(yml).map_err(|e| OcrError::Load(yml.display().to_string(), e.to_string()))?;
+    let dict = rec::parse_dict(&text).map_err(|e| OcrError::Load(yml.display().to_string(), e))?;
+    Ok(rec::Recognizer::new(load_model(onnx)?, dict, script.rtl()))
 }
 
 impl Ocr {
     pub fn load(models: &Models) -> Result<Ocr, OcrError> {
-        let load = |p: &Path| rten::Model::load_file(p).map_err(|e| OcrError::Load(p.display().to_string(), e.to_string()));
-        let params = ocrs::OcrEngineParams {
-            detection_model: Some(load(&models.detection)?),
-            recognition_model: Some(load(&models.recognition)?),
-            alphabet: Some(ALPHABET.into()),
-            ..Default::default()
-        };
-        let engine = ocrs::OcrEngine::new(params).map_err(|e| OcrError::Load("ocr engine".into(), e.to_string()))?;
-        Ok(Ocr { engine })
+        let detector = det::Detector::new(load_model(&models.detection)?);
+        let main = load_recognizer(&models.recognition, &models.dir.join(RECOGNITION_DICT), Script::Main)?;
+        Ok(Ocr { models: models.clone(), detector, main: Arc::new(main), packs: Mutex::new(HashMap::new()) })
     }
 
     /// Load the models found by [`Models::find`].
@@ -126,39 +369,40 @@ impl Ocr {
         Self::load(&Models::find().ok_or(OcrError::NoModels)?)
     }
 
-    /// Recognise the text in an RGBA (or RGB, or grey) image, `width` × `height` pixels.
-    pub fn recognize(&self, pixels: &[u8], width: u32, height: u32) -> Result<Vec<Line>, OcrError> {
-        if width == 0 || height == 0 || pixels.is_empty() {
-            return Err(OcrError::EmptyImage);
+    pub fn models(&self) -> &Models {
+        &self.models
+    }
+
+    fn recognizer(&self, script: Script) -> Result<Arc<rec::Recognizer>, OcrError> {
+        if script == Script::Main {
+            return Ok(self.main.clone());
         }
-        // ocrs wants 1 or 3 channels.
-        let rgb: std::borrow::Cow<[u8]> = if pixels.len() == (width * height * 4) as usize {
-            pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>().into()
-        } else {
-            pixels.into()
-        };
-        let err = |e: &dyn std::fmt::Display| OcrError::Recognize(e.to_string());
-        let source = ocrs::ImageSource::from_bytes(&rgb, (width, height)).map_err(|e| err(&e))?;
-        let input = self.engine.prepare_input(source).map_err(|e| err(&e))?;
-        let found = self.engine.detect_words(&input).map_err(|e| err(&e))?;
-        let lines = self.engine.find_text_lines(&input, &found);
-        let read = self.engine.recognize_text(&input, &lines).map_err(|e| err(&e))?;
-        use ocrs::TextItem;
-        Ok(read
-            .into_iter()
-            .flatten()
-            .map(|line| Line {
-                words: line
-                    .words()
-                    .map(|w| {
-                        let r = w.bounding_rect();
-                        Word { text: w.to_string(), rect: [r.left() as f32, r.top() as f32, r.right() as f32, r.bottom() as f32] }
-                    })
-                    .filter(|w| !w.text.trim().is_empty())
-                    .collect(),
-            })
-            .filter(|l| !l.words.is_empty())
-            .collect())
+        let mut packs = self.packs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = packs.get(&script) {
+            return Ok(r.clone());
+        }
+        let name = LANGUAGES.iter().find(|(c, _)| self::script(c) == Some(script)).map_or("this language", |l| l.1);
+        let (onnx, yml) = self.models.recognizer(script).ok_or_else(|| OcrError::NoLanguageModel(name.to_string()))?;
+        let r = Arc::new(load_recognizer(&onnx, &yml, script)?);
+        packs.insert(script, r.clone());
+        Ok(r)
+    }
+
+    /// Recognise the text in an RGBA (or RGB, or grey) image, `width` × `height` pixels, as
+    /// English (or any language the main model reads).
+    pub fn recognize(&self, pixels: &[u8], width: u32, height: u32) -> Result<Vec<Line>, OcrError> {
+        self.recognize_language(pixels, width, height, "en")
+    }
+
+    /// Recognise the text in an image whose text is in `language` (a code from [`LANGUAGES`]).
+    pub fn recognize_language(&self, pixels: &[u8], width: u32, height: u32, language: &str) -> Result<Vec<Line>, OcrError> {
+        let script = script(language).ok_or_else(|| OcrError::UnknownLanguage(language.into()))?;
+        let recognizer = self.recognizer(script)?;
+        let img = image::Rgb::new(pixels, width, height).ok_or(OcrError::EmptyImage)?;
+        let boxes = self.detector.detect(&img).map_err(OcrError::Recognize)?;
+        let read = recognizer.recognize(&img, &boxes).map_err(OcrError::Recognize)?;
+        let lines = read.into_iter().flatten().map(|words| Line { words }).collect();
+        Ok(reading_order(lines, script.rtl()))
     }
 }
 
@@ -184,9 +428,13 @@ impl PlacedWord {
     }
 }
 
-/// Helvetica's ascender and descender (em fractions): a word box spans about this much.
+/// Helvetica's ascender and descender (em fractions): a word box spans about this much. The
+/// invisible fonts use the same proportions, so highlights look the same in either.
 const BOX_EM: f64 = 0.93;
 const DESCENT: f64 = 0.21;
+
+/// Glyphs in one invisible font (one-byte codes, 0 unused).
+const GLYPHS_PER_FONT: usize = 255;
 
 fn num(v: f64) -> String {
     let s = format!("{:.4}", if v.abs() < 1e-9 { 0.0 } else { v });
@@ -194,30 +442,175 @@ fn num(v: f64) -> String {
     if s == "-0" { "0".into() } else { s.into() }
 }
 
-/// Page content that writes `words` as invisible text in `/PCHelv` (standard Helvetica,
-/// WinAnsiEncoding), each word stretched to its box so selection and search highlight the
-/// right place. Marked content `/OCR` so it can be told apart from the page's own text.
-pub fn text_layer(words: &[PlacedWord]) -> Vec<u8> {
-    let mut out = b"/OCR BMC\nBT\n3 Tr\n/PCHelv 1 Tf\n".to_vec();
-    for w in words {
-        let width = helvetica_width(&w.text, 1.0);
+/// A font that draws nothing, for recognised text Helvetica can't encode: code `k` (1-based)
+/// stands for `glyphs[k - 1]` (its ToUnicode meaning), every glyph one em wide. Written by
+/// `pdfcraft_edit::stamp_invisible_text` as a Type 3 font with empty glyph procedures.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvisibleFont {
+    pub name: String,
+    pub glyphs: Vec<String>,
+}
+
+/// The invisible text over a page: its content and the fonts it names besides `/PCHelv`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct TextLayer {
+    pub content: Vec<u8>,
+    pub fonts: Vec<InvisibleFont>,
+}
+
+/// A font name that is the same exactly when the glyph list is (FNV-1a over it), so a layer
+/// added again to the same page never repoints an older layer's codes.
+fn font_name(glyphs: &[String]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for g in glyphs {
+        for b in g.bytes().chain([0u8]) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("PCOcr{h:016x}")
+}
+
+/// Whether `c` belongs to a right-to-left script (Hebrew, Arabic and their presentation forms).
+fn is_rtl(c: char) -> bool {
+    matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
+fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+fn add(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] + b[0], a[1] + b[1]]
+}
+
+/// The space between word `a` and the word after it, `b`, when they are on the same line: where
+/// it starts on the baseline and how wide it is. `b` may follow `a` to the right, or to the left
+/// in a right-to-left line.
+fn gap_between(a: &PlacedWord, b: &PlacedWord) -> Option<([f64; 2], f64)> {
+    let (la, lb) = (a.across[0].hypot(a.across[1]), b.across[0].hypot(b.across[1]));
+    let (ha, hb) = (a.up[0].hypot(a.up[1]), b.up[0].hypot(b.up[1]));
+    if la <= 0.0 || lb <= 0.0 || ha <= 0.0 || !(0.5..=2.0).contains(&(hb / ha)) {
+        return None;
+    }
+    let u = [a.across[0] / la, a.across[1] / la];
+    if (b.across[0] * u[0] + b.across[1] * u[1]) / lb < 0.95 {
+        return None;
+    }
+    let em = ha / BOX_EM;
+    let along = |d: [f64; 2]| d[0] * u[0] + d[1] * u[1];
+    let across = |d: [f64; 2]| d[1] * u[0] - d[0] * u[1];
+    let near = |d: [f64; 2]| (-0.3 * em..=2.0 * em).contains(&along(d)) && across(d).abs() <= 0.5 * em;
+    let (a_end, b_end) = (add(a.origin, a.across), add(b.origin, b.across));
+    let (start, d) = if near(sub(b.origin, a_end)) {
+        (a_end, sub(b.origin, a_end))
+    } else if near(sub(a.origin, b_end)) {
+        (b_end, sub(a.origin, b_end))
+    } else {
+        return None;
+    };
+    Some((start, along(d).max(0.05 * em)))
+}
+
+/// Page content that writes `words` (in reading order) as invisible text, each word stretched
+/// to its box so selection and search highlight the right place. Words standard Helvetica
+/// (WinAnsiEncoding) can encode use `/PCHelv`; others use invisible fonts that can stand for any
+/// character. Those carry an explicit space to the next word on their line (text extraction
+/// doesn't guess spaces between Korean, Indic or Arabic words), and right-to-left words are
+/// written in visual order, as PDF writers store shaped right-to-left text. Marked content `/OCR`
+/// so it can be told apart from the page's own text.
+pub fn text_layer(words: &[PlacedWord]) -> TextLayer {
+    let invisible: Vec<bool> = words.iter().map(|w| pdfcraft_fonts::first_non_win_ansi(&w.text).is_some()).collect();
+    let spaces: Vec<Option<([f64; 2], f64)>> = (0..words.len())
+        .map(|i| {
+            let (a, b) = (words.get(i)?, words.get(i + 1)?);
+            let either = invisible.get(i).copied().unwrap_or(false) || invisible.get(i + 1).copied().unwrap_or(false);
+            if either { gap_between(a, b) } else { None }
+        })
+        .collect();
+    // Every character of the words Helvetica can't encode gets a code in an invisible font, in
+    // order of first use (the space too, when one is written).
+    let mut chars: Vec<char> = Vec::new();
+    let mut index: HashMap<char, usize> = HashMap::new();
+    let used = words.iter().zip(&invisible).filter(|(_, inv)| **inv).flat_map(|(w, _)| w.text.chars());
+    for c in used.chain(spaces.iter().any(Option::is_some).then_some(' ')) {
+        index.entry(c).or_insert_with(|| {
+            chars.push(c);
+            chars.len() - 1
+        });
+    }
+    let fonts: Vec<InvisibleFont> = chars
+        .chunks(GLYPHS_PER_FONT)
+        .map(|chunk| {
+            let glyphs: Vec<String> = chunk.iter().map(|c| c.to_string()).collect();
+            InvisibleFont { name: font_name(&glyphs), glyphs }
+        })
+        .collect();
+
+    let mut out = b"/OCR BMC\nBT\n3 Tr\n".to_vec();
+    let mut current: Option<String> = None;
+    let mut select = |out: &mut Vec<u8>, name: &str| {
+        if current.as_deref() != Some(name) {
+            out.extend_from_slice(format!("/{name} 1 Tf\n").as_bytes());
+            current = Some(name.to_string());
+        }
+    };
+    // Characters in invisible fonts, one hex string per run in the same font; the text position
+    // carries on across a font change.
+    let show = |out: &mut Vec<u8>, text: &str, select: &mut dyn FnMut(&mut Vec<u8>, &str)| {
+        let mut run: Option<(usize, String)> = None;
+        let mut flush = |out: &mut Vec<u8>, run: &mut Option<(usize, String)>| {
+            if let Some((f, hex)) = run.take()
+                && let Some(font) = fonts.get(f)
+            {
+                select(out, &font.name);
+                out.extend_from_slice(format!("<{hex}> Tj\n").as_bytes());
+            }
+        };
+        for c in text.chars() {
+            let Some(&i) = index.get(&c) else { continue };
+            let (f, code) = (i / GLYPHS_PER_FONT, i % GLYPHS_PER_FONT + 1);
+            if run.as_ref().is_some_and(|(rf, _)| *rf != f) {
+                flush(out, &mut run);
+            }
+            run.get_or_insert_with(|| (f, String::new())).1.push_str(&format!("{code:02X}"));
+        }
+        flush(out, &mut run);
+    };
+    let matrix = |across: [f64; 2], width: f64, up: [f64; 2], origin: [f64; 2]| {
+        // The em square: its height spans the box; its width is stretched to fit the text.
+        let em = [up[0] / BOX_EM, up[1] / BOX_EM];
+        let o = [origin[0] + em[0] * DESCENT, origin[1] + em[1] * DESCENT];
+        let m = [across[0] / width, across[1] / width, em[0], em[1], o[0], o[1]];
+        m.iter().map(|v| num(*v)).collect::<Vec<_>>().join(" ")
+    };
+    for (i, w) in words.iter().enumerate() {
+        let inv = invisible.get(i).copied().unwrap_or(false);
+        let width = if inv { w.text.chars().count() as f64 } else { helvetica_width(&w.text, 1.0) };
         let height = w.up[0].hypot(w.up[1]);
         if width <= 0.0 || height <= 0.0 {
             continue;
         }
-        // The em square: its height spans the box; its width is stretched to fit the word.
-        let em = [w.up[0] / BOX_EM, w.up[1] / BOX_EM];
-        let ax = [w.across[0] / width, w.across[1] / width];
-        let o = [w.origin[0] + em[0] * DESCENT, w.origin[1] + em[1] * DESCENT];
-        let m = [ax[0], ax[1], em[0], em[1], o[0], o[1]];
-        let nums: Vec<String> = m.iter().map(|v| num(*v)).collect();
-        out.extend_from_slice(nums.join(" ").as_bytes());
-        out.extend_from_slice(b" Tm ");
-        out.extend(pdfcraft_fonts::literal(&pdfcraft_fonts::win_ansi(&w.text)));
-        out.extend_from_slice(b" Tj\n");
+        let m = matrix(w.across, width, w.up, w.origin);
+        if inv {
+            out.extend_from_slice(format!("{m} Tm\n").as_bytes());
+            let text = if w.text.chars().any(is_rtl) { rec::visual_to_logical(&w.text) } else { w.text.clone() };
+            show(&mut out, &text, &mut select);
+        } else {
+            select(&mut out, "PCHelv");
+            out.extend_from_slice(format!("{m} Tm ").as_bytes());
+            out.extend(pdfcraft_fonts::literal(&pdfcraft_fonts::win_ansi(&w.text)));
+            out.extend_from_slice(b" Tj\n");
+        }
+        if let Some(Some((start, gap))) = spaces.get(i) {
+            let len = w.across[0].hypot(w.across[1]).max(1e-9);
+            let u = [w.across[0] / len * gap, w.across[1] / len * gap];
+            out.extend_from_slice(format!("{} Tm\n", matrix(u, 1.0, w.up, *start)).as_bytes());
+            show(&mut out, " ", &mut select);
+        }
     }
     out.extend_from_slice(b"ET\nEMC\n");
-    out
+    TextLayer { content: out, fonts }
 }
 
 #[cfg(test)]
@@ -237,11 +630,69 @@ mod tests {
     #[test]
     fn text_layer_is_invisible_text_fitted_to_each_box() {
         let w = PlacedWord { text: "Hi".into(), origin: [10.0, 20.0], across: [30.0, 0.0], up: [0.0, 9.3] };
-        let s = String::from_utf8(text_layer(&[w])).unwrap();
+        let layer = text_layer(&[w]);
+        let s = String::from_utf8(layer.content).unwrap();
         assert!(s.contains("3 Tr") && s.contains("/PCHelv 1 Tf"), "{s}");
         let width = helvetica_width("Hi", 1.0);
         assert!(s.contains(&format!("{} 0 0 10 10 22.1 Tm (Hi) Tj", num(30.0 / width))), "{s}");
         assert!(s.starts_with("/OCR BMC") && s.ends_with("EMC\n"));
+        assert!(layer.fonts.is_empty(), "Latin text needs only Helvetica");
+    }
+
+    #[test]
+    fn text_helvetica_cannot_encode_uses_invisible_fonts_one_em_per_character() {
+        let at = |text: &str| PlacedWord { text: text.into(), origin: [0.0, 0.0], across: [30.0, 0.0], up: [0.0, 9.3] };
+        let layer = text_layer(&[at("Café"), at("Łódź"), at("日本語")]);
+        // Helvetica text is WinAnsi bytes, not UTF-8.
+        let s = String::from_utf8_lossy(&layer.content).into_owned();
+        assert_eq!(layer.fonts.len(), 1);
+        let f = &layer.fonts[0];
+        assert_eq!(f.glyphs.concat(), "Łódź日本語");
+        // Café is WinAnsi; Łódź is four codes in one run, stretched over its box: 30 / 4 per em.
+        assert!(s.contains("/PCHelv 1 Tf\n") && s.contains("(Caf"), "{s}");
+        assert!(s.contains(&format!("/{} 1 Tf\n<01020304> Tj", f.name)), "{s}");
+        assert!(s.contains("7.5 0 0 10 0 2.1 Tm"), "{s}");
+        assert!(s.contains("<050607> Tj"), "{s}");
+        // Back to Helvetica only when needed: one switch each way.
+        assert_eq!(s.matches(" 1 Tf").count(), 2, "{s}");
+    }
+
+    #[test]
+    fn invisible_words_on_one_line_get_a_space_between_them_and_rtl_is_stored_visually() {
+        let at = |text: &str, x: f64, y: f64| PlacedWord { text: text.into(), origin: [x, y], across: [30.0, 0.0], up: [0.0, 9.3] };
+        // Two Korean words 5 apart on a line, then one on the next line.
+        let layer = text_layer(&[at("한국", 0.0, 100.0), at("어", 35.0, 100.0), at("다음", 0.0, 80.0)]);
+        let s = String::from_utf8(layer.content.clone()).unwrap();
+        assert_eq!(layer.fonts[0].glyphs.concat(), "한국어다음 ");
+        // The space spans the gap (5 wide) from the end of the first word, and only there.
+        assert!(s.contains("5 0 0 10 30 102.1 Tm\n<06> Tj"), "{s}");
+        assert_eq!(s.matches("<06> Tj").count(), 1, "{s}");
+        // A right-to-left word: stored in visual order (as read on the page, left to right).
+        let layer = text_layer(&[at("فاتورة", 0.0, 0.0)]);
+        let s = String::from_utf8(layer.content).unwrap();
+        assert_eq!(layer.fonts[0].glyphs.concat(), "فاتورة");
+        assert!(s.contains("<060504030201> Tj"), "{s}");
+        // Right-to-left reading order: the next word lies to the left.
+        let rtl = [at("ب", 40.0, 0.0), at("ا", 0.0, 0.0)];
+        assert_eq!(gap_between(&rtl[0], &rtl[1]).map(|(o, g)| (o, (g * 1e6).round() / 1e6)), Some(([30.0, 0.0], 10.0)));
+        // Latin neighbours keep relying on text extraction's own gap detection.
+        let layer = text_layer(&[at("Hello", 0.0, 0.0), at("World", 35.0, 0.0)]);
+        assert!(layer.fonts.is_empty());
+    }
+
+    #[test]
+    fn many_different_characters_spread_over_several_fonts() {
+        let text: String = (0..600u32).filter_map(|i| char::from_u32(0x4E00 + i)).collect();
+        let w = PlacedWord { text, origin: [0.0, 0.0], across: [600.0, 0.0], up: [0.0, 9.3] };
+        let layer = text_layer(&[w]);
+        assert_eq!(layer.fonts.iter().map(|f| f.glyphs.len()).collect::<Vec<_>>(), [255, 255, 90]);
+        let s = String::from_utf8(layer.content).unwrap();
+        for f in &layer.fonts {
+            assert!(s.contains(&format!("/{} 1 Tf", f.name)));
+        }
+        // Distinct glyph lists, distinct names.
+        assert_ne!(layer.fonts[0].name, layer.fonts[1].name);
+        assert_eq!(font_name(&layer.fonts[0].glyphs), layer.fonts[0].name);
     }
 
     #[test]
@@ -251,6 +702,63 @@ mod tests {
         let w = PlacedWord::place(&Word { text: "Up".into(), rect: [0.0, 0.0, 50.0, 10.0] }, to_user);
         assert_eq!(w.across, [0.0, 50.0]);
         assert_eq!(w.up, [-10.0, 0.0]);
+    }
+
+    #[test]
+    fn every_language_has_a_model_and_a_unique_code() {
+        for (code, name) in LANGUAGES {
+            assert!(script(code).is_some(), "{code} {name}");
+        }
+        let mut codes: Vec<&str> = LANGUAGES.iter().map(|l| l.0).collect();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), LANGUAGES.len());
+        assert_eq!(LANGUAGES[0].0, "en", "the default comes first");
+        assert!(LANGUAGES[1..].windows(2).all(|w| w[0].1 < w[1].1), "then alphabetical by name");
+        assert_eq!(script("en"), Some(Script::Main));
+        assert_eq!(script("ja"), Some(Script::Main));
+        assert_eq!(script("uk"), Some(Script::EastSlavic));
+        assert_eq!(script("fa"), Some(Script::Arabic));
+        assert_eq!(script("xx"), None);
+        assert_eq!(language_name("de"), "German");
+        // Every pack is reachable from some language.
+        for s in Script::ALL {
+            assert!(LANGUAGES.iter().any(|(c, _)| script(c) == Some(s)), "{s:?}");
+        }
+    }
+
+    fn line(words: &[(&str, [f32; 4])]) -> Line {
+        Line { words: words.iter().map(|(t, r)| Word { text: (*t).into(), rect: *r }).collect() }
+    }
+
+    #[test]
+    fn lines_side_by_side_read_in_the_script_direction() {
+        let a = line(&[("left", [0.0, 100.0, 50.0, 120.0])]);
+        let b = line(&[("right", [100.0, 102.0, 150.0, 121.0])]);
+        let c = line(&[("below", [0.0, 140.0, 50.0, 160.0])]);
+        let text = |ls: Vec<Line>| ls.iter().map(Line::text).collect::<Vec<_>>();
+        assert_eq!(text(reading_order(vec![c.clone(), b.clone(), a.clone()], false)), ["left", "right", "below"]);
+        assert_eq!(text(reading_order(vec![c, b, a], true)), ["right", "left", "below"]);
+    }
+
+    #[test]
+    fn a_crooked_scan_reads_line_by_line() {
+        // Lines sloping down to the right by 0.1; the second is one right-aligned word.
+        let words = |y0: f32, x0: f32, n: usize| -> Line {
+            Line {
+                words: (0..n)
+                    .map(|i| {
+                        let x = x0 + i as f32 * 300.0;
+                        let y = y0 + x * 0.1;
+                        Word { text: format!("w{y0}-{i}"), rect: [x, y, x + 250.0, y + 30.0] }
+                    })
+                    .collect(),
+            }
+        };
+        let lines = vec![words(100.0, 0.0, 3), words(160.0, 600.0, 1), words(220.0, 0.0, 3)];
+        assert!((skew(&lines) - 0.1).abs() < 0.01, "{}", skew(&lines));
+        let order: Vec<String> = reading_order(lines.into_iter().rev().collect(), false).iter().map(|l| l.words[0].text.clone()).collect();
+        assert_eq!(order, ["w100-0", "w160-0", "w220-0"]);
     }
 
     /// #103: every release package's layout puts the models where the installed app looks.
@@ -274,45 +782,56 @@ mod tests {
             std::fs::create_dir_all(&models_dir).unwrap();
             let found = || Models::dirs_beside_exe(&exe_dir).iter().find_map(|d| Models::in_dir(d));
             assert_eq!(found(), None, "{name}: no models yet");
-            for file in [DETECTION_MODEL, RECOGNITION_MODEL] {
+            for file in [DETECTION_MODEL, RECOGNITION_MODEL, RECOGNITION_DICT] {
                 std::fs::write(models_dir.join(file), b"model").unwrap();
             }
             let models = found().unwrap_or_else(|| panic!("{name}: models in {} not found", models_dir.display()));
             assert_eq!(models.detection.canonicalize().unwrap(), models_dir.join(DETECTION_MODEL).canonicalize().unwrap(), "{name}");
+            // Only the main model: the languages it reads, and no script pack.
+            assert!(models.recognizer(Script::Main).is_some() && models.recognizer(Script::Korean).is_none(), "{name}");
+            assert!(models.languages().contains(&"fr") && !models.languages().contains(&"ko"), "{name}");
         }
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// The message tells end users what to do; release builds have no cargo.
-    #[test]
-    fn the_alphabet_is_the_trained_one() {
-        let chars: Vec<char> = ALPHABET.chars().collect();
-        assert_eq!(chars.len(), 96);
-        // The euro sign follows the ASCII punctuation (class 44; 0 is the CTC blank), not a second E.
-        assert_eq!(chars.iter().position(|&c| c == '€'), Some(43));
-        assert_eq!(chars.iter().filter(|&&c| c == 'E').count(), 1);
     }
 
     #[test]
     fn missing_models_message_is_for_end_users() {
         let message = OcrError::NoModels.to_string();
         assert!(!message.contains("cargo") && message.contains("PDFCRAFT_MODELS"), "{message}");
+        let message = OcrError::NoLanguageModel("Korean".into()).to_string();
+        assert!(!message.contains("cargo") && message.contains("Korean"), "{message}");
     }
 
-    /// End to end on rendered text, when the models are installed (`cargo xtask models`).
-    #[test]
-    fn reads_rendered_text() {
+    /// The models, when installed (`cargo xtask models`).
+    fn installed() -> Option<Ocr> {
         let Some(models) = Models::find() else {
             eprintln!("skipped: OCR models not installed");
-            return;
+            return None;
         };
-        let ocr = Ocr::load(&models).unwrap();
+        Some(Ocr::load(&models).unwrap())
+    }
+
+    /// End to end on rendered text, when the models are installed.
+    #[test]
+    fn reads_rendered_text() {
+        let Some(ocr) = installed() else { return };
         let (w, h, px) = test_image::hello();
         let lines = ocr.recognize(&px, w, h).unwrap();
-        let text: Vec<String> = lines.iter().map(Line::text).collect();
-        assert!(text.iter().any(|t| t.contains("HELL") && t.contains("WOR")), "{text:?}");
+        // A wide gap can split a line into two boxes; the page reads in order either way.
+        let text = lines.iter().map(Line::text).collect::<Vec<_>>().join(" ");
+        assert!(text.find("HELL").is_some_and(|h| text.find("WOR").is_some_and(|w| h < w)), "{text:?}");
         let word = lines.iter().flat_map(|l| &l.words).find(|w| w.text.contains("HELL")).unwrap();
         assert!(word.rect[0] >= 10.0 && word.rect[0] < 60.0, "{word:?}");
+    }
+
+    #[test]
+    fn unknown_languages_and_empty_images_are_errors_not_panics() {
+        let Some(ocr) = installed() else { return };
+        assert!(matches!(ocr.recognize_language(&[255; 16], 2, 2, "xx"), Err(OcrError::UnknownLanguage(_))));
+        assert!(matches!(ocr.recognize(&[], 0, 0), Err(OcrError::EmptyImage)));
+        assert!(matches!(ocr.recognize(&[1, 2, 3], 7, 9), Err(OcrError::EmptyImage)));
+        // A blank page reads as nothing.
+        assert!(ocr.recognize(&vec![255u8; 200 * 100 * 4], 200, 100).unwrap().is_empty());
     }
 
     mod test_image {

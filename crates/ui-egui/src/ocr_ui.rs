@@ -26,13 +26,15 @@ pub struct OcrDraft {
     pub from: usize,
     pub to: usize,
     pub language: String,
+    /// What the language list is filtered by (typed into its search box).
+    pub language_filter: String,
     /// "Downsample to" resolution.
     pub dpi: u32,
 }
 
 impl Default for OcrDraft {
     fn default() -> Self {
-        OcrDraft { pages: OcrPages::All, from: 1, to: 1, language: "en".into(), dpi: 300 }
+        OcrDraft { pages: OcrPages::All, from: 1, to: 1, language: "en".into(), language_filter: String::new(), dpi: 300 }
     }
 }
 
@@ -89,9 +91,33 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
         egui::Grid::new("ocr-settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label(tl!("Document language"));
             let name = LANGUAGES.iter().find(|l| l.0 == d.language).map_or("English", |l| l.1);
-            egui::ComboBox::from_id_salt("ocr-language").selected_text(name).width(220.0).show_ui(ui, |ui| {
-                for (code, name) in LANGUAGES {
-                    ui.selectable_value(&mut d.language, (*code).to_string(), *name);
+            egui::ComboBox::from_id_salt("ocr-language").selected_text(name).width(220.0).height(320.0).show_ui(ui, |ui| {
+                // Dozens of languages: typing narrows the list (by name or code), and the box
+                // takes the keyboard as soon as the list opens.
+                let search = ui.add(egui::TextEdit::singleline(&mut d.language_filter).hint_text(tl!("Search")).desired_width(f32::INFINITY));
+                if !search.has_focus() && !search.lost_focus() {
+                    search.request_focus();
+                }
+                let needle = d.language_filter.trim().to_lowercase();
+                let mut shown: Vec<&(&str, &str)> = LANGUAGES
+                    .iter()
+                    .filter(|(code, name)| needle.is_empty() || name.to_lowercase().contains(&needle) || code.to_lowercase() == needle)
+                    .collect();
+                // Names that start with what was typed (or whose code it is) come first.
+                shown.sort_by_key(|(code, name)| !(code.to_lowercase() == needle || name.to_lowercase().starts_with(&needle)));
+                // Enter picks the first match.
+                if search.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && let Some((code, _)) = shown.first()
+                {
+                    d.language = (*code).to_string();
+                    d.language_filter.clear();
+                    ui.close();
+                }
+                for (code, name) in shown {
+                    if ui.selectable_value(&mut d.language, (*code).to_string(), *name).clicked() {
+                        d.language_filter.clear();
+                    }
                 }
             });
             ui.end_row();

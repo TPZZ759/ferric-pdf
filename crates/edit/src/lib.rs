@@ -360,6 +360,90 @@ pub fn stamp(doc: &mut Document, page: usize, tag: &str, content: Vec<u8>) -> Re
     place_tagged(doc, &p, tag, content, false)
 }
 
+/// Most glyphs one invisible font may have (one-byte codes, 0 unused).
+const INVISIBLE_GLYPHS: usize = 255;
+
+/// [`stamp`] invisible text (Scan & OCR's text layer) that names, besides `/PCHelv`, `fonts`:
+/// each `(name, glyphs)` becomes a Type 3 font whose code `k` (1-based) stands for `glyphs[k - 1]`
+/// in its ToUnicode map, so search and copy give the text back. Every glyph is one em wide and
+/// draws nothing (one shared empty procedure), so no font program is embedded; the content draws
+/// in rendering mode 3 anyway. Fonts the page already has under the same name are kept (the
+/// caller names a font after its glyph list, so the same name is the same font).
+pub fn stamp_invisible_text(doc: &mut Document, page: usize, tag: &str, content: Vec<u8>, fonts: &[(String, Vec<String>)]) -> Result<(), EditError> {
+    let all = page_list(doc);
+    check(&[page], all.len())?;
+    if let Some((name, glyphs)) = fonts.iter().find(|(n, g)| n.is_empty() || g.is_empty() || g.len() > INVISIBLE_GLYPHS) {
+        return Err(EditError::Invalid(format!("invisible font {name:?} has {} glyphs (1 to {INVISIBLE_GLYPHS})", glyphs.len())));
+    }
+    add_resources(doc, &all[page], None, Some(&content))?;
+    let p = page_list(doc).swap_remove(page);
+    if !fonts.is_empty() {
+        let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+        let mut have = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+        let mut proc_ref = None;
+        for (name, glyphs) in fonts {
+            if have.contains(name.as_bytes()) {
+                continue;
+            }
+            let empty = *proc_ref.get_or_insert_with(|| doc.add(Object::Stream(Stream::flate(Dict::new(), b""))));
+            let font = invisible_font(doc, glyphs, empty);
+            have.set(name.clone().into_bytes(), Object::Ref(font));
+        }
+        let mut res = res;
+        res.set(b"Font".to_vec(), Object::Dict(have));
+        doc.update_dict(p.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
+    }
+    let p = page_list(doc).swap_remove(page);
+    place_tagged(doc, &p, tag, content, false)
+}
+
+/// A Type 3 font of `glyphs.len()` empty, one-em glyphs (codes 1…), each drawn by `empty`.
+fn invisible_font(doc: &mut Document, glyphs: &[String], empty: pdfcraft_cos::ObjRef) -> pdfcraft_cos::ObjRef {
+    let mut differences = vec![Object::Int(1)];
+    let mut charprocs = Dict::new();
+    let mut to_unicode = Vec::new();
+    for (i, text) in glyphs.iter().enumerate() {
+        let code = i + 1;
+        let glyph = format!("g{code:02X}");
+        charprocs.set(glyph.clone().into_bytes(), Object::Ref(empty));
+        differences.push(Object::name(&glyph));
+        let hex: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+        if !hex.is_empty() {
+            to_unicode.push(format!("<{code:02X}> <{hex}>\n"));
+        }
+    }
+    let mut cmap = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+    );
+    // A CMap block holds at most 100 entries.
+    for block in to_unicode.chunks(100) {
+        cmap.push_str(&format!("{} beginbfchar\n{}endbfchar\n", block.len(), block.concat()));
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    let cmap = doc.add(Object::Stream(Stream::flate(Dict::new(), cmap.as_bytes())));
+    let mut encoding = Dict::new();
+    encoding.set(b"Type".to_vec(), Object::name("Encoding"));
+    encoding.set(b"Differences".to_vec(), Object::Array(differences));
+    let mut font = Dict::new();
+    font.set(b"Type".to_vec(), Object::name("Font"));
+    font.set(b"Subtype".to_vec(), Object::name("Type3"));
+    // Helvetica's proportions (descender 0.21 em, ascender 0.72 em), matching the text layer's
+    // placement, so highlights cover the word.
+    font.set(b"FontBBox".to_vec(), Object::Array([0, -210, 1000, 720].map(Object::Int).to_vec()));
+    font.set(
+        b"FontMatrix".to_vec(),
+        Object::Array(vec![Object::Real(0.001), Object::Int(0), Object::Int(0), Object::Real(0.001), Object::Int(0), Object::Int(0)]),
+    );
+    font.set(b"FirstChar".to_vec(), Object::Int(1));
+    font.set(b"LastChar".to_vec(), Object::Int(glyphs.len() as i64));
+    font.set(b"Widths".to_vec(), Object::Array(vec![Object::Int(1000); glyphs.len()]));
+    font.set(b"Encoding".to_vec(), Object::Dict(encoding));
+    font.set(b"CharProcs".to_vec(), Object::Dict(charprocs));
+    font.set(b"Resources".to_vec(), Object::Dict(Dict::new()));
+    font.set(b"ToUnicode".to_vec(), Object::Ref(cmap));
+    doc.add(Object::Dict(font))
+}
+
 fn begin(kind: MarkKind, subtype: &str, matrix: [f64; 6]) -> String {
     format!(
         "q\n/Artifact <</Type /Pagination /Subtype /{subtype} /PCMark /{}>> BDC\n{} {} {} {} {} {} cm\n",
