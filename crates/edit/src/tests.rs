@@ -918,6 +918,8 @@ fn a_line_whose_operator_starts_the_next_stream_can_be_edited() {
 
 #[test]
 fn win_ansi_high_glyphs_use_helvetica_not_the_fallback_font() {
+    // The standard-font fallback: no installed or look-alike face.
+    pdfcraft_fonts::faces::override_on_this_thread(None);
     // š ž Š Ž Œ Ÿ ƒ † ‰ (WinAnsi 0x80–0x9F) are standard-font glyphs (#347): no Type3 fallback.
     let text = "Šumava žaba œuvre Ÿ ƒ † ‰ €";
     let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
@@ -934,6 +936,8 @@ fn win_ansi_high_glyphs_use_helvetica_not_the_fallback_font() {
 
 #[test]
 fn missing_glyphs_substitute_helvetica_and_impossible_text_is_refused() {
+    // The standard-font fallback: no installed or look-alike face.
+    pdfcraft_fonts::faces::override_on_this_thread(None);
     let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
     // "c" has no glyph in the subset: Helvetica takes over for this line.
     let r = text::replace_line(&mut doc, 0, 0, "abc").unwrap();
@@ -2062,6 +2066,8 @@ fn invisible_text_fonts_are_type3_with_unicode_meanings_and_are_reused_by_name()
 
 #[test]
 fn words_the_subset_can_show_keep_its_font_and_only_the_others_fall_back() {
+    // The standard-font fallback: no installed or look-alike face.
+    pdfcraft_fonts::faces::override_on_this_thread(None);
     // F2 is a subset with glyphs for "a" and "b" only (no space, no "c").
     let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
     let r = text::replace_line(&mut doc, 0, 0, "ab abc ba").unwrap();
@@ -2093,6 +2099,8 @@ fn words_the_subset_can_show_keep_its_font_and_only_the_others_fall_back() {
 
 #[test]
 fn a_standard_fallback_is_sized_to_the_capitals_of_the_font_it_stands_in_for() {
+    // The standard-font fallback: no installed or look-alike face.
+    pdfcraft_fonts::faces::override_on_this_thread(None);
     // The subset's descriptor says its capitals are 631/1000 em tall (Calibri); Helvetica's are 718.
     let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
     let r = pdfcraft_cos::ObjRef::new(6, 0);
@@ -2125,4 +2133,39 @@ fn a_standard_fallback_is_sized_to_the_capitals_of_the_font_it_stands_in_for() {
     let style = text::BlockStyle { family: Some((crate::added::Family::Times, false, false)), ..Default::default() };
     text::rewrite_block(&mut chosen, 0, 0, Some("ab abc"), &style).unwrap();
     assert!(size_of(&chosen, "PCEdTimesRoman").iter().all(|s| (s - 10.0).abs() < 1e-9));
+}
+
+#[test]
+fn missing_glyphs_are_drawn_in_the_documents_own_typeface_when_it_is_available() {
+    // Inter stands in for the subset's font as if installed: "c" and the space come from its
+    // outlines, the words the subset has keep it.
+    let inter = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/Inter-Regular.ttf");
+    let face = pdfcraft_fonts::faces::Face::from_file(&inter, "Inter", pdfcraft_fonts::faces::Source::Installed).unwrap();
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    let r = text::replace_line(&mut doc, 0, 0, "ab abc").unwrap();
+    assert_eq!(r.substituted.as_deref(), Some("Inter (installed)"));
+    let doc = reopen(&doc);
+    let (joined, ops) = joined_ops(&doc);
+    assert!(ops.iter().any(|o| o.is("Tf") && o.operands.first() == Some(&pdfcraft_cos::Object::name("PCEdGlyphs"))), "{joined}");
+    assert!(
+        ops.iter().filter(|o| o.is("Tf")).filter_map(|o| o.operands.get(1)?.as_f64()).all(|s| (s - 10.0).abs() < 1e-9),
+        "same size: same metrics"
+    );
+    // The glyphs are Type 3 outlines with curves, and copy and search give the text back.
+    let p = &pdfcraft_model::pages(&doc)[0];
+    let res = doc.resolve(p.dict.get(b"Resources").unwrap());
+    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone();
+    let glyphs = doc.resolve(fonts.get(b"PCEdGlyphs").unwrap()).as_dict().unwrap().clone();
+    assert_eq!(glyphs.name(b"Subtype"), Some(&b"Type3"[..]));
+    let procs = doc.resolve(glyphs.get(b"CharProcs").unwrap()).as_dict().unwrap().clone();
+    let c = String::from_utf8_lossy(&stream_bytes(&doc, procs.iter().find(|(k, _)| k.as_slice() == b"g02").unwrap().1).unwrap()).into_owned();
+    assert!(c.contains(" d1") && c.contains(" c\n") && c.trim_end().ends_with('f'), "{c}");
+    let text: String = text::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(" ");
+    assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["ab", "abc"]);
+    // A paragraph rewrite borrows from the face too; text it can't draw falls through.
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    assert_eq!(text::replace_block(&mut doc, 0, 0, "ab abc").unwrap().substituted.as_deref(), Some("Inter (installed)"));
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    assert_ne!(text::replace_line(&mut doc, 0, 0, "ab \u{4e2d}").map(|r| r.substituted).ok().flatten().as_deref(), Some("Inter (installed)"));
 }

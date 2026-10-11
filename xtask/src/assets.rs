@@ -223,7 +223,7 @@ pub fn check(root: &Path, m: &Manifest, repo_files: &[String], lock: &BTreeSet<(
     let mut seen = BTreeSet::new();
     // Kinds that may never come from Adobe (AGENTS.md §1.1): visual design, and UI translations
     // (which must be clean-room, never taken from a product's string tables).
-    let visual = |kind: &str| matches!(kind, "icon" | "image" | "font" | "logo" | "cursor" | "video" | "translation");
+    let visual = |kind: &str| matches!(kind, "icon" | "image" | "font" | "edit-font" | "logo" | "cursor" | "video" | "translation");
     let licence_ok = |what: &str, licence: &str, problems: &mut Vec<String>| {
         for id in licence_ids(licence) {
             if !ALLOWED_LICENCES.contains(&id) {
@@ -335,24 +335,32 @@ fn fetch_verified(url: &str, path: &Path, sha256: &str) -> Result<()> {
     Ok(())
 }
 
-/// `cargo xtask models [DIR]`: fetch the OCR models (`kind = "model"`) into `assets/models/` (git-ignored),
+/// `cargo xtask models [DIR]`: fetch the OCR models (`kind = "model"`) and the look-alike fonts Edit
+/// text draws missing glyphs with (`kind = "edit-font"`) into `assets/models/` (git-ignored),
 /// where the app and tests look for them. Each comes with its licence (`<file>.LICENCE.txt`), and
 /// `ATTRIBUTION.txt` credits them all, so the release packages can ship the directory as it is.
 pub fn models(args: &[String]) -> Result<()> {
     let root = root();
     let m = load(&root)?;
     let dir = args.first().map(PathBuf::from).unwrap_or_else(|| root.join("assets/models"));
-    for p in fetch_all(&m, &dir, "model")? {
-        println!("models: {}", p.display());
+    for kind in MODEL_KINDS {
+        for p in fetch_all(&m, &dir, kind)? {
+            println!("models: {}", p.display());
+        }
     }
     std::fs::write(dir.join("ATTRIBUTION.txt"), models_attribution(&m))?;
     Ok(())
 }
 
+/// What `cargo xtask models` fetches: recognition models and the look-alike fonts.
+const MODEL_KINDS: [&str; 2] = ["model", "edit-font"];
+
 /// The credits shipped beside the models (their licences require attribution).
 fn models_attribution(m: &Manifest) -> String {
-    let mut s = String::from("PdfCraft's text recognition (Scan & OCR) uses these models, unmodified.\n");
-    for f in m.fetched.iter().filter(|f| f.kind == "model") {
+    let mut s = String::from(
+        "PdfCraft's text recognition (Scan & OCR) uses these models, and Edit text these fonts (only the glyphs an edit needs are drawn into a PDF), unmodified.\n",
+    );
+    for f in m.fetched.iter().filter(|f| MODEL_KINDS.contains(&f.kind.as_str())) {
         let _ = write!(
             s,
             "\n{}\n  {}\n  by {}\n  from {}\n  licence: {} ({}; full text in {}.LICENCE.txt)\n",

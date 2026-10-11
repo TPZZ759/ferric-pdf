@@ -8,6 +8,7 @@
 mod arabic;
 mod craft;
 mod encodings;
+pub mod faces;
 pub mod pdf;
 mod script;
 pub use arabic::{ShapedCluster, arabic_glyph, arabic_has, shape_arabic};

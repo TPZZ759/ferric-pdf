@@ -817,8 +817,8 @@ const MAX_TYPE3_GLYPHS: usize = 240;
 #[derive(Clone)]
 struct Type3Fallback {
     name: String,
-    /// The family its glyphs come from ("Shippori Mincho").
-    family: &'static str,
+    /// What the edit reports as substituted ("Shippori Mincho Type3", "Calibri (installed)").
+    label: String,
     codes: Vec<(char, u8, f64)>,
 }
 
@@ -970,7 +970,106 @@ fn type3_font(doc: &mut Document, fonts_res: &mut Dict, text: &str, family: crat
         name = format!("PCJp{suffix}");
     }
     fonts_res.set(name.as_bytes().to_vec(), Object::Dict(font));
-    Ok(Type3Fallback { name, family, codes })
+    Ok(Type3Fallback { name, label: format!("{family} Type3"), codes })
+}
+
+/// A Type 3 font drawing `text`'s characters with `face`'s outlines (the document's own font
+/// installed here, or its metric-compatible look-alike): only these glyphs go into the PDF.
+fn outline_type3(doc: &mut Document, fonts_res: &mut Dict, face: &pdfcraft_fonts::faces::Face, text: &str) -> Result<Type3Fallback, EditError> {
+    let mut chars: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if !chars.contains(&ch) {
+            if chars.len() >= MAX_TYPE3_GLYPHS {
+                return Err(EditError::Invalid("the replacement has too many different characters".into()));
+            }
+            chars.push(ch);
+        }
+    }
+    let mut glyphs = Vec::with_capacity(chars.len());
+    for &ch in &chars {
+        let g = match face.glyph(ch) {
+            Some(g) => g,
+            // A space the face doesn't map still takes room.
+            None if ch.is_whitespace() => pdfcraft_fonts::faces::GlyphPath { ops: Vec::new(), advance: 0.25, bbox: [0.0; 4] },
+            None => return Err(EditError::Invalid(format!("{} has no glyph for U+{:04X}", face.family, ch as u32))),
+        };
+        glyphs.push(g);
+    }
+    let mut codes = Vec::with_capacity(chars.len());
+    let mut charprocs = Dict::new();
+    let mut widths = Vec::with_capacity(chars.len());
+    let mut differences = vec![Object::Int(1)];
+    let mut bbox = [0f64, 0.0, 0.0, 0.0];
+    let mut to_unicode = Vec::with_capacity(chars.len());
+    for (i, (ch, g)) in chars.iter().zip(&glyphs).enumerate() {
+        let code = u8::try_from(i + 1).map_err(|_| EditError::Invalid("the replacement has too many different characters".into()))?;
+        let name = format!("g{code:02X}");
+        let b = g.bbox;
+        let mut proc = format!(
+            "{} 0 {} {} {} {} d1\n",
+            pdf_num((g.advance * 1000.0).round()),
+            pdf_num(b[0].floor()),
+            pdf_num(b[1].floor()),
+            pdf_num(b[2].ceil()),
+            pdf_num(b[3].ceil())
+        )
+        .into_bytes();
+        if !g.ops.is_empty() {
+            proc.extend_from_slice(&g.ops);
+            proc.extend_from_slice(b"f\n");
+        }
+        charprocs.set(name.as_bytes().to_vec(), Object::Ref(doc.add(Object::Stream(Stream::flate(Dict::new(), &proc)))));
+        differences.push(Object::name(&name));
+        widths.push(Object::Real((g.advance * 1000.0).round()));
+        to_unicode.push(format!("<{code:02X}> <{}>\n", unicode_hex(*ch)));
+        bbox = [bbox[0].min(b[0]), bbox[1].min(b[1]), bbox[2].max(b[2]), bbox[3].max(b[3])];
+        codes.push((*ch, code, g.advance));
+    }
+    let mut cmap = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapType 2 def\n1 begincodespacerange\n<01> <FF>\nendcodespacerange\n",
+    );
+    for block in to_unicode.chunks(100) {
+        cmap.push_str(&format!("{} beginbfchar\n{}endbfchar\n", block.len(), block.concat()));
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    let cmap_ref = doc.add(Object::Stream(Stream::flate(Dict::new(), cmap.as_bytes())));
+    let mut encoding = Dict::new();
+    encoding.set(b"Type".to_vec(), Object::name("Encoding"));
+    encoding.set(b"Differences".to_vec(), Object::Array(differences));
+    let mut descriptor = Dict::new();
+    descriptor.set(b"Type".to_vec(), Object::name("FontDescriptor"));
+    descriptor.set(b"FontName".to_vec(), Object::name(&face.family.replace(' ', "")));
+    descriptor.set(b"FontFamily".to_vec(), Object::String(PdfString::literal(face.family.as_bytes().to_vec())));
+    descriptor.set(b"Flags".to_vec(), Object::Int(32));
+    descriptor.set(b"ItalicAngle".to_vec(), Object::Int(0));
+    let mut font = Dict::new();
+    font.set(b"Type".to_vec(), Object::name("Font"));
+    font.set(b"Subtype".to_vec(), Object::name("Type3"));
+    font.set(b"FontDescriptor".to_vec(), Object::Ref(doc.add(Object::Dict(descriptor))));
+    font.set(b"FontBBox".to_vec(), Object::Array(bbox.iter().map(|v| Object::Real(v.round())).collect()));
+    font.set(
+        b"FontMatrix".to_vec(),
+        Object::Array(vec![Object::Real(0.001), Object::Int(0), Object::Int(0), Object::Real(0.001), Object::Int(0), Object::Int(0)]),
+    );
+    font.set(b"FirstChar".to_vec(), Object::Int(1));
+    font.set(b"LastChar".to_vec(), Object::Int(codes.len() as i64));
+    font.set(b"Widths".to_vec(), Object::Array(widths));
+    font.set(b"Encoding".to_vec(), Object::Dict(encoding));
+    font.set(b"CharProcs".to_vec(), Object::Dict(charprocs));
+    font.set(b"Resources".to_vec(), Object::Dict(Dict::new()));
+    font.set(b"ToUnicode".to_vec(), Object::Ref(cmap_ref));
+    let mut name = String::from("PCEdGlyphs");
+    let mut suffix = 0usize;
+    while fonts_res.contains(name.as_bytes()) {
+        suffix = suffix.saturating_add(1);
+        name = format!("PCEdGlyphs{suffix}");
+    }
+    fonts_res.set(name.as_bytes().to_vec(), Object::Dict(font));
+    let source = match face.source {
+        pdfcraft_fonts::faces::Source::Installed => "installed",
+        pdfcraft_fonts::faces::Source::LookAlike => "look-alike",
+    };
+    Ok(Type3Fallback { name, label: format!("{} ({source})", face.family), codes })
 }
 
 fn type3_encode(fallback: &Type3Fallback, text: &str) -> Option<Vec<u8>> {
@@ -1015,9 +1114,16 @@ pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) ->
             let size = font_size_before(&ops, first).unwrap_or(target.size);
             let own_cap = fonts_res.get(target.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).and_then(|d| cap_height(doc, &d));
             let mut fallback_size = size;
-            let (fallback_name, encode): (String, Encoder) = if needs_type3(&fallback_for) {
+            let face = pdfcraft_fonts::faces::face_covering(&target.base_font, target.bold, target.italic, &fallback_for);
+            let (fallback_name, encode): (String, Encoder) = if let Some(face) = face {
+                // The document's own typeface (installed) or its look-alike draws what's missing.
+                let fallback = outline_type3(doc, &mut fonts_res, &face, &fallback_for)?;
+                substituted = Some(fallback.label.clone());
+                let name = fallback.name.clone();
+                (name, Box::new(move |s: &str| type3_encode(&fallback, s)))
+            } else if needs_type3(&fallback_for) {
                 let fallback = type3_font(doc, &mut fonts_res, &fallback_for, source_family(&target.base_font), target.bold)?;
-                substituted = Some(format!("{} Type3", fallback.family));
+                substituted = Some(fallback.label.clone());
                 let name = fallback.name.clone();
                 (name, Box::new(move |s: &str| type3_encode(&fallback, s)))
             } else {
@@ -1270,7 +1376,12 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
     // The chosen style also determines the real Japanese fallback outlines and advances.
     let (family, bold, italic) = style.family.unwrap_or((source_family(&b.base_font), b.bold, b.italic));
     let bold = style.bold.unwrap_or(bold);
-    let type3 = if !reuse && needs_type3(&fallback_for) { Some(type3_font(doc, &mut fonts_res, &fallback_for, family, bold)?) } else { None };
+    let face = if !reuse && own_style { pdfcraft_fonts::faces::face_covering(&b.base_font, b.bold, b.italic, &fallback_for) } else { None };
+    let type3 = match face {
+        Some(face) => Some(outline_type3(doc, &mut fonts_res, &face, &fallback_for)?),
+        None if !reuse && needs_type3(&fallback_for) => Some(type3_font(doc, &mut fonts_res, &fallback_for, family, bold)?),
+        None => None,
+    };
     // A standard fallback for the paragraph's own style is sized to match its capitals.
     let own_cap = fonts_res.get(font_name.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).and_then(|d| cap_height(doc, &d));
     let fsize = if own_style && type3.is_none() { matched_size(size, own_cap, standard_cap_height(family)) } else { size };
@@ -1342,7 +1453,7 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
     } else if let Some(fallback) = type3.clone() {
         let name = fallback.name.clone();
         let encoder = fallback.clone();
-        substituted = Some(format!("{} Type3", fallback.family));
+        substituted = Some(fallback.label.clone());
         (name, Box::new(move |s: &str| type3_encode(&encoder, s)))
     } else {
         let win = pdfcraft_fonts::win_ansi(&fallback_for);

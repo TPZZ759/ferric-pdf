@@ -83,10 +83,12 @@ update the numbers.
 
 ### 3. Editing existing text is fragile on real files
 
-- **Done:** words a subset font can show keep it; only words it lacks glyphs for fall back, to
-  the standard font of the same style sized to the original's cap height (2026-10-11).
-- **Missing:** robust in-place editing of text PdfCraft didn't write: glyphs a subset lacks drawn
-  in the original typeface, CJK and right-to-left text, rotated text, lists, superscript/subscript, keeping
+- **Done:** words a subset font can show keep it; only words it lacks glyphs for fall back, drawn
+  from the same font installed on the machine (when its licence allows embedding), else an open
+  metric-compatible look-alike, else the standard font sized to the original's cap height
+  (2026-10-11).
+- **Missing:** robust in-place editing of text PdfCraft didn't write: look-alikes for fonts
+  beyond Calibri, Cambria, Arial/Helvetica, Times and Courier; CJK and right-to-left text, rotated text, lists, superscript/subscript, keeping
   structure tags, find and replace in edit mode; vector and object editing; arrange and align.
 - **Evidence:** `edit.text-edit` is partial (font reused or Helvetica substituted);
   `edit.rtl-cjk-editing`, `edit.rotated-text-editing`, `edit.keep-tags-on-edit`,
