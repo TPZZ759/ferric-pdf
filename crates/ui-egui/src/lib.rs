@@ -504,6 +504,8 @@ pub struct PdfCraftApp {
     pub custom_actions: Vec<pdfcraft_engine::actions::Action>,
     pub wizard: actions_ui::Wizard,
     pub action_run: Option<std::sync::Arc<std::sync::Mutex<actions_ui::RunProgress>>>,
+    /// Create PDF from Office file: the conversion running on a worker thread, and its result.
+    pub office_job: Option<create_ui::OfficeJob>,
     pub action_files_override: Option<Vec<String>>,
     /// Standards ▸ PDF/A: level and last result.
     pub pdfa: standards_ui::PdfaState,
@@ -770,6 +772,7 @@ impl PdfCraftApp {
             custom_actions: Vec::new(),
             wizard: Default::default(),
             action_run: None,
+            office_job: None,
             action_files_override: None,
             pdfa: Default::default(),
             compare_old: None,
@@ -2008,6 +2011,7 @@ impl eframe::App for PdfCraftApp {
         self.poll_ocr();
         self.poll_optimize();
         self.poll_action();
+        self.poll_office();
         self.process_file_requests();
         #[cfg(not(target_arch = "wasm32"))]
         self.process_picked();

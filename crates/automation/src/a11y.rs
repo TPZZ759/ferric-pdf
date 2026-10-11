@@ -276,8 +276,14 @@ impl Automation {
     pub(crate) fn doc_export_office(&self, a: &Args) -> Result<Value> {
         let path = self.resolve(a.str("path")?, true)?;
         let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-        let format = pdfcraft_engine::compare::OfficeFormat::from_extension(&ext)
-            .ok_or_else(|| ToolError::InvalidArgs(format!("unsupported extension {ext:?} (docx, html or rtf)")))?;
+        let mut format = pdfcraft_engine::compare::OfficeFormat::from_extension(&ext)
+            .ok_or_else(|| ToolError::InvalidArgs(format!("unsupported extension {ext:?} (docx, xlsx, pptx, html or rtf)")))?;
+        match a.opt_str("layout")? {
+            None | Some("flowing") => {}
+            Some("exact") if format == pdfcraft_engine::compare::OfficeFormat::Docx => format = pdfcraft_engine::compare::OfficeFormat::DocxLayout,
+            Some("exact") => {}
+            Some(other) => return Err(ToolError::InvalidArgs(format!("unknown layout {other:?} (flowing or exact)"))),
+        }
         let bytes = self.doc(a)?.export_office(format);
         write_atomic(&path, &bytes)?;
         Ok(json!({ "path": path.to_string_lossy(), "bytes": bytes.len(), "format": format.extension() }))

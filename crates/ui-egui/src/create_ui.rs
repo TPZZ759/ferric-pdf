@@ -5,6 +5,10 @@ use std::sync::Arc;
 
 use crate::PdfCraftApp;
 
+/// A conversion's result once it is done: the PDF's name and bytes, or the file's name and why
+/// it failed.
+pub type OfficeJob = Arc<std::sync::Mutex<Option<Result<(String, Vec<u8>), (String, String)>>>>;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResolutionChoice {
     #[default]
@@ -143,6 +147,75 @@ impl PdfCraftApp {
     }
 
     /// Create ▸ Images: several images, one page each, in one new document.
+    /// Create PDF from Office file: choose a Word, Excel, PowerPoint or OpenDocument file and
+    /// convert it on a worker thread with the office suite installed here (LibreOffice, else
+    /// Microsoft Office on Windows); the PDF opens as a new, unsaved document.
+    pub(crate) fn create_from_office_dialog(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if pdfcraft_platform::office::converter().is_none() {
+                self.notify_tr("Converting Office files needs LibreOffice or Microsoft Office installed");
+                return;
+            }
+            let dialog = rfd::AsyncFileDialog::new()
+                .add_filter(
+                    tl!("Office files"),
+                    &["doc", "docx", "docm", "dotx", "odt", "rtf", "xls", "xlsx", "xlsm", "ods", "csv", "ppt", "pptx", "pptm", "ppsx", "odp"],
+                )
+                .set_title(tl!("Choose an Office file"));
+            self.ask_one(crate::pickers::Ask::File(dialog), None, |app, path| app.convert_office_file(path));
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.notify_tr("Converting Office files needs the desktop app");
+    }
+
+    /// Convert `path` to PDF in the background (inline in tests), opening the result when done.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn convert_office_file(&mut self, path: std::path::PathBuf) {
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Document".into());
+        let slot: OfficeJob = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let out = slot.clone();
+        let file = name.clone();
+        let work = move || {
+            let result = pdfcraft_platform::office::to_pdf(&path, std::time::Duration::from_secs(300)).map(|bytes| (format!("{file}.pdf"), bytes));
+            if let Ok(mut s) = out.lock() {
+                *s = Some(result.map_err(|e| (file, e)));
+            }
+        };
+        self.notify_fmt("Converting {name}…", &[("name", &name)]);
+        if self.run_inline {
+            work();
+        } else if std::thread::Builder::new().name("pdfcraft-office".into()).spawn(work).is_err() {
+            self.notify_tr("Converting Office files needs LibreOffice or Microsoft Office installed");
+            return;
+        }
+        self.office_job = Some(slot);
+        self.poll_office();
+    }
+
+    /// Open the converted PDF (or say why there is none) once the conversion is done.
+    pub(crate) fn poll_office(&mut self) {
+        let Some(slot) = self.office_job.clone() else { return };
+        let done = slot.lock().ok().and_then(|mut s| s.take());
+        match done {
+            Some(Ok((name, bytes))) => {
+                self.office_job = None;
+                if let Err(e) = self.open_bytes(&name, None, bytes) {
+                    self.notify_error(e);
+                }
+            }
+            Some(Err((name, e))) => {
+                self.office_job = None;
+                self.notify_fmt("Couldn't convert {name}: {e}", &[("name", &name), ("e", &e)]);
+            }
+            None => {
+                if let Some(ctx) = &self.ctx {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+    }
+
     pub(crate) fn create_from_images_dialog(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {

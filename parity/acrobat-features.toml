@@ -6836,11 +6836,11 @@ title = "Create PDF from Office documents (LibreOffice sidecar)"
 area = "J"
 tier = "P2"
 milestone = "M10"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "shipped"
+commands = ["create.office"]
+tools = ["doc_create"]
+evidence = ["crates/platform/src/office.rs::office_files_are_told_apart_by_extension", "crates/platform/src/office.rs::a_converter_that_runs_over_is_stopped", "crates/platform/src/office.rs::verbatim_windows_paths_are_made_plain"]
+notes = "Word, Excel, PowerPoint, OpenDocument and RTF files converted by the office suite installed here, as an external process: LibreOffice headless (private profile), else Microsoft Office on Windows through its automation interface (opens read-only, closes only its document, quits only when nothing else is open). On a worker thread in the app; doc_create from office. Not yet: a bundled converter, batch conversion, conversion settings."
 
 [[feature]]
 id = "create.create-multiple"
@@ -6911,8 +6911,8 @@ milestone = "M10"
 status = "partial"
 commands = ["export.docx"]
 tools = ["doc_export_office"]
-evidence = ["crates/export/src/lib.rs::docx_is_a_word_package", "crates/export/src/lib.rs::text_colour_survives_every_format", "crates/engine/src/tests.rs::exporting_office_files_keeps_text_colour", "crates/export/src/lib.rs::grid_text_becomes_a_real_table_in_every_format", "crates/export/src/lib.rs::word_opens_text_with_control_characters_and_long_pages", "crates/engine/src/tests.rs::exporting_office_files_keeps_images", "crates/automation/tests/automation.rs::exporting_to_word_html_and_rtf", "crates/ui-egui/tests/compare.rs::export_to_word_html_and_rtf"]
-notes = "Flowing Word document: paragraphs, Heading 1/2 from larger text, bold/italic, text colour (fill as sRGB; gray/CMYK converted naively, colour spaces via cs/sc read as black), images inline, page breaks, and detected tables with spans/empty cells; checked with macOS textutil and opened in Microsoft Word (Windows). Characters XML forbids are dropped; the page size stays within Word's 22 in. Not yet: columns, fonts, colour per run within a paragraph, exact layout mode."
+evidence = ["crates/export/src/layout.rs::a_word_document_keeps_each_page_as_a_section_with_anchored_boxes", "crates/engine/src/tests.rs::exact_layout_exports_put_text_in_boxes_over_the_page_picture", "crates/export/src/lib.rs::docx_is_a_word_package", "crates/export/src/lib.rs::text_colour_survives_every_format", "crates/engine/src/tests.rs::exporting_office_files_keeps_text_colour", "crates/export/src/lib.rs::grid_text_becomes_a_real_table_in_every_format", "crates/export/src/lib.rs::word_opens_text_with_control_characters_and_long_pages", "crates/engine/src/tests.rs::exporting_office_files_keeps_images", "crates/automation/tests/automation.rs::exporting_to_word_html_and_rtf", "crates/ui-egui/tests/compare.rs::export_to_word_html_and_rtf"]
+notes = "Flowing Word document: paragraphs, Heading 1/2 from larger text, bold/italic, text colour (fill as sRGB; gray/CMYK converted naively, colour spaces via cs/sc read as black), images inline, page breaks, and detected tables with spans/empty cells; checked with macOS textutil and opened in Microsoft Word (Windows). Characters XML forbids are dropped; the page size stays within Word's 22 in. Tables are borderless (#773), columns of any alignment are found by overlap, short-line paragraphs keep their breaks, rotated text and pale oversized watermarks stay out, white text shows black. Exact layout (export.docx_layout, layout exact): a section per page at its size, a picture of the page without its upright text anchored behind, the text in anchored boxes at its positions, fonts, sizes and colours; checked in Word on a #773-style invoice (one page, watermark behind). Not yet: columns, colour per run within a paragraph, PDF rules as table borders."
 
 [[feature]]
 id = "create.export-rtf"
@@ -6932,11 +6932,11 @@ title = "Export to Excel (.xlsx) with table detection"
 area = "J"
 tier = "P1"
 milestone = "M10"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["export.xlsx"]
+tools = ["doc_export_office"]
+evidence = ["crates/export/src/xlsx.rs::numbers_are_read_as_numbers_with_their_format", "crates/export/src/xlsx.rs::cells_hold_numbers_or_text", "crates/engine/src/tests.rs::exact_layout_exports_put_text_in_boxes_over_the_page_picture"]
+notes = "A worksheet per page: tables found in the text layout (columns of any alignment) as cells, other text down column A; numbers as numbers (thousands separators, currency, parenthesised negatives, percentages) with #,##0.00 or % formats; column widths from the table grid. Not yet: one sheet for all pages, merged cells for spans, dates, decimal commas, PDF rules as borders."
 
 [[feature]]
 id = "create.export-pptx"
@@ -6944,11 +6944,11 @@ title = "Export to PowerPoint (.pptx)"
 area = "J"
 tier = "P1"
 milestone = "M10"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "shipped"
+commands = ["export.pptx"]
+tools = ["doc_export_office"]
+evidence = ["crates/export/src/layout.rs::a_presentation_has_a_slide_per_page_with_its_picture_and_text", "crates/export/src/layout.rs::boxes_know_how_their_lines_line_up", "crates/engine/src/tests.rs::exact_layout_exports_put_text_in_boxes_over_the_page_picture"]
+notes = "A slide per page (the first page's size): a picture of the page without its upright text (vector art, images, rotated watermarks) behind editable text boxes at the text's positions, fonts, sizes, colours, alignment and line spacing, no wrapping or insets; right-to-left and vertical boxes. Checked in PowerPoint. Not yet: vector shapes as editable shapes, pages turned with /Rotate (picture only), tables as tables."
 
 [[feature]]
 id = "create.export-png"

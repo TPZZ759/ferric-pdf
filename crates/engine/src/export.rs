@@ -121,6 +121,74 @@ impl Exporter {
     }
 }
 
+/// Resolution of the page pictures behind exact-layout text (PowerPoint, Word exact layout).
+pub const LAYOUT_DPI: f32 = 150.0;
+
+/// Whether a rendered page is blank paper: every pixel transparent or white.
+fn blank(premultiplied: &[u8]) -> bool {
+    premultiplied.as_chunks::<4>().0.iter().all(|p| p[3] == 0 || (p[3] == 255 && p[0] >= 250 && p[1] >= 250 && p[2] >= 250))
+}
+
+/// Export a PDF ▸ exact layout: each page as a picture of everything but its upright text, and
+/// that text in boxes at its own positions (user space mapped to the displayed page, y up).
+/// Pages turned with `/Rotate` are pictures only for now. Includes unsaved edits.
+pub fn layout_pages(doc: &Document, dpi: f32) -> Vec<pdfcraft_export::LayoutPage> {
+    let src = doc.export_source();
+    let upright_pages: Vec<usize> = doc.info.pages.iter().enumerate().filter(|(_, p)| p.rotation == 0).map(|(i, _)| i).collect();
+    // The pictures: a copy of the document with that text drawn invisibly, rendered.
+    let hidden = pdfcraft_cos::Document::open_with_password(src.bytes.clone(), src.config.password.as_deref()).ok().and_then(|mut copy| {
+        pdfcraft_edit::layout::hide_upright_text(&mut copy, &upright_pages).ok()?;
+        pdfcraft_cos::write_incremental(&copy, &pdfcraft_cos::SaveOptions::default()).ok()
+    });
+    let mut renderer = hidden.map(|bytes| PageRenderer::new(std::sync::Arc::new(bytes), src.config.clone()));
+    let cos = doc.editor.as_ref().map(|e| &e.cos);
+    doc.info
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(i, info)| {
+            let (w, h) = (f64::from(info.width), f64::from(info.height));
+            let to_page = |r: [f64; 4]| -> [f64; 4] {
+                let a = info.user_to_view(r[0] as f32, r[1] as f32);
+                let b = info.user_to_view(r[2] as f32, r[3] as f32);
+                let (xs, ys) = ([f64::from(a[0]), f64::from(b[0])], [h - f64::from(a[1]), h - f64::from(b[1])]);
+                [xs[0].min(xs[1]), ys[0].min(ys[1]), xs[0].max(xs[1]), ys[0].max(ys[1])]
+            };
+            let background = renderer.as_mut().and_then(|r| {
+                let shot = r.render(RenderRequest { page: i, scale: dpi.clamp(36.0, 300.0) / 72.0, ..Default::default() });
+                if shot.error.is_some() || blank(&shot.rgba) {
+                    return None;
+                }
+                let bytes = encode_jpeg(shot.width, shot.height, &shot.rgba, 85).ok()?;
+                Some(pdfcraft_export::Image { ext: "jpg", bytes, rect: [0.0, 0.0, w, h] })
+            });
+            let boxes = match cos.filter(|_| info.rotation == 0) {
+                Some(cos) => pdfcraft_edit::text::reading_paragraphs(cos, i)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(b, lines)| !b.text.trim().is_empty() && !lines.is_empty() && lines.iter().all(|l| l.upright()))
+                    .map(|(b, lines)| {
+                        let f = b.base_font.to_ascii_lowercase();
+                        pdfcraft_export::TextBox {
+                            lines: lines.iter().map(|l| pdfcraft_export::LayoutLine { text: l.text.clone(), rect: to_page(l.rect) }).collect(),
+                            rect: to_page(b.rect),
+                            size: b.size,
+                            bold: b.bold || f.contains("bold") || f.contains("black") || f.contains("heavy"),
+                            italic: b.italic || f.contains("italic") || f.contains("oblique"),
+                            color: b.color,
+                            font: pdfcraft_fonts::faces::family_name(&b.base_font),
+                            rtl: b.rtl,
+                            vertical: b.vertical,
+                        }
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            pdfcraft_export::LayoutPage { width: w, height: h, background, boxes }
+        })
+        .collect()
+}
+
 /// Premultiplied RGBA → an image file of `format`.
 pub fn encode_image(width: u32, height: u32, premultiplied: &[u8], format: ImageFormat) -> Result<Vec<u8>, String> {
     match format {

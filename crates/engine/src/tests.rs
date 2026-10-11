@@ -2990,3 +2990,47 @@ fn recovered_user_passwords_reach_the_renderer_byte_for_byte() {
     assert_eq!(crate::renderer_password(&[0x9A, b'l', 0x9A, b'k', 0xA0]), "ılık€");
     assert_eq!(crate::renderer_password(&[0xC7, b'o', b'k']), "Çok");
 }
+
+/// Exact-layout exports (#773): upright text becomes boxes over a picture of the rest, and a
+/// rotated watermark stays in the picture, out of the boxes and out of flowing text.
+#[test]
+fn exact_layout_exports_put_text_in_boxes_over_the_page_picture() {
+    let pdf = b"%PDF-1.4
+1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj
+3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>> endobj
+4 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>> endobj
+5 0 obj <</Length 179>> stream
+0 0 1 rg 72 600 200 20 re f 0 g BT /F1 14 Tf 72 700 Td (Invoice INV-7) Tj ET BT /F1 60 Tf 0.7 0.7 -0.7 0.7 200 300 Tm 0.8 g (DRAFT) Tj ET
+endstream endobj
+trailer <</Root 1 0 R>>
+%%EOF
+";
+    let mut s = Session::new();
+    let id = s.open("inv.pdf", None, Arc::new(pdf.to_vec()), None).unwrap();
+    let d = s.get(id).unwrap();
+    let pages = export::layout_pages(d, 36.0);
+    assert_eq!(pages.len(), 1);
+    let p = &pages[0];
+    assert_eq!((p.width, p.height), (612.0, 792.0));
+    let texts: Vec<&str> = p.boxes.iter().flat_map(|b| b.lines.iter().map(|l| l.text.as_str())).collect();
+    assert_eq!(texts, ["Invoice INV-7"], "the watermark is not a box");
+    let b = &p.boxes[0];
+    assert!((b.rect[0] - 72.0).abs() < 1.0 && b.rect[1] > 690.0 && b.rect[3] < 720.0 && (b.size - 14.0).abs() < 0.1, "{b:?}");
+    assert_eq!(b.font, "Helvetica");
+    // The picture holds the blue bar (and the watermark), not the upright text.
+    assert!(p.background.as_ref().is_some_and(|i| i.ext == "jpg" && i.bytes.starts_with(&[0xFF, 0xD8])));
+    for (format, part) in [
+        (compare::OfficeFormat::Pptx, &b"ppt/slides/slide1.xml"[..]),
+        (compare::OfficeFormat::DocxLayout, b"word/document.xml"),
+        (compare::OfficeFormat::Xlsx, b"xl/worksheets/sheet1.xml"),
+    ] {
+        let bytes = d.export_office(format);
+        assert!(bytes.starts_with(b"PK") && bytes.windows(part.len()).any(|w| w == part), "{format:?}");
+    }
+    // Flowing text leaves the rotated watermark out.
+    let flowing: Vec<String> = d.export_pages()[0].blocks.iter().map(|b| b.text.clone()).collect();
+    assert_eq!(flowing, ["Invoice INV-7"]);
+    assert_eq!(compare::OfficeFormat::from_extension("PPTX"), Some(compare::OfficeFormat::Pptx));
+    assert_eq!(compare::OfficeFormat::from_extension("xlsx"), Some(compare::OfficeFormat::Xlsx));
+}

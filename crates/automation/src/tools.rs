@@ -863,9 +863,12 @@ pub fn tools() -> Vec<ToolDef> {
                 json!({ "doc": doc(), "field": { "type": "string" }, "event": { "type": "string", "enum": ["keystroke", "format", "validate", "calculate", "mouse_up"] }, "script": { "type": "string" } }),
                 &["doc", "field", "event"],
             )),
-        t("doc_export_office", "Export to Word, HTML or RTF", "Export a PDF ▸ Word (.docx), HTML (.html, one file with images inline) or RTF (.rtf), chosen by path's extension: paragraphs in reading order, headings from larger text, bold and italic, images where they fall, a page break between pages.")
+        t("doc_export_office", "Export to Word, Excel, PowerPoint, HTML or RTF", "Export a PDF ▸ Word (.docx), Excel (.xlsx), PowerPoint (.pptx), HTML (.html, one file with images inline) or RTF (.rtf), chosen by path's extension. Word, HTML and RTF flow: paragraphs in reading order, headings from larger text, bold and italic, borderless tables from aligned text, images where they fall, a page break between pages (rotated text and pale oversized watermarks stay out). Word with layout exact, and PowerPoint, keep each page's look: a picture of the page without its upright text, with that text in editable boxes at its own positions, fonts, sizes and colours (a section or slide per page). Excel: a sheet per page, tables as cells with numbers as numbers.")
             .cmd("export.docx")
-            .with(schema(json!({ "doc": doc(), "path": { "type": "string" } }), &["doc", "path"])),
+            .with(schema(
+                json!({ "doc": doc(), "path": { "type": "string" }, "layout": { "type": "string", "enum": ["flowing", "exact"], "description": "Word only: flowing text (default) or the exact page layout." } }),
+                &["doc", "path"],
+            )),
         t("pdfa_verify", "Verify PDF/A", "Standards ▸ Verify PDF/A compliance: the PDF/A-2b or 3b rules the document breaks (ISO 19005 clause, message, page, whether Save as PDF/A can fix it), plus what it declares.")
             .ro()
             .cmd("standards.pdfa")
@@ -983,11 +986,11 @@ pub fn tools() -> Vec<ToolDef> {
         t(
             "doc_create",
             "Create a PDF",
-            "Create a new, unsaved document and return it like doc_open: `blank` (pages, width, height in points; default 1 US Letter page), `images` (paths of PNG, JPEG, TIFF (every page), GIF or BMP files, one page each at the image's resolution) or `text` (a .txt path, or `text` directly). Save it with doc_save and a path.",
+            "Create a new, unsaved document and return it like doc_open: `blank` (pages, width, height in points; default 1 US Letter page), `images` (paths of PNG, JPEG, TIFF (every page), GIF or BMP files, one page each at the image's resolution) or `text` (a .txt path, or `text` directly) or `office` (`path` of a Word, Excel, PowerPoint, OpenDocument or RTF file, converted by the office suite installed here: LibreOffice, else Microsoft Office on Windows). Save it with doc_save and a path.",
         )
         .with(schema(
             json!({
-                "from": { "type": "string", "enum": ["blank", "images", "text"] },
+                "from": { "type": "string", "enum": ["blank", "images", "text", "office"] },
                 "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                 "dpi": { "type": "number", "minimum": 1, "maximum": 1200, "description": "For images: override the embedded resolution without resampling. 72 gives one point per pixel; omit to use each image's resolution (72 when absent)." },
                 "text": { "type": "string" },

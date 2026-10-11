@@ -494,6 +494,34 @@ impl Face {
     }
 }
 
+/// The family a PDF `/BaseFont` belongs to, as fonts name it ("Times New Roman" for
+/// "ABCDEF+TimesNewRomanPS-BoldMT"): the installed family with that PostScript or family name,
+/// else the name split at its capitals, without a subset tag, style suffix or `PS`/`MT`.
+pub fn family_name(base_font: &str) -> String {
+    let ps = fold(untagged(base_font));
+    let family = base_family(base_font);
+    if std::env::var_os("PDFCRAFT_SYSTEM_FONTS").is_none_or(|v| v != "0")
+        && let Some(e) = installed().iter().find(|e| e.postscript == ps).or_else(|| installed().iter().find(|e| e.family == family))
+    {
+        return e.family_name.clone();
+    }
+    let name = untagged(base_font);
+    let stem = name.split(['-', ',']).next().unwrap_or(name);
+    let stem = ["PSMT", "MT", "PS"].iter().find_map(|s| stem.strip_suffix(s).filter(|r| r.len() > 2)).unwrap_or(stem);
+    let mut out = String::with_capacity(stem.len() + 4);
+    let chars: Vec<char> = stem.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+        let next = chars.get(i + 1).copied();
+        // A capital starts a word after a lower-case letter, or ends a run of capitals ("PTSans").
+        if c.is_uppercase() && prev.is_some_and(|p| p.is_lowercase() || p.is_uppercase() && next.is_some_and(char::is_lowercase)) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The best face to draw `base_font`'s missing glyphs in: the font itself if installed (and its
 /// licence allows embedding), else its look-alike. `None` when neither is available.
 pub fn face_for(base_font: &str, bold: bool, italic: bool) -> Option<Face> {
@@ -526,6 +554,24 @@ mod tests {
         assert_eq!(base_family("Calibri,Bold"), "calibri");
         assert_eq!(base_family("CourierNewPSMT"), "couriernew");
         assert_eq!(fold("Times New Roman"), "timesnewroman");
+    }
+
+    #[test]
+    fn base_font_names_read_as_family_names() {
+        // Without the installed index (another machine's fonts must not matter here).
+        let split = |b: &str| {
+            let name = untagged(b);
+            let stem = name.split(['-', ',']).next().unwrap_or(name);
+            let stem = ["PSMT", "MT", "PS"].iter().find_map(|s| stem.strip_suffix(s).filter(|r| r.len() > 2)).unwrap_or(stem);
+            stem.to_string()
+        };
+        assert_eq!(split("ABCDEF+TimesNewRomanPS-BoldMT"), "TimesNewRoman");
+        assert_eq!(split("ArialMT"), "Arial");
+        if std::env::var_os("PDFCRAFT_SYSTEM_FONTS").is_some_and(|v| v == "0") {
+            assert_eq!(family_name("ABCDEF+TimesNewRomanPS-BoldMT"), "Times New Roman");
+            assert_eq!(family_name("PTSans-Regular"), "PT Sans");
+            assert_eq!(family_name("Calibri,Bold"), "Calibri");
+        }
     }
 
     #[test]

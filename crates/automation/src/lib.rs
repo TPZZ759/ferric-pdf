@@ -1078,6 +1078,12 @@ impl Automation {
                 };
                 (format!("{title}.pdf"), self.session.create_from_text(&title, &text).map_err(failed)?)
             }
+            "office" => {
+                let p = a.opt_str("path")?.ok_or_else(|| ToolError::InvalidArgs("office needs `path`".into()))?;
+                let path = self.resolve(p, false)?;
+                let pdf = pdfcraft_platform::office::to_pdf(&path, std::time::Duration::from_secs(180)).map_err(failed)?;
+                (format!("{}.pdf", path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()), std::sync::Arc::new(pdf))
+            }
             other => return Err(ToolError::InvalidArgs(format!("unknown source {other:?}"))),
         };
         let name = a.opt_str("name")?.map(str::to_owned).unwrap_or(name);

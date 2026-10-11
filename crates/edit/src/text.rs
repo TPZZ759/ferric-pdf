@@ -135,6 +135,11 @@ impl TextLine {
     pub fn origin_baseline(&self) -> f64 {
         self.origin.baseline
     }
+
+    /// Whether the line is drawn upright on the page (no rotation, skew or mirroring).
+    pub fn upright(&self) -> bool {
+        crate::layout::upright(&Matrix(self.origin.tm).then(&Matrix(self.origin.ctm)).0)
+    }
 }
 
 /// What replacing a line did.
@@ -1504,6 +1509,18 @@ pub fn text_blocks(doc: &Document, page: usize) -> Result<Vec<TextBlock>, EditEr
 pub fn reading_blocks(doc: &Document, page: usize) -> Result<Vec<TextBlock>, EditError> {
     let lines = reading_lines(doc, page)?;
     Ok(group_blocks(&lines))
+}
+
+/// [`reading_blocks`] with each paragraph's lines (Export a PDF ▸ exact layout places them).
+pub fn reading_paragraphs(doc: &Document, page: usize) -> Result<Vec<(TextBlock, Vec<TextLine>)>, EditError> {
+    let lines = reading_lines(doc, page)?;
+    Ok(group_blocks(&lines)
+        .into_iter()
+        .map(|b| {
+            let members = b.lines.iter().filter_map(|&i| lines.get(i).cloned()).collect();
+            (b, members)
+        })
+        .collect())
 }
 
 /// Lines that share a left edge, a centre or a right edge (left, centred or right-aligned text).

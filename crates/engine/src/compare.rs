@@ -122,10 +122,14 @@ impl Session {
     }
 }
 
-/// Export a PDF ▸ Word, HTML or RTF.
+/// Export a PDF ▸ Word (flowing text, or the exact layout), Excel, PowerPoint, HTML or RTF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfficeFormat {
     Docx,
+    /// Word keeping each page's layout: text boxes over a picture of the page.
+    DocxLayout,
+    Xlsx,
+    Pptx,
     Html,
     Rtf,
 }
@@ -133,7 +137,9 @@ pub enum OfficeFormat {
 impl OfficeFormat {
     pub fn extension(self) -> &'static str {
         match self {
-            OfficeFormat::Docx => "docx",
+            OfficeFormat::Docx | OfficeFormat::DocxLayout => "docx",
+            OfficeFormat::Xlsx => "xlsx",
+            OfficeFormat::Pptx => "pptx",
             OfficeFormat::Html => "html",
             OfficeFormat::Rtf => "rtf",
         }
@@ -142,6 +148,8 @@ impl OfficeFormat {
     pub fn from_extension(ext: &str) -> Option<OfficeFormat> {
         match ext.to_ascii_lowercase().as_str() {
             "docx" => Some(OfficeFormat::Docx),
+            "xlsx" => Some(OfficeFormat::Xlsx),
+            "pptx" => Some(OfficeFormat::Pptx),
             "html" | "htm" => Some(OfficeFormat::Html),
             "rtf" => Some(OfficeFormat::Rtf),
             _ => None,
@@ -159,19 +167,29 @@ impl crate::Document {
             .iter()
             .enumerate()
             .map(|(i, info)| {
-                let blocks = pdfcraft_edit::reading_blocks(cos, i)
+                // Rotated text (a diagonal watermark, a margin note) has no place in flowing text.
+                // A "paragraph" of short lines (an address, a column of amounts) is lines that
+                // only line up: each stays a line, so tables and addresses keep their breaks.
+                let blocks = pdfcraft_edit::text::reading_paragraphs(cos, i)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|b| !b.text.trim().is_empty())
-                    .map(|b| {
+                    .filter(|(b, lines)| !b.text.trim().is_empty() && lines.iter().all(|l| l.upright()))
+                    .flat_map(|(b, lines)| {
                         let f = b.base_font.to_ascii_lowercase();
-                        pdfcraft_export::Block {
-                            text: b.text,
-                            rect: b.rect,
+                        let block = |text: String, rect: [f64; 4]| pdfcraft_export::Block {
+                            text,
+                            rect,
                             size: b.size,
                             bold: f.contains("bold") || f.contains("black") || f.contains("heavy"),
                             italic: f.contains("italic") || f.contains("oblique"),
-                            color: b.color,
+                            // Flowing formats lose the shading white text sat on: show it in black.
+                            color: if b.color.iter().all(|c| *c > 0.9) { [0.0; 3] } else { b.color },
+                        };
+                        let short = lines.len() > 1 && lines.iter().all(|l| l.text.split_whitespace().count() <= 8 && l.text.chars().count() <= 60);
+                        if short {
+                            lines.iter().map(|l| block(l.text.clone(), l.rect)).collect::<Vec<_>>()
+                        } else {
+                            vec![block(b.text.clone(), b.rect)]
                         }
                     })
                     .collect();
@@ -188,12 +206,18 @@ impl crate::Document {
             .collect()
     }
 
-    /// The document as a Word, HTML or RTF file.
+    /// The document as a Word, Excel, PowerPoint, HTML or RTF file.
     pub fn export_office(&self, format: OfficeFormat) -> Vec<u8> {
-        let pages = self.export_pages();
         let title = self.info.title.clone().unwrap_or_else(|| self.name.trim_end_matches(".pdf").to_string());
         match format {
-            OfficeFormat::Docx => pdfcraft_export::docx(&pages, &title),
+            OfficeFormat::Pptx => return pdfcraft_export::pptx(&crate::export::layout_pages(self, crate::export::LAYOUT_DPI), &title),
+            OfficeFormat::DocxLayout => return pdfcraft_export::docx_layout(&crate::export::layout_pages(self, crate::export::LAYOUT_DPI), &title),
+            _ => {}
+        }
+        let pages = self.export_pages();
+        match format {
+            OfficeFormat::Xlsx => pdfcraft_export::xlsx(&pages, &title),
+            OfficeFormat::Docx | OfficeFormat::DocxLayout | OfficeFormat::Pptx => pdfcraft_export::docx(&pages, &title),
             OfficeFormat::Html => pdfcraft_export::html(&pages, &title).into_bytes(),
             OfficeFormat::Rtf => pdfcraft_export::rtf(&pages).into_bytes(),
         }

@@ -1,14 +1,21 @@
-//! pdfcraft-export — Export a PDF ▸ Word, HTML, RTF (L4).
+//! pdfcraft-export — Export a PDF ▸ Word, HTML, RTF, Excel, PowerPoint (L4).
 //!
 //! The engine reduces each page to [`Page`]: paragraphs (text, box, size, bold/italic) and
-//! images (encoded bytes and box), in reading order. The writers turn that into a flowing
-//! document: headings are the paragraphs set larger than the body text, and images sit where
-//! they fall between paragraphs.
+//! images (encoded bytes and box), in reading order. The flowing writers (Word, HTML, RTF) turn
+//! that into a flowing document: headings are the paragraphs set larger than the body text, and
+//! images sit where they fall between paragraphs. Excel takes the tables found in the text
+//! layout ([`xlsx`]). The exact-layout writers ([`pptx`], [`docx_layout`]) take a
+//! [`LayoutPage`] instead: a picture of the page without its upright text, and that text in
+//! boxes at its own positions.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod layout;
+mod xlsx;
 mod zip;
 
+pub use layout::{Align, LayoutLine, LayoutPage, TextBox, docx_layout, pptx};
+pub use xlsx::xlsx;
 pub use zip::Zip;
 
 /// A paragraph of a page.
@@ -65,6 +72,7 @@ pub struct Table {
 }
 
 /// What goes into the output, in order.
+#[derive(Clone)]
 enum Item<'a> {
     Para(&'a Block, u8),
     /// Owned: tables are detected per page inside [`items`], so they cannot borrow.
@@ -110,10 +118,48 @@ fn is_cell_like(b: &Block) -> bool {
     (b.rect[3] - b.rect[1]) <= b.size * 5.0 && !b.text.trim().is_empty()
 }
 
+/// [`aligned_tables`] with columns of any alignment understood: short blocks whose horizontal
+/// extents overlap are one column (a right-aligned column of amounts and its heading, centred
+/// cells), and are treated as starting where its leftmost member does. Columns form from the
+/// narrowest blocks up; a block that overlaps two columns spans them and joins neither.
+fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
+    let mut adjusted = blocks.to_vec();
+    let mut order: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| is_cell_like(b)).map(|(i, _)| i).collect();
+    order.sort_by(|&a, &b| (blocks[a].rect[2] - blocks[a].rect[0]).total_cmp(&(blocks[b].rect[2] - blocks[b].rect[0])));
+    // Columns: (left, right, members).
+    let mut columns: Vec<(f64, f64, Vec<usize>)> = Vec::new();
+    for i in order {
+        let [x0, _, x1, _] = blocks[i].rect;
+        let hits: Vec<usize> = columns.iter().enumerate().filter(|(_, c)| x0 < c.1 && x1 > c.0).map(|(k, _)| k).collect();
+        match hits.as_slice() {
+            [] => columns.push((x0, x1, vec![i])),
+            [k] => {
+                if let Some(c) = columns.get_mut(*k) {
+                    c.0 = c.0.min(x0);
+                    c.1 = c.1.max(x1);
+                    c.2.push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (left, _, members) in &columns {
+        let spread = members.iter().map(|&i| blocks[i].rect[0]).fold(f64::MIN, f64::max) - left;
+        if members.len() >= 2 && spread > COL_TOL {
+            for &i in members {
+                if let Some(b) = adjusted.get_mut(i) {
+                    b.rect[0] = *left;
+                }
+            }
+        }
+    }
+    aligned_tables(&adjusted)
+}
+
 /// Detect tables in a page's blocks from their text layout: columns are left edges shared by
 /// several short blocks, rows are blocks whose vertical spans overlap. Returns the tables and,
 /// per block, whether a table consumed it (so `items` can drop it from the paragraph flow).
-fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
+fn aligned_tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
     let mut consumed = vec![false; blocks.len()];
     // Candidate columns: cluster the left edges of cell-like blocks.
     let mut xs: Vec<(f64, usize)> = blocks.iter().enumerate().filter(|(_, b)| is_cell_like(b)).map(|(i, b)| (b.rect[0], i)).collect();
@@ -288,6 +334,15 @@ fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
     (out, consumed)
 }
 
+/// A watermark-like paragraph: set far larger than the body text in a pale colour ("DRAFT",
+/// "CONFIDENTIAL"). In a flowing document it would be a giant paragraph that pushes the page's
+/// text onto another page (#773), so it stays out.
+fn watermark(b: &Block, body: f64) -> bool {
+    let [r, g, bl] = b.color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+    b.size >= body * 2.5 && luma >= 0.6 && b.text.chars().count() <= 40
+}
+
 fn items(pages: &[Page]) -> Vec<Item<'_>> {
     let body = body_size(pages);
     let mut out = Vec::new();
@@ -301,7 +356,7 @@ fn items(pages: &[Page]) -> Vec<Item<'_>> {
             .blocks
             .iter()
             .enumerate()
-            .filter(|(bi, _)| !consumed.get(*bi).copied().unwrap_or(false))
+            .filter(|(bi, b)| !consumed.get(*bi).copied().unwrap_or(false) && !watermark(b, body))
             .map(|(_, b)| (b.rect[3], b.rect[0], Item::Para(b, level(b, body))))
             .collect();
         parts.extend(tables.into_iter().map(|t| (t.rect[3], t.rect[0], Item::Table(t))));
@@ -431,23 +486,16 @@ fn run_xml(text: &str, size: f64, bold: bool, italic: bool, color: [f64; 3]) -> 
     format!("<w:r><w:rPr>{rpr}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>", esc(text))
 }
 
-/// One Word table: explicit single borders (so it renders without a table style), a grid sized
+/// One Word table: no borders (the table comes from aligned text; a PDF's own rules are not
+/// read yet, and invented borders change the page's look, #773), a grid sized
 /// from the detected column edges, `gridSpan` for spanning cells, empty cells for holes.
 fn docx_table(t: &Table) -> String {
     let mut edges = t.cols.clone();
     edges.push(t.rect[2]);
     let widths: Vec<i64> = edges.windows(2).map(|w| ((w[1] - w[0]).max(20.0) * 20.0).round().clamp(60.0, 31680.0) as i64).collect();
-    let border = "<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"999999\"/>";
     let mut s = String::from("<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>");
-    for b in [
-        border,
-        "<w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"999999\"/>",
-        "<w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"999999\"/>",
-        "<w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"999999\"/>",
-        "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"999999\"/>",
-        "<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"999999\"/>",
-    ] {
-        s.push_str(b);
+    for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+        s.push_str(&format!("<w:{side} w:val=\"nil\"/>"));
     }
     s.push_str("</w:tblBorders></w:tblPr><w:tblGrid>");
     for w in &widths {
@@ -459,8 +507,10 @@ fn docx_table(t: &Table) -> String {
         for c in row {
             let span = if c.span > 1 { format!("<w:gridSpan w:val=\"{}\"/>", c.span) } else { String::new() };
             let w: i64 = widths.iter().take(c.span.min(widths.len())).sum();
+            // Amounts sit to the right of their cells, as they do on the page.
+            let jc = if matches!(xlsx::value(&c.text), xlsx::Value::Number(..)) { "<w:pPr><w:jc w:val=\"right\"/></w:pPr>" } else { "" };
             s.push_str(&format!(
-                "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>{span}</w:tcPr><w:p>{}</w:p></w:tc>",
+                "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>{span}</w:tcPr><w:p>{jc}{}</w:p></w:tc>",
                 run_xml(&c.text, c.size, c.bold, c.italic, c.color)
             ));
         }
@@ -538,6 +588,20 @@ xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawin
         my / 2,
         my / 2
     );
+    docx_package(&doc, &media, title)
+}
+
+/// The core properties part (`docProps/core.xml`) with the document's title.
+fn core_xml(title: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>{}</dc:title></cp:coreProperties>",
+        esc(title)
+    )
+}
+
+/// A Word package around `word/document.xml` (`doc`): its styles, relationships, the images it
+/// refers to (`rIdImg1`, … in order) and core properties.
+fn docx_package(doc: &str, media: &[(String, &Image)], title: &str) -> Vec<u8> {
     let mut types = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
 <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>\
@@ -566,10 +630,7 @@ xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawin
 <w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:pPr><w:keepNext/><w:spacing w:before=\"240\"/><w:outlineLvl w:val=\"0\"/></w:pPr><w:rPr><w:b/></w:rPr></w:style>\
 <w:style w:type=\"paragraph\" w:styleId=\"Heading2\"><w:name w:val=\"heading 2\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:pPr><w:keepNext/><w:spacing w:before=\"200\"/><w:outlineLvl w:val=\"1\"/></w:pPr><w:rPr><w:b/></w:rPr></w:style>\
 </w:styles>";
-    let core = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>{}</dc:title></cp:coreProperties>",
-        esc(title)
-    );
+    let core = core_xml(title);
     let mut z = Zip::default();
     z.add("[Content_Types].xml", types.as_bytes(), true);
     z.add("_rels/.rels", rels.as_bytes(), true);
@@ -577,7 +638,7 @@ xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawin
     z.add("word/document.xml", doc.as_bytes(), true);
     z.add("word/styles.xml", styles.as_bytes(), true);
     z.add("word/_rels/document.xml.rels", doc_rels.as_bytes(), true);
-    for (name, im) in &media {
+    for (name, im) in media {
         z.add(&format!("word/media/{name}"), &im.bytes, false);
     }
     z.finish()

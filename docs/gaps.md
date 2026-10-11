@@ -154,10 +154,14 @@ update the numbers.
 - **Impact:** scanned documents are a core Pro workflow; clean-up decides quality on phone photos.
 - **Estimate:** 30–55 h. **Doc:** [file-format-parity.md](file-format-parity.md).
 
-### 8. Office export weak, Office import absent
+### 8. Office conversion: HTML, web pages and PostScript remain
 
-- **Missing:** Word export that keeps layout; Excel and PowerPoint export; creating PDFs from Office,
-  HTML, web pages and PostScript; SVG/XML/EPS/PS/JPEG 2000 export.
+- **Done (2026-10-11):** Word with the exact layout and PowerPoint (text boxes over a picture of
+  the page), Excel (tables as cells, numbers as numbers), the #773 fixes in flowing Word
+  (borderless tables, watermarks out, one page), and Create PDF from Office files through the
+  installed office suite (LibreOffice, else Microsoft Office on Windows).
+- **Missing:** creating PDFs from HTML, web pages and PostScript; SVG/XML/EPS/PS/JPEG 2000
+  export; vector shapes as editable shapes in PowerPoint; PDF rules as table borders.
 - **Evidence:** `create.export-docx` partial; [#773](https://github.com/storytold/pdfcraft/issues/773)
   (an invoice converted to Word loses its layout, gains table borders and duplicates pages);
   `create.export-xlsx`, `create.export-pptx`, `create.from-office`, `create.from-html` planned.
@@ -310,6 +314,7 @@ update the numbers.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-10-11 | minor | Gap 8: Excel, PowerPoint and exact-layout Word export; Create PDF from Office |
 | 2026-10-11 | minor | Gap 3: right-to-left and CJK (and vertical) text can be edited |
 | 2026-10-11 | minor | Gap 3: edits keep a subset font word by word; the fallback matches its cap height |
 | 2026-10-11 | minor | Gap 7: OCR reads 66 languages (PP-OCR models); remaining work is clean-up, output modes, Hebrew and Vietnamese |
