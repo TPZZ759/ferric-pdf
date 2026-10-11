@@ -716,6 +716,79 @@ fn reading_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditError
 /// Text → the bytes that show it in the chosen font.
 type Encoder = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
 
+/// Text split for showing: runs in the line's own font (`true`) or in the fallback (`false`).
+/// Whole words stay together: a word goes to the fallback when its own font lacks any of its
+/// characters (an embedded subset usually holds only the glyphs the document used), so a word
+/// never mixes two typefaces. Spaces take the line's font when it has one.
+fn font_runs(text: &str, own: Option<&Metrics>) -> Vec<(bool, String)> {
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    let mut push = |own_font: bool, piece: &str| match runs.last_mut() {
+        Some((f, t)) if *f == own_font => t.push_str(piece),
+        _ => runs.push((own_font, piece.to_string())),
+    };
+    let fits = |piece: &str| own.is_some_and(|m| m.encode(piece).is_some());
+    let mut word = String::new();
+    let mut spaces = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !word.is_empty() {
+                push(fits(&word), &word);
+                word.clear();
+            }
+            spaces.push(c);
+        } else {
+            if !spaces.is_empty() {
+                push(fits(&spaces), &spaces);
+                spaces.clear();
+            }
+            word.push(c);
+        }
+    }
+    if !word.is_empty() {
+        push(fits(&word), &word);
+    }
+    if !spaces.is_empty() {
+        push(fits(&spaces), &spaces);
+    }
+    runs
+}
+
+/// The cap height (glyph units, 1000 to the em) a font's descriptor records, or a CID font's
+/// first descendant's. Type 3 fonts have their own glyph space, so they have none here.
+fn cap_height(doc: &Document, font: &Dict) -> Option<f64> {
+    if font.name(b"Subtype") == Some(b"Type3") {
+        return None;
+    }
+    let descriptor = |d: &Dict| d.get(b"FontDescriptor").map(|o| doc.resolve(o)).and_then(|o| o.as_dict().cloned());
+    let desc = descriptor(font).or_else(|| {
+        let kids = font.get(b"DescendantFonts").map(|o| doc.resolve(o))?;
+        let first = kids.as_array()?.first().cloned()?;
+        descriptor(doc.resolve(&first).as_dict()?)
+    })?;
+    let v = desc.get(b"CapHeight").map(|o| doc.resolve(o)).and_then(|o| o.as_f64())?;
+    (200.0..=1000.0).contains(&v).then_some(v)
+}
+
+/// The standard fonts' cap heights (their AFM metrics).
+fn standard_cap_height(family: crate::added::Family) -> f64 {
+    match family {
+        crate::added::Family::Helvetica => 718.0,
+        crate::added::Family::Times => 662.0,
+        crate::added::Family::Courier => 562.0,
+    }
+}
+
+/// The size a fallback font is set at so its capitals stand as tall as those of the font it
+/// stands in for (Helvetica at Calibri's size looks a size larger). Within a quarter either way.
+fn matched_size(size: f64, own_cap: Option<f64>, fallback_cap: f64) -> f64 {
+    own_cap.map_or(size, |c| size * (c / fallback_cap).clamp(0.75, 1.25))
+}
+
+/// The text of the runs that need the fallback font.
+fn fallback_text(runs: &[(bool, String)]) -> String {
+    runs.iter().filter(|(own, _)| !own).map(|(_, t)| t.as_str()).collect()
+}
+
 fn is_win_ansi_char(c: char) -> bool {
     c == '\t' || pdfcraft_fonts::win_ansi_byte(c).is_some()
 }
@@ -919,6 +992,10 @@ pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) ->
     // The line's own font, when it can show every character.
     let font = fonts_res.get(target.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).map(|d| Metrics::from_dict(doc, &d));
     let reused = font.as_ref().and_then(|m| m.encode(&text));
+    // Words the line's font can't show go to a fallback; the rest keep the font.
+    let runs = font_runs(&text, font.as_ref());
+    let mixed = runs.iter().any(|(own, _)| *own) && runs.iter().any(|(own, _)| !own);
+    let fallback_for = if mixed { fallback_text(&runs) } else { text.clone() };
     let mut substituted = None;
     let mut replacement: Vec<Op> = Vec::new();
     // ' and " also move to the next line; keep that.
@@ -934,37 +1011,49 @@ pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) ->
     match reused {
         Some(bytes) => replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(bytes))])),
         None => {
-            if needs_type3(&text) {
-                let fallback = type3_font(doc, &mut fonts_res, &text, source_family(&target.base_font), target.bold)?;
-                let bytes = type3_encode(&fallback, &text)
-                    .ok_or_else(|| EditError::Invalid(format!("\"{text}\" can't be shown by the Japanese fallback")))?;
-                let size = font_size_before(&ops, first).unwrap_or(target.size);
-                replacement.push(Op::new("Tf", vec![Object::name(&fallback.name), pdfcraft_content::num(size)]));
-                replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(bytes))]));
-                replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
+            // The size in text space: the current Tf's size.
+            let size = font_size_before(&ops, first).unwrap_or(target.size);
+            let own_cap = fonts_res.get(target.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).and_then(|d| cap_height(doc, &d));
+            let mut fallback_size = size;
+            let (fallback_name, encode): (String, Encoder) = if needs_type3(&fallback_for) {
+                let fallback = type3_font(doc, &mut fonts_res, &fallback_for, source_family(&target.base_font), target.bold)?;
                 substituted = Some(format!("{} Type3", fallback.family));
+                let name = fallback.name.clone();
+                (name, Box::new(move |s: &str| type3_encode(&fallback, s)))
             } else {
-                let win = pdfcraft_fonts::win_ansi(&text);
+                let win = pdfcraft_fonts::win_ansi(&fallback_for);
                 // WinAnsi turns what it can't show into '?'; refuse rather than print the wrong thing.
                 let back: String = win.iter().map(|b| char::from_u32(u32::from(*b)).unwrap_or('?')).collect();
-                if text.chars().zip(back.chars()).any(|(a, b)| b == '?' && a != '?') {
+                if fallback_for.chars().zip(back.chars()).any(|(a, b)| b == '?' && a != '?') {
                     return Err(EditError::Invalid(format!("\"{text}\" has characters neither {} nor Helvetica can show", target.base_font)));
                 }
-                // The size in text space: the current Tf's size.
-                let size = font_size_before(&ops, first).unwrap_or(target.size);
                 let family = source_family(&target.base_font);
                 let base = family.base_font(target.bold, target.italic);
                 let substitute_name = format!("PCEd{}", base.replace('-', ""));
-                replacement.push(Op::new("Tf", vec![Object::name(&substitute_name), pdfcraft_content::num(size)]));
-                replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(win))]));
-                replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
+                fallback_size = matched_size(size, own_cap, standard_cap_height(family));
                 substituted = Some(base.to_string());
                 let mut f = Dict::new();
                 f.set(b"Type".to_vec(), Object::name("Font"));
                 f.set(b"Subtype".to_vec(), Object::name("Type1"));
                 f.set(b"BaseFont".to_vec(), Object::name(base));
                 f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
-                fonts_res.set(substitute_name.into_bytes(), Object::Dict(f));
+                fonts_res.set(substitute_name.clone().into_bytes(), Object::Dict(f));
+                (substitute_name, Box::new(|s: &str| Some(pdfcraft_fonts::win_ansi(s))))
+            };
+            let runs = if mixed { runs } else { vec![(false, text.clone())] };
+            let mut current: Option<bool> = None;
+            for (own, piece) in &runs {
+                let bytes = if *own { font.as_ref().and_then(|m| m.encode(piece)) } else { encode(piece) }
+                    .ok_or_else(|| EditError::Invalid(format!("\"{piece}\" can't be shown")))?;
+                if current != Some(*own) {
+                    let (name, at) = if *own { (target.font.as_str(), size) } else { (fallback_name.as_str(), fallback_size) };
+                    replacement.push(Op::new("Tf", vec![Object::name(name), pdfcraft_content::num(at)]));
+                    current = Some(*own);
+                }
+                replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(bytes))]));
+            }
+            if current != Some(true) {
+                replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
             }
         }
     }
@@ -1171,11 +1260,20 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
     }
     let o_state = ts_state.clone();
     let metrics = fonts_res.get(font_name.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).map(|d| Metrics::from_dict(doc, &d));
-    let reuse = style.family.is_none() && style.bold.is_none() && metrics.as_ref().is_some_and(|m| m.encode(&text).is_some());
+    let own_style = style.family.is_none() && style.bold.is_none();
+    let reuse = own_style && metrics.as_ref().is_some_and(|m| m.encode(&text).is_some());
+    // With the paragraph's own style, words its font can't show go to a fallback and the rest
+    // keep the font; a chosen family or weight sets the whole paragraph in it.
+    let own_metrics = metrics.as_ref().filter(|_| own_style);
+    let mixed = !reuse && own_metrics.is_some() && font_runs(&text, own_metrics).iter().any(|(own, _)| *own);
+    let fallback_for = if mixed { fallback_text(&font_runs(&text, own_metrics)) } else { text.clone() };
     // The chosen style also determines the real Japanese fallback outlines and advances.
     let (family, bold, italic) = style.family.unwrap_or((source_family(&b.base_font), b.bold, b.italic));
     let bold = style.bold.unwrap_or(bold);
-    let type3 = if !reuse && needs_type3(&text) { Some(type3_font(doc, &mut fonts_res, &text, family, bold)?) } else { None };
+    let type3 = if !reuse && needs_type3(&fallback_for) { Some(type3_font(doc, &mut fonts_res, &fallback_for, family, bold)?) } else { None };
+    // A standard fallback for the paragraph's own style is sized to match its capitals.
+    let own_cap = fonts_res.get(font_name.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).and_then(|d| cap_height(doc, &d));
+    let fsize = if own_style && type3.is_none() { matched_size(size, own_cap, standard_cap_height(family)) } else { size };
     let std_width = move |s: &str, size: f64| -> f64 {
         match family {
             crate::added::Family::Courier => s.chars().count() as f64 * 0.6 * size,
@@ -1196,23 +1294,44 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
         None if members.len() == 1 => (b.rect[2] - b.rect[0]).max(size * k).max(p.crop(doc)[2] - 36.0 - (b.rect[0] + dx)),
         None => (b.rect[2] - b.rect[0]).max(size * k),
     };
-    let advance = |s: &str| -> f64 {
-        let t = match (&metrics, reuse) {
-            (Some(m), true) => m
-                .encode(s)
-                .map(|bytes| {
-                    m.codes(&bytes)
-                        .iter()
-                        .map(|(c, l)| m.width(*c) * size + o_state.char_spacing + if m.is_space(*c, *l) { o_state.word_spacing } else { 0.0 })
-                        .sum::<f64>()
-                })
-                .unwrap_or(0.0),
-            _ if let Some(fallback) = &type3 => {
+    // Width in text space of a piece in the paragraph's own font, and in the fallback.
+    let own_width = |m: &Metrics, s: &str| -> f64 {
+        m.encode(s)
+            .map(|bytes| {
+                m.codes(&bytes)
+                    .iter()
+                    .map(|(c, l)| m.width(*c) * size + o_state.char_spacing + if m.is_space(*c, *l) { o_state.word_spacing } else { 0.0 })
+                    .sum::<f64>()
+            })
+            .unwrap_or(0.0)
+    };
+    let fallback_width = |s: &str| -> f64 {
+        match &type3 {
+            Some(fallback) => {
                 fallback.codes.iter().map(|(ch, _, width)| s.chars().filter(|c| c == ch).count() as f64 * width * size).sum::<f64>()
                     + s.chars().count() as f64 * o_state.char_spacing
             }
-            _ => std_width(s, size) + s.chars().count() as f64 * o_state.char_spacing,
-        };
+            None => std_width(s, fsize) + s.chars().count() as f64 * o_state.char_spacing,
+        }
+    };
+    // How a line is shown: its runs, own font (`true`) or fallback.
+    let runs_of = |s: &str| -> Vec<(bool, String)> {
+        if reuse {
+            vec![(true, s.to_string())]
+        } else if mixed {
+            font_runs(s, own_metrics)
+        } else {
+            vec![(false, s.to_string())]
+        }
+    };
+    let advance = |s: &str| -> f64 {
+        let t: f64 = runs_of(s)
+            .iter()
+            .map(|(own, piece)| match (own, &metrics) {
+                (true, Some(m)) => own_width(m, piece),
+                _ => fallback_width(piece),
+            })
+            .sum();
         t * o_state.scale * k
     };
     let wrapped = wrap(&text, width + 0.5, advance);
@@ -1226,10 +1345,10 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
         substituted = Some(format!("{} Type3", fallback.family));
         (name, Box::new(move |s: &str| type3_encode(&encoder, s)))
     } else {
-        let win = pdfcraft_fonts::win_ansi(&text);
+        let win = pdfcraft_fonts::win_ansi(&fallback_for);
         let back: String = win.iter().map(|c| char::from_u32(u32::from(*c)).unwrap_or('?')).collect();
         let base = family.base_font(bold, italic);
-        if text.chars().zip(back.chars()).any(|(a, c)| c == '?' && a != '?') {
+        if fallback_for.chars().zip(back.chars()).any(|(a, c)| c == '?' && a != '?') {
             return Err(EditError::Invalid(format!("\"{text}\" has characters neither {} nor {base} can show", b.base_font)));
         }
         let mut f = Dict::new();
@@ -1267,7 +1386,9 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
     block_ops.push(Op::new("BT", vec![]));
     let mut state = o_state.clone();
     state.word_spacing = 0.0;
-    state.font = Some((show_font, size));
+    // Mixed paragraphs start in whichever font their first run uses.
+    let starts_own = mixed && wrapped.first().and_then(|l| runs_of(l).first().map(|r| r.0)).unwrap_or(false);
+    state.font = Some(if starts_own || reuse { (font_name.clone(), size) } else { (show_font.clone(), fsize) });
     if let Some([r, g, bl]) = style.color {
         state.fill = vec![Op::new("rg", vec![n(r), n(g), n(bl)])];
     }
@@ -1283,10 +1404,11 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
         }
     };
     // Justify: word spacing (single-byte code 32 only) so each line but the last fills the width.
-    let single_byte = !reuse || metrics.as_ref().is_some_and(|m| !m.composite);
+    let single_byte = if reuse || mixed { metrics.as_ref().is_some_and(|m| !m.composite) } else { true };
     let justify = style.align == Some(crate::added::Align::Justify) && single_byte;
     let mut x = 0.0;
     let mut tw_set = 0.0;
+    let mut current_font = state.font.as_ref().map(|(f, _)| f.clone());
     let mut underlines: Vec<(f64, f64, f64)> = Vec::new(); // (x0, x1, y) in text space
     for (i, line) in wrapped.iter().enumerate() {
         let dx = offset(line);
@@ -1301,8 +1423,18 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
             block_ops.push(Op::new("Tw", vec![n(tw)]));
             tw_set = tw;
         }
-        let bytes = encode(line).ok_or_else(|| EditError::Invalid(format!("\"{line}\" can't be shown")))?;
-        block_ops.push(Op::new("Tj", vec![Object::String(PdfString::literal(bytes))]));
+        for (own, piece) in runs_of(line) {
+            let (name, bytes) = match (own, &metrics) {
+                (true, Some(m)) if !reuse => (&font_name, m.encode(&piece)),
+                _ => (if own { &font_name } else { &show_font }, encode(&piece)),
+            };
+            let bytes = bytes.ok_or_else(|| EditError::Invalid(format!("\"{piece}\" can't be shown")))?;
+            if mixed && current_font.as_deref() != Some(name.as_str()) {
+                block_ops.push(Op::new("Tf", vec![Object::name(name), n(if *name == font_name { size } else { fsize })]));
+                current_font = Some(name.clone());
+            }
+            block_ops.push(Op::new("Tj", vec![Object::String(PdfString::literal(bytes))]));
+        }
         let w = (advance(line) + tw * spaces as f64 * o_state.scale * k) / k;
         underlines.push((dx, dx + w, -(i as f64) * lead - size * 0.12));
     }

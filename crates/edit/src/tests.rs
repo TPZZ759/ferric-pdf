@@ -2059,3 +2059,70 @@ fn invisible_text_fonts_are_type3_with_unicode_meanings_and_are_reused_by_name()
     assert!(stamp_invisible_text(&mut doc, 0, "OCR", content.clone(), &[("PCOcr3".to_string(), Vec::new())]).is_err());
     assert_eq!(stamp_invisible_text(&mut doc, 9, "OCR", content, &fonts), Err(EditError::NoSuchPage(9)));
 }
+
+#[test]
+fn words_the_subset_can_show_keep_its_font_and_only_the_others_fall_back() {
+    // F2 is a subset with glyphs for "a" and "b" only (no space, no "c").
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    let r = text::replace_line(&mut doc, 0, 0, "ab abc ba").unwrap();
+    assert_eq!(r.substituted.as_deref(), Some("Helvetica"), "some words needed the fallback");
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    // "ab" in the subset, " abc " (no glyph for c or the space) in Helvetica, "ba" back in it.
+    let order: Vec<&str> = content.split_whitespace().filter(|t| *t == "/F2" || *t == "/PCEdHelvetica").collect();
+    assert_eq!(order, ["/F2", "/F2", "/PCEdHelvetica", "/F2"], "{content}");
+    assert!(content.contains("(ab) Tj") && content.contains("( abc ) Tj") && content.contains("(ba) Tj"), "{content}");
+    let doc = reopen(&doc);
+    let text: String = text::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(" ");
+    assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["ab", "abc", "ba"]);
+
+    // The same for a paragraph rewrite.
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    let r = text::replace_block(&mut doc, 0, 0, "ab abc ba").unwrap();
+    assert_eq!(r.substituted.as_deref(), Some("Helvetica"));
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(content.contains("/F2 10 Tf") && content.contains("/PCEdHelv 10 Tf"), "{content}");
+    assert!(content.contains("(ab) Tj") && content.contains("(ba) Tj"), "{content}");
+    let doc = reopen(&doc);
+    let text: String = text::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(" ");
+    assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["ab", "abc", "ba"]);
+
+    // Text the subset can show whole stays in it, with nothing substituted.
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    assert_eq!(text::replace_line(&mut doc, 0, 0, "abba").unwrap().substituted, None);
+}
+
+#[test]
+fn a_standard_fallback_is_sized_to_the_capitals_of_the_font_it_stands_in_for() {
+    // The subset's descriptor says its capitals are 631/1000 em tall (Calibri); Helvetica's are 718.
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    let r = pdfcraft_cos::ObjRef::new(6, 0);
+    let mut font = doc.get(r).as_dict().unwrap().clone();
+    let mut descriptor = pdfcraft_cos::Dict::new();
+    descriptor.set(b"Type".to_vec(), pdfcraft_cos::Object::name("FontDescriptor"));
+    descriptor.set(b"FontName".to_vec(), pdfcraft_cos::Object::name("ABCDEF+Arial"));
+    descriptor.set(b"CapHeight".to_vec(), pdfcraft_cos::Object::Int(631));
+    font.set(b"FontDescriptor".to_vec(), pdfcraft_cos::Object::Dict(descriptor));
+    doc.set(r, pdfcraft_cos::Object::Dict(font));
+    let size_of = |doc: &Document, name: &str| -> Vec<f64> {
+        joined_ops(doc)
+            .1
+            .iter()
+            .filter(|o| o.is("Tf") && o.operands.first() == Some(&pdfcraft_cos::Object::name(name)))
+            .filter_map(|o| o.operands.get(1)?.as_f64())
+            .collect()
+    };
+    let mut line = doc.clone();
+    text::replace_line(&mut line, 0, 0, "ab abc").unwrap();
+    let sizes = size_of(&line, "PCEdHelvetica");
+    assert!(!sizes.is_empty() && sizes.iter().all(|s| (s - 10.0 * 631.0 / 718.0).abs() < 0.01), "{sizes:?}");
+    assert!(size_of(&line, "F2").iter().all(|s| (s - 10.0).abs() < 1e-9), "the subset keeps its size");
+    let mut block = doc.clone();
+    text::replace_block(&mut block, 0, 0, "ab abc").unwrap();
+    let sizes = size_of(&block, "PCEdHelv");
+    assert!(!sizes.is_empty() && sizes.iter().all(|s| (s - 10.0 * 631.0 / 718.0).abs() < 0.01), "{sizes:?}");
+    // A family the user picks is set at the size asked for.
+    let mut chosen = doc.clone();
+    let style = text::BlockStyle { family: Some((crate::added::Family::Times, false, false)), ..Default::default() };
+    text::rewrite_block(&mut chosen, 0, 0, Some("ab abc"), &style).unwrap();
+    assert!(size_of(&chosen, "PCEdTimesRoman").iter().all(|s| (s - 10.0).abs() < 1e-9));
+}

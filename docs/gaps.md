@@ -83,8 +83,10 @@ update the numbers.
 
 ### 3. Editing existing text is fragile on real files
 
-- **Missing:** robust in-place editing of text PdfCraft didn't write: subset fonts without the
-  needed glyphs, CJK and right-to-left text, rotated text, lists, superscript/subscript, keeping
+- **Done:** words a subset font can show keep it; only words it lacks glyphs for fall back, to
+  the standard font of the same style sized to the original's cap height (2026-10-11).
+- **Missing:** robust in-place editing of text PdfCraft didn't write: glyphs a subset lacks drawn
+  in the original typeface, CJK and right-to-left text, rotated text, lists, superscript/subscript, keeping
   structure tags, find and replace in edit mode; vector and object editing; arrange and align.
 - **Evidence:** `edit.text-edit` is partial (font reused or Helvetica substituted);
   `edit.rtl-cjk-editing`, `edit.rotated-text-editing`, `edit.keep-tags-on-edit`,
@@ -303,6 +305,7 @@ update the numbers.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-10-11 | minor | Gap 3: edits keep a subset font word by word; the fallback matches its cap height |
 | 2026-10-11 | minor | Gap 7: OCR reads 66 languages (PP-OCR models); remaining work is clean-up, output modes, Hebrew and Vietnamese |
 | 2026-10-10 | minor | Removed the alpha markers: with the cross-app gate rule, gaps 1 and 8 are partial sub-cases, not blockers; stage alpha |
 | 2026-10-10 | minor | Marked the alpha blockers (gap 1 and the Office part of gap 8) after the core-workflow gate put the stage at pre-alpha |
