@@ -628,9 +628,12 @@ impl Metrics {
         }
     }
 
-    /// Whether `code` shows exactly `c` and has a glyph for it.
+    /// Whether `code` shows exactly `c` and has a glyph for it. A CID font's explicit ToUnicode
+    /// entry counts as one: writers map the codes they used, and leave glyphs of the default
+    /// width (every ideograph, often) out of `/W`.
     fn shows(&self, code: u32, c: char) -> bool {
-        self.unicode.text(code).is_some_and(|t| t.chars().eq(std::iter::once(c))) && self.has_glyph(code)
+        self.unicode.text(code).is_some_and(|t| t.chars().eq(std::iter::once(c)))
+            && (self.has_glyph(code) || self.composite && self.unicode.explicit.contains_key(&code))
     }
 
     /// The bytes that show `text` in this font, or `None` if some character has no code or

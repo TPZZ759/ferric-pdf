@@ -2169,3 +2169,93 @@ fn missing_glyphs_are_drawn_in_the_documents_own_typeface_when_it_is_available()
     let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
     assert_ne!(text::replace_line(&mut doc, 0, 0, "ab \u{4e2d}").map(|r| r.substituted).ok().flatten().as_deref(), Some("Inter (installed)"));
 }
+
+/// A page whose font F3 shows codes a, b, c, d as `chars` (its ToUnicode), each glyph 600 wide,
+/// with code 32 a space, and `content` as its page content.
+fn mapped_page(content: &str, chars: [char; 4]) -> Document {
+    let hex = |c: char| c.encode_utf16(&mut [0u16; 2]).iter().map(|u| format!("{u:04X}")).collect::<String>();
+    let cmap = format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 5 beginbfchar <20> <0020> <61> <{}> <62> <{}> <63> <{}> <64> <{}> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end",
+        hex(chars[0]),
+        hex(chars[1]),
+        hex(chars[2]),
+        hex(chars[3])
+    );
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F3 5 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+NeutralFace /FirstChar 32 /LastChar 100 /Widths [600 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 600 600 600 600] /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    Document::open(Arc::new(out)).unwrap()
+}
+
+#[test]
+fn right_to_left_lines_drawn_in_runs_read_as_typed_and_keep_their_right_edge() {
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    // Hebrew "אבג דא" drawn right to left, as writers do: display order, each word its own run
+    // in its own text object. a=א b=ב c=ג d=ד; the right word "אבג" reads "גבא" left to right.
+    let mut doc =
+        mapped_page("BT /F3 10 Tf 400 700 Td (ad) Tj ET BT /F3 10 Tf 412 700 Td ( ) Tj ET BT /F3 10 Tf 418 700 Td (cba) Tj ET", ['א', 'ב', 'ג', 'ד']);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].text, "אבג דא");
+    assert!(lines[0].rtl);
+    let right = lines[0].rect[2];
+    // Retyped shorter, in the font's own glyphs: drawn in display order and moved right so it
+    // still ends where the line did.
+    let r = text::replace_line(&mut doc, 0, 0, "בג דא").unwrap();
+    assert_eq!(r.substituted, None);
+    let (joined, ops) = joined_ops(&reopen(&doc));
+    assert!(joined.contains("(ad cb) Tj"), "{joined}");
+    assert!(ops.iter().any(|o| o.is("TJ") && o.operands.first().and_then(|a| a.as_array()).is_some_and(|a| a.len() == 1)), "{joined}");
+    let doc = reopen(&doc);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!((lines.len(), lines[0].text.as_str()), (1, "בג דא"));
+    assert!((lines[0].rect[2] - right).abs() < 0.5, "right edge {} → {}", right, lines[0].rect[2]);
+}
+
+#[test]
+fn vertical_text_drawn_a_character_at_a_time_is_one_line_rewritten_down_its_column() {
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    // 日本語文 down a column, one character per text object, each 12 below the last.
+    let content =
+        "BT /F3 12 Tf 100 700 Td (a) Tj ET BT /F3 12 Tf 100 688 Td (b) Tj ET BT /F3 12 Tf 100 676 Td (c) Tj ET BT /F3 12 Tf 100 664 Td (d) Tj ET";
+    let mut doc = mapped_page(content, ['日', '本', '語', '文']);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].vertical);
+    assert_eq!(lines[0].text, "日本語文");
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert!(blocks.len() == 1 && blocks[0].vertical);
+    text::replace_line(&mut doc, 0, 0, "文語本").unwrap();
+    let doc = reopen(&doc);
+    let (joined, ops) = joined_ops(&doc);
+    // One text matrix per character, each a size lower.
+    let ys: Vec<f64> = ops.iter().filter(|o| o.is("Tm")).filter_map(|o| o.operands.get(5)?.as_f64()).collect();
+    assert!(ys.len() >= 3 && ys.windows(2).filter(|w| (w[0] - w[1] - 12.0).abs() < 1e-6).count() >= 2, "{joined}");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert!(lines.len() == 1 && lines[0].vertical && lines[0].text == "文語本", "{lines:?}");
+}
+
+#[test]
+fn horizontal_east_asian_text_is_not_mistaken_for_vertical() {
+    // The same characters side by side are an ordinary line.
+    let doc = mapped_page("BT /F3 12 Tf 100 700 Td (abcd) Tj ET", ['日', '本', '語', '文']);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!((lines.len(), lines[0].vertical, lines[0].text.as_str()), (1, false, "日本語文"));
+}

@@ -87,8 +87,11 @@ update the numbers.
   from the same font installed on the machine (when its licence allows embedding), else an open
   metric-compatible look-alike, else the standard font sized to the original's cap height
   (2026-10-11).
+- **Done:** right-to-left (Arabic, Hebrew) and CJK editing, including vertical text drawn a
+  character at a time (2026-10-11, #766).
 - **Missing:** robust in-place editing of text PdfCraft didn't write: look-alikes for fonts
-  beyond Calibri, Cambria, Arial/Helvetica, Times and Courier; CJK and right-to-left text, rotated text, lists, superscript/subscript, keeping
+  beyond Calibri, Cambria, Arial/Helvetica, Times and Courier; scripts that need OpenType
+  shaping (Indic, Thai), rotated text, lists, superscript/subscript, keeping
   structure tags, find and replace in edit mode; vector and object editing; arrange and align.
 - **Evidence:** `edit.text-edit` is partial (font reused or Helvetica substituted);
   `edit.rtl-cjk-editing`, `edit.rotated-text-editing`, `edit.keep-tags-on-edit`,
@@ -307,6 +310,7 @@ update the numbers.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-10-11 | minor | Gap 3: right-to-left and CJK (and vertical) text can be edited |
 | 2026-10-11 | minor | Gap 3: edits keep a subset font word by word; the fallback matches its cap height |
 | 2026-10-11 | minor | Gap 7: OCR reads 66 languages (PP-OCR models); remaining work is clean-up, output modes, Hebrew and Vietnamese |
 | 2026-10-10 | minor | Removed the alpha markers: with the cross-app gate rule, gaps 1 and 8 are partial sub-cases, not blockers; stage alpha |

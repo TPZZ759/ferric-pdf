@@ -1983,11 +1983,11 @@ title = "Edit right-to-left and CJK text"
 area = "C"
 tier = "P1"
 milestone = "M7"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "shipped"
+commands = ["edit.edit_text"]
+tools = ["text_lines", "text_paragraphs", "text_edit"]
+evidence = ["crates/edit/src/tests.rs::right_to_left_lines_drawn_in_runs_read_as_typed_and_keep_their_right_edge", "crates/edit/src/tests.rs::vertical_text_drawn_a_character_at_a_time_is_one_line_rewritten_down_its_column", "crates/edit/src/tests.rs::horizontal_east_asian_text_is_not_mistaken_for_vertical", "crates/edit/src/bidi.rs::display_order_reads_back_as_typed", "crates/edit/src/bidi.rs::arabic_letters_take_their_joined_forms", "crates/edit/src/bidi.rs::typed_text_is_drawn_in_display_order_with_mirrored_brackets"]
+notes = "Arabic and Hebrew lines read in logical order (direction runs joined, presentation forms and shared Persian glyphs normalised) and are written joined (presentation forms), in display order, kept to their right edge; paragraphs rewrap right to left. CJK reads radicals as ideographs, falls back per character, and vertical text drawn a character at a time is one line rewritten down its column. Missing: Indic and other scripts needing OpenType shaping, mixed fonts within a vertical column, vertical text in Identity-V fonts, ruby."
 
 [[feature]]
 id = "edit.rotated-text-editing"
