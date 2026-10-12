@@ -708,6 +708,17 @@ fn a_word_drawn_in_pieces_is_edited_whole() {
 }
 
 #[test]
+fn a_scanned_paragraph_or_line_given_its_own_text_is_left_as_it_was() {
+    let (mut doc, _) = flate_scan(0);
+    let before = pdfcraft_cos::write_incremental(&doc, &pdfcraft_cos::SaveOptions::default()).unwrap();
+    let blocks = crate::text_blocks(&doc, 0).unwrap();
+    crate::text::replace_block(&mut doc, 0, 0, &blocks[0].text).unwrap();
+    crate::text::replace_line(&mut doc, 0, 0, "Hello world").unwrap();
+    let after = pdfcraft_cos::write_incremental(&doc, &pdfcraft_cos::SaveOptions::default()).unwrap();
+    assert_eq!(before, after, "an unchanged scanned paragraph must not repaint the scan");
+}
+
+#[test]
 fn a_mixed_script_word_on_a_scan_gets_a_face_per_script() {
     let found = pdfcraft_fonts::faces::look_alike_dirs()
         .iter()

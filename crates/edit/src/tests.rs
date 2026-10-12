@@ -3086,6 +3086,232 @@ fn horizontal_east_asian_text_is_not_mistaken_for_vertical() {
     assert_eq!((lines.len(), lines[0].vertical, lines[0].text.as_str()), (1, false, "日本語文"));
 }
 
+// ---- edit fidelity: unchanged words keep their operators -------------------------------------------
+
+/// A paragraph of three Helvetica lines with kerning, character and word spacing, and a line
+/// whose middle run is a subscript (rise).
+const STYLED_PARAGRAPH: &str = "BT /F1 12 Tf 0.5 Tc 1.5 Tw 14 TL 72 700 Td [(The) -40 ( quick br) 20 (own)] TJ T* [(fox ju) -30 (mps)] TJ T* (over the dog) Tj ET \
+BT /F1 12 Tf 72 600 Td (Water is H) Tj -3 Ts (2) Tj 0 Ts (O and more) Tj ET";
+
+#[test]
+fn an_unchanged_paragraph_or_line_changes_nothing() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    let before = streams(&doc, 0);
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    let lines = text::text_lines(&doc, 0).unwrap();
+    for (i, b) in blocks.iter().enumerate() {
+        assert_eq!(text::replace_block(&mut doc, 0, i, &b.text).unwrap().substituted, None);
+    }
+    for (i, l) in lines.iter().enumerate() {
+        assert_eq!(text::replace_line(&mut doc, 0, i, &l.text).unwrap().substituted, None);
+    }
+    assert_eq!(streams(&doc, 0), before, "identity edits must leave the content as it was");
+}
+
+#[test]
+fn retyping_a_word_patches_only_its_run_and_keeps_kerning_and_spacing() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, "The quick brown fox jumps over the dog");
+    text::replace_block(&mut doc, 0, 0, "The quick brown fox jumps over the god").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    // The other lines, their kerning and the spacing operators are as they were.
+    for kept in ["0.5 Tc 1.5 Tw 14 TL 72 700 Td [(The) -40 ( quick br) 20 (own)] TJ T* [(fox ju) -30 (mps)] TJ T*", "(Water is H) Tj -3 Ts (2) Tj"] {
+        assert!(s.contains(kept), "{kept:?} missing from {s}");
+    }
+    assert!(!s.contains("over the dog"), "{s}");
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, "The quick brown fox jumps over the god");
+    assert_eq!(blocks[0].lines.len(), 3);
+}
+
+#[test]
+fn retyping_inside_a_kerned_run_keeps_the_kerning_of_the_words_around_it() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    // "quick" sits in a TJ with kerning on both sides.
+    text::replace_line(&mut doc, 0, 0, "The kciuq brown").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("(The) -40 ( kciuq br) 20 (own)"), "{s}");
+    assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "The kciuq brown");
+}
+
+#[test]
+fn a_word_typed_after_a_subscript_keeps_the_runs_rise() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let i = lines.iter().position(|l| l.text == "Water is H2O and more").unwrap();
+    text::replace_line(&mut doc, 0, i, "Water is H2O and less").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("(Water is H) Tj -3 Ts (2) Tj 0 Ts"), "{s}");
+    assert!(s.contains("(O and less) Tj"), "{s}");
+}
+
+#[test]
+fn a_word_too_long_for_its_line_is_rewrapped_instead_of_patched() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    let long = "The quick brown fox jumps over the extraordinarily longwinded dog";
+    text::replace_block(&mut doc, 0, 0, long).unwrap();
+    let doc = reopen(&doc);
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, long);
+    // Rewrapped to the paragraph's width: no line reaches past it by more than a word.
+    assert!(blocks[0].lines.len() > 3, "{blocks:?}");
+}
+
+#[test]
+fn a_run_that_would_overlap_text_placed_after_it_is_not_patched() {
+    // "world" is placed 40 units after "Hello" starts: a longer first word would run into it.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Hello) Tj 40 0 Td (world) Tj ET");
+    text::replace_line(&mut doc, 0, 0, "Hellooooooo world").unwrap();
+    let doc = reopen(&doc);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].text, "Hellooooooo world");
+    let r = lines[0].rect;
+    assert!(r[2] - r[0] > 80.0, "the line is laid out again: {r:?}");
+}
+
+#[test]
+fn a_rewrapped_paragraph_keeps_its_word_spacing_render_mode_and_stroke() {
+    let mut doc = text_page("BT /F1 12 Tf 2 Tw 1 Tr 0.5 w 1 0 0 RG 14 TL 72 700 Td (one two three) Tj T* (four five six) Tj ET");
+    text::replace_block(&mut doc, 0, 0, "one two three four five six seven eight nine ten eleven twelve").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    for kept in ["2 Tw", "1 Tr", "0.5 w", "1 0 0 RG"] {
+        assert!(s.matches(kept).count() >= 2, "{kept:?} not kept in the rewritten paragraph: {s}");
+    }
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "one two three four five six seven eight nine ten eleven twelve");
+}
+
+#[test]
+fn text_after_a_rewritten_paragraph_in_the_same_text_object_stays_in_place() {
+    // A paragraph rewritten in a new colour, with text drawn after it in the same text object
+    // (placed from where the paragraph's last run ended): that text keeps its place.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Plain then ) Tj /F2 12 Tf (ab) Tj /F1 12 Tf ( after it) Tj 0 -300 Td (Far away text) Tj ET");
+    let before = text::text_lines(&doc, 0).unwrap();
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    let i = blocks.iter().position(|b| b.text.contains("ab")).unwrap();
+    assert!(!blocks[i].text.contains("Far away"), "{blocks:?}");
+    let style = text::BlockStyle { color: Some([1.0, 0.0, 0.0]), ..Default::default() };
+    text::rewrite_block(&mut doc, 0, i, None, &style).unwrap();
+    let doc = reopen(&doc);
+    let after = text::text_lines(&doc, 0).unwrap();
+    let find = |ls: &[text::TextLine]| ls.iter().find(|l| l.text.trim() == "Far away text").map(|l| l.rect).unwrap();
+    let (a, b) = (find(&before), find(&after));
+    assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01), "moved: {a:?} → {b:?}");
+}
+
+#[test]
+fn a_rewrapped_paragraph_that_starts_mid_line_keeps_its_left_edge() {
+    // Justified text: the paragraph's first line starts after a run in another font, its next
+    // lines at the margin, all ending at the same right edge.
+    let (one, two) = ("which are checks that verify", "that the control flow and types are");
+    let start = 72.0 + pdfcraft_fonts::helvetica_width(two, 12.0) - pdfcraft_fonts::helvetica_width(one, 12.0);
+    let content = format!(
+        "BT /F2 12 Tf 72 700 Td (ab) Tj ET BT /F1 12 Tf {start:.3} 700 Td ({one}) Tj ET BT /F1 12 Tf 72 686 Td ({two}) Tj 0 -14 Td (identical.) Tj ET"
+    );
+    let mut doc = text_page(&content);
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    let i = blocks.iter().position(|b| b.text.starts_with("which")).unwrap();
+    assert_eq!(blocks[i].lines.len(), 3, "{blocks:?}");
+    let right = blocks[i].rect[2];
+    text::replace_block(&mut doc, 0, i, "which are checks that verify that the control flow and the types are all identical to those seen.").unwrap();
+    let doc = reopen(&doc);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let body: Vec<&text::TextLine> = lines.iter().filter(|l| l.base_font == "Helvetica").collect();
+    assert!((body[0].rect[0] - start).abs() < 0.5, "the first line keeps its start: {:?}", body[0].rect);
+    for l in &body[1..] {
+        assert!((l.rect[0] - 72.0).abs() < 0.5, "the other lines start at the margin: {:?}", l.rect);
+    }
+    for l in &body {
+        assert!(l.rect[2] <= right + 1.0, "no line runs past the paragraph: {:?} > {right}", l.rect);
+    }
+}
+
+#[test]
+fn letters_typed_into_tracked_text_are_tracked_like_the_word_they_replace() {
+    // Every pair of letters is set 30/1000 em apart (tracking, as some writers draw text).
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td [(T) -30 (h) -30 (e) ( ) (w) -30 (o) -30 (r) -30 (d)] TJ ET");
+    assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "The word");
+    let width = |d: &Document| text::text_lines(d, 0).unwrap()[0].rect[2];
+    let before = width(&doc);
+    text::replace_line(&mut doc, 0, 0, "The drow").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("(T) -30 (h) -30 (e) ( d) -30 (r) -30 (o) -30 (w)") || s.contains("-30 (r) -30 (o) -30 (w)"), "{s}");
+    assert!((width(&doc) - before).abs() < 0.01, "the reversed word keeps the line's width");
+}
+
+#[test]
+fn a_word_drawn_a_glyph_at_a_time_is_retyped_where_it_started() {
+    // Justified text drawn glyph by glyph, each placed with its own Td (as Chrome writes it).
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (a) Tj 7 0 Td (b) Tj 7 0 Td (c) Tj 7 0 Td ( ) Tj 5 0 Td (x) Tj ET");
+    assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "abc x");
+    text::replace_line(&mut doc, 0, 0, "cba x").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("72 700 Td\n(cba) Tj") || s.contains("(cba) Tj"), "{s}");
+    assert!(s.contains("5 0 Td (x) Tj"), "the glyphs after the word keep their places: {s}");
+    assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "cba x");
+}
+
+#[test]
+fn a_font_operator_with_a_stray_operand_is_read_from_its_last_two() {
+    // "/ /F1 24 Tf": the font and size are the last two operands.
+    let doc = text_page("BT / /F1 24 Tf 72 700 Td (Large) Tj ET");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!((lines[0].text.as_str(), lines[0].size, lines[0].base_font.as_str()), ("Large", 24.0, "Helvetica"));
+}
+
+#[test]
+fn the_adjustment_after_a_replaced_word_still_places_the_next_one() {
+    // Exact positioning: an adjustment after every glyph, including the last of each word.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td [(c) -5 (a) 12 (t) 40 ( ) -3 (d) 7 (o) -9 (g)] TJ ET");
+    let line = |d: &Document| text::text_lines(d, 0).unwrap()[0].clone();
+    assert_eq!(line(&doc).text, "cat dog");
+    let right = line(&doc).rect[2];
+    text::replace_line(&mut doc, 0, 0, "tac dog").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("40 ( ) -3 (d) 7 (o) -9 (g)"), "the word after keeps its place: {s}");
+    assert_eq!(line(&doc).text, "tac dog");
+    assert!((line(&doc).rect[2] - right).abs() < 0.01, "the reversed word takes the room it had");
+}
+
+#[test]
+fn dot_leaders_do_not_lend_their_spacing_to_a_retyped_word() {
+    // A table-of-contents line: the leader dots are spaced with adjustments, the words are not.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td [(2.2) -371 (Feistel) -250 (ciphers) -172 (.) -190 (.) -190 (.) -190 (18)] TJ ET");
+    let line = text::text_lines(&doc, 0).unwrap()[0].text.clone();
+    text::replace_line(&mut doc, 0, 0, &line.replace("Feistel", "letsieF")).unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("-371 (letsieF) -250"), "{s}");
+}
+
+#[test]
+fn a_word_of_a_turned_line_is_patched_in_its_own_frame() {
+    // A line reading upwards (90°) and one at 30°: retyping a word patches only its string.
+    let mut doc = text_page(
+        "BT /F1 12 Tf 0 1 -1 0 300 400 Tm [(Turned) -20 ( words here)] TJ ET BT /F1 12 Tf 0.866 0.5 -0.5 0.866 100 100 Tm (Slanted line text) Tj ET",
+    );
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Turned words here", "Slanted line text"]);
+    text::replace_line(&mut doc, 0, 0, "Turned sdrow here").unwrap();
+    text::replace_line(&mut doc, 0, 1, "Slanted enil text").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join(
+        "
+",
+    );
+    assert!(s.contains("0 1 -1 0 300 400 Tm [(Turned) -20 ( sdrow here)] TJ"), "{s}");
+    assert!(s.contains("0.866 0.5 -0.5 0.866 100 100 Tm (Slanted enil text) Tj"), "{s}");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Turned sdrow here", "Slanted enil text"]);
+}
+
 fn mixed_region_page() -> Document {
     let mut doc = text_page(
         "BT /F2 1 Tf 18 0 0 18 123 700 Tm (TITLE) Tj ET \
@@ -3427,3 +3653,16 @@ fn marked_paragraph_boundaries_and_cross_stream_transforms_survive_rewrite() {
     assert_eq!(after[1].text, "Changed row");
 }
 mod rotated;
+
+#[test]
+fn a_word_in_one_run_of_a_mixed_style_row_patches_only_that_run() {
+    let mut doc = text_page("BT /F1 10 Tf 72 582 Td (Plain ) Tj /F2 10 Tf (ab) Tj /F1 10 Tf ( text here.) Tj ET");
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    let new = blocks[0].text.replace("here", "ereh");
+    text::replace_block(&mut doc, 0, 0, &new).unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("72 582 Td (Plain ) Tj /F2 10 Tf (ab) Tj /F1 10 Tf ( text ereh.) Tj"), "{s}");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, new);
+}

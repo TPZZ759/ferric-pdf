@@ -76,6 +76,12 @@ update the numbers.
   (2026-10-11).
 - **Done:** right-to-left (Arabic, Hebrew) and CJK editing, including vertical text drawn a
   character at a time (2026-10-11, #766).
+- **Done:** edits patch only the words that change: unchanged words keep their glyph codes, TJ
+  kerning and every text-state operator (Tc, Tw, Tz, Ts, Tr, colour, font and size, also when they
+  change mid-line); an unchanged line or paragraph changes nothing; rewrapped paragraphs keep word
+  spacing, render mode and stroke, and the text after them stays in place. Measured by
+  `cargo xtask edit-fidelity` on the pdf.js corpus: identity edits pixel-identical 54 % → 100 % of
+  paragraphs, retyping a word passes all checks 77 % → 94 % (2026-10-12).
 - **Fork progress (2026-10-11):** compatible words and subset-font spaces form lines;
   source fonts lacking a space glyph remain reusable; inline editing previews remove source
   glyphs on a clone. Aligned visual rows now form mixed-style regions (including matrix-scaled headings),
@@ -330,6 +336,7 @@ update the numbers.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-10-12 | minor | Gap 3: edits patch only the words that change (`cargo xtask edit-fidelity` measures it) |
 | 2026-10-12 | minor | Exclusive image crops resize with their pixels across nested states, intervening operators and content streams; shared clips remain fixed. Synthetic engine/tool regressions and private image save/reopen checks; estimates unchanged. |
 | 2026-10-12 | minor | Gap 13: measured large-file memory; edits no longer keep the previous working file while writing the next (peak 3 → 2 copies); file-backed input recorded as blocked on gap 2 |
 | 2026-10-11 | minor | Gap 8: Excel, PowerPoint and exact-layout Word export; Create PDF from Office |
