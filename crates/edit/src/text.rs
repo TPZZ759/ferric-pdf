@@ -1227,7 +1227,18 @@ fn type3_font(doc: &mut Document, fonts_res: &mut Dict, text: &str, family: crat
 
 /// A Type 3 font drawing `text`'s characters with `face`'s outlines (the document's own font
 /// installed here, or its metric-compatible look-alike): only these glyphs go into the PDF.
-fn outline_type3(doc: &mut Document, fonts_res: &mut Dict, face: &pdfcraft_fonts::faces::Face, text: &str) -> Result<Type3Fallback, EditError> {
+///
+/// `original` is the font being replaced: a look-alike that is not metric-compatible with it is
+/// drawn with the original's advances, so lines keep their length.
+fn outline_type3(
+    doc: &mut Document,
+    fonts_res: &mut Dict,
+    face: &pdfcraft_fonts::faces::Face,
+    text: &str,
+    original: Option<&Metrics>,
+) -> Result<Type3Fallback, EditError> {
+    let fitter = original.map(|m| pdfcraft_fonts::faces::Fitter::new(face, &m.advance_samples()));
+    let draw = |c: char| fitter.as_ref().map_or_else(|| face.glyph(c), |f| f.glyph(c));
     let mut chars: Vec<char> = Vec::new();
     for ch in text.chars() {
         if !chars.contains(&ch) {
@@ -1239,7 +1250,7 @@ fn outline_type3(doc: &mut Document, fonts_res: &mut Dict, face: &pdfcraft_fonts
     }
     let mut glyphs = Vec::with_capacity(chars.len());
     for &ch in &chars {
-        let g = match face.glyph(ch).or_else(|| crate::bidi::isolated_letter(ch).and_then(|l| face.glyph(l))) {
+        let g = match draw(ch).or_else(|| crate::bidi::isolated_letter(ch).and_then(&draw)) {
             Some(g) => g,
             // A space the face doesn't map still takes room.
             None if ch.is_whitespace() => pdfcraft_fonts::faces::GlyphPath { ops: Vec::new(), advance: 0.25, bbox: [0.0; 4] },
@@ -1380,11 +1391,14 @@ pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) ->
         None => {
             let own_cap = fonts_res.get(target.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).and_then(|d| cap_height(doc, &d));
             let mut fallback_size = size;
-            let face = pdfcraft_fonts::faces::face_covering(&target.base_font, target.bold, target.italic, &fallback_for);
+            let face = match &font {
+                Some(m) => pdfcraft_fonts::faces::face_for_descriptor(&target.base_font, m.weight, m.italic_angle, m.flags, &fallback_for),
+                None => pdfcraft_fonts::faces::face_covering(&target.base_font, target.bold, target.italic, &fallback_for),
+            };
             let fallback_width: Measure;
             let (fallback_name, encode): (String, Encoder) = if let Some(face) = face {
                 // The document's own typeface (installed) or its look-alike draws what's missing.
-                let fallback = outline_type3(doc, &mut fonts_res, &face, &fallback_for)?;
+                let fallback = outline_type3(doc, &mut fonts_res, &face, &fallback_for, font.as_ref())?;
                 substituted = Some(fallback.label.clone());
                 let name = fallback.name.clone();
                 let widths = fallback.clone();
@@ -1687,9 +1701,13 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
     // The chosen style also determines the real Japanese fallback outlines and advances.
     let (family, bold, italic) = style.family.unwrap_or((source_family(&b.base_font), b.bold, b.italic));
     let bold = style.bold.unwrap_or(bold);
-    let face = if !reuse && own_style { pdfcraft_fonts::faces::face_covering(&b.base_font, b.bold, b.italic, &fallback_for) } else { None };
+    let face = match (&metrics, !reuse && own_style) {
+        (Some(m), true) => pdfcraft_fonts::faces::face_for_descriptor(&b.base_font, m.weight, m.italic_angle, m.flags, &fallback_for),
+        (None, true) => pdfcraft_fonts::faces::face_covering(&b.base_font, b.bold, b.italic, &fallback_for),
+        _ => None,
+    };
     let type3 = match face {
-        Some(face) => Some(outline_type3(doc, &mut fonts_res, &face, &fallback_for)?),
+        Some(face) => Some(outline_type3(doc, &mut fonts_res, &face, &fallback_for, metrics.as_ref())?),
         None if !reuse && needs_type3(&fallback_for) => Some(type3_font(doc, &mut fonts_res, &fallback_for, family, bold)?),
         None => None,
     };
