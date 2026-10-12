@@ -648,3 +648,25 @@ fn a_word_drawn_in_pieces_is_edited_whole() {
     let texts: Vec<String> = crate::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.clone()).collect();
     assert!(texts.contains(&"Hi".to_string()) && texts.contains(&"world".to_string()) && !texts.iter().any(|t| t.contains("lo")), "{texts:?}");
 }
+
+#[test]
+fn a_mixed_script_word_on_a_scan_gets_a_face_per_script() {
+    let found = pdfcraft_fonts::faces::look_alike_dirs()
+        .iter()
+        .any(|d| ["lookalike-arimo.ttf", "lookalike-bizudpgothic-regular.ttf"].iter().all(|f| d.join(f).is_file()));
+    if !found {
+        eprintln!("skipped: the look-alike fonts are not fetched (cargo xtask models, or set PDFCRAFT_MODELS)");
+        return;
+    }
+    let (mut doc, _) = flate_scan(0);
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let groups = crate::text::word_groups(&lines[0]);
+    let style = BlockStyle { scan_ink: Some(ScanInk::Vector), ..Default::default() };
+    edit(&mut doc, 0, &lines, Target::Word { line: 0, words: groups[1].clone() }, "世界", &style).unwrap();
+    let doc = reopen(&doc);
+    let after: Vec<(String, bool)> = crate::text_lines(&doc, 0).unwrap().iter().map(|l| (l.text.clone(), l.scanned)).collect();
+    assert_eq!(after[0], ("Hello 世界".to_string(), true), "{after:?}");
+    // Both ideographs are drawn (as outlines from a Japanese face, the Latin face has none).
+    let content = page_content(&doc);
+    assert!(content.matches(" cm\n").count() >= 2, "{content}");
+}

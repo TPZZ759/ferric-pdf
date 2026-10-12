@@ -562,7 +562,7 @@ pub(crate) fn edit(
     // candidates are the new text and, for a word that doesn't fit, the rest of its line).
     let rest_of_line = |ml: &Measured, from: usize| ml.line.words.iter().skip(from).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
     let pick = |all: &str| {
-        let face = pdfcraft_fonts::faces::face_covering(face_name(st.family), st.bold, st.italic, all);
+        let face = crate::fallback::face_for(face_name(st.family), None, st.bold, st.italic, all);
         Metrics::new(face, st.family, st.bold)
     };
     let no_direction = || EditError::Invalid("the line has no direction".into());
