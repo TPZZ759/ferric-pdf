@@ -180,7 +180,8 @@ pub fn resolve_remote_document_path(source: Option<&Path>, raw: &str) -> Result<
     if raw.starts_with("//") || raw.starts_with("\\\\") || raw.starts_with("/\\") || raw.starts_with("\\/") {
         return Err(RemoteDocumentPathError::UrlOrNetwork);
     }
-    let path = Path::new(raw);
+    let native = native_path_from_spec(raw, cfg!(windows));
+    let path = Path::new(&native);
     let drive_absolute = path.is_absolute();
     if let Some((scheme, _)) = raw.split_once(':') {
         let valid_scheme = scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -196,6 +197,52 @@ pub fn resolve_remote_document_path(source: Option<&Path>, raw: &str) -> Result<
     let source = source.ok_or(RemoteDocumentPathError::MissingSourcePath)?;
     let parent = source.parent().ok_or(RemoteDocumentPathError::MissingSourcePath)?;
     Ok(parent.join(path))
+}
+
+/// The local path a file specification names. The platform-independent form (ISO 32000-2
+/// §7.11.2) separates parts with `/` and writes a Windows drive as a leading `/C`, so on Windows
+/// `/C/a/b.pdf` is `C:\a\b.pdf`. Elsewhere the specification already is the path.
+fn native_path_from_spec(spec: &str, windows: bool) -> String {
+    if !windows {
+        return spec.to_string();
+    }
+    if let Some(rest) = spec.strip_prefix('/') {
+        let (drive, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        if let [letter] = drive.as_bytes()
+            && letter.is_ascii_alphabetic()
+        {
+            return format!("{}:\\{}", char::from(*letter), tail.replace('/', "\\"));
+        }
+    }
+    spec.replace('/', "\\")
+}
+
+/// The file specification string for a local path, in the platform-independent form that
+/// [`resolve_remote_document_path`] reads back: `/` separates parts and a Windows drive becomes a
+/// leading `/C`, so `C:\a\b.pdf` is `/C/a/b.pdf`. The verbatim prefix `\\?\` that `canonicalize`
+/// adds on Windows is dropped. The result is the text to write; a PDF writer still escapes `\`,
+/// `(` and `)` when it puts the text in a literal string.
+pub fn file_spec_for_path(path: &Path) -> String {
+    file_spec_from_native(&path.to_string_lossy(), cfg!(windows))
+}
+
+fn file_spec_from_native(native: &str, windows: bool) -> String {
+    if !windows {
+        return native.to_string();
+    }
+    let trimmed = match native.strip_prefix(r"\\?\UNC\") {
+        Some(unc) => format!(r"\\{unc}"),
+        None => native.strip_prefix(r"\\?\").unwrap_or(native).to_string(),
+    };
+    let spec = trimmed.replace('\\', "/");
+    if let Some((drive, tail)) = spec.split_once(':')
+        && drive.len() == 1
+        && drive.chars().all(|c| c.is_ascii_alphabetic())
+        && (tail.is_empty() || tail.starts_with('/'))
+    {
+        return format!("/{drive}{tail}");
+    }
+    spec
 }
 
 /// Largest linked PDF a GoToR link may open (1 GiB, the largest size the large-file work measures).
@@ -484,6 +531,53 @@ mod tests {
         }
         assert_eq!(resolve(Some(source), "folder/hidden\u{200B}.pdf"), Err(E::Hidden));
         assert_eq!(resolve(Some(source), &"a".repeat(super::MAX_REMOTE_DOCUMENT_PATH_BYTES + 1)), Err(E::TooLong));
+    }
+
+    #[test]
+    fn file_specs_use_slashes_and_drive_letters_both_ways() {
+        use super::{file_spec_from_native as to_spec, native_path_from_spec as to_native};
+        // Sequences a PDF string reads as escapes (\b \t \n \r \f) are ordinary path characters, and
+        // so are spaces. Neither form may lose or invent a character.
+        let windows_paths = [
+            r"C:\bin\tmp\new\node\b c\file.pdf",
+            r"C:\Users\tom\Documents\rapport\nouveau\x.pdf",
+            r"D:\a b\n\f\b.pdf",
+            r"C:\Program Files (x86)\x.pdf",
+        ];
+        assert_eq!(to_spec(windows_paths[0], true), "/C/bin/tmp/new/node/b c/file.pdf");
+        assert_eq!(to_spec(windows_paths[2], true), "/D/a b/n/f/b.pdf");
+        assert_eq!(to_spec(windows_paths[3], true), "/C/Program Files (x86)/x.pdf");
+        for native in windows_paths {
+            assert_eq!(to_native(&to_spec(native, true), true), native, "{native}");
+        }
+        // Verbatim prefixes from canonicalize, and the relative and network forms.
+        assert_eq!(to_spec(r"\\?\C:\Users\V\Temp\x.pdf", true), "/C/Users/V/Temp/x.pdf");
+        assert_eq!(to_spec(r"\\?\UNC\server\share\x.pdf", true), "//server/share/x.pdf");
+        assert_eq!(to_spec(r"\\server\share\x.pdf", true), "//server/share/x.pdf");
+        assert_eq!(to_spec(r"sub\a b.pdf", true), "sub/a b.pdf");
+        assert_eq!(to_native("sub/a b.pdf", true), r"sub\a b.pdf");
+        assert_eq!(to_native("/C/tmp/b c.pdf", true), r"C:\tmp\b c.pdf");
+        assert_eq!(to_native("/C", true), r"C:\");
+        // Other platforms keep the path exactly as it is.
+        assert_eq!(to_spec(r"/tmp/a\b c.pdf", false), r"/tmp/a\b c.pdf");
+        assert_eq!(to_native("/tmp/b c.pdf", false), "/tmp/b c.pdf");
+    }
+
+    #[test]
+    fn remote_file_specs_resolve_drive_letters_and_refuse_control_characters() {
+        use super::{RemoteDocumentPathError as E, resolve_remote_document_path as resolve};
+        use std::path::{Path, PathBuf};
+
+        if cfg!(windows) {
+            assert_eq!(resolve(None, "/C/tmp/b c.pdf"), Ok(PathBuf::from(r"C:\tmp\b c.pdf")));
+        } else {
+            assert_eq!(resolve(None, "/C/tmp/b c.pdf"), Ok(PathBuf::from("/C/tmp/b c.pdf")));
+        }
+        // The escape a PDF string would have produced from a raw `\t` is still refused.
+        assert_eq!(resolve(None, "/C/tmp\tb.pdf"), Err(E::Hidden));
+        assert_eq!(resolve(None, "//server/share/a.pdf"), Err(E::UrlOrNetwork));
+        let relative = resolve(Some(Path::new("/docs/source.pdf")), "sub/a b.pdf").expect("a relative path resolves");
+        assert!(relative.ends_with(Path::new("sub").join("a b.pdf")), "{relative:?}");
     }
 
     #[test]
