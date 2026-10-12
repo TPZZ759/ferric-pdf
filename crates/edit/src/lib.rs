@@ -718,6 +718,8 @@ pub use text::{
 };
 pub mod scan;
 pub use scan::{ScanLook, Weight, scan_look};
+mod words;
+pub use words::{WordBox, word_boxes};
 pub mod added;
 pub use added::{
     Added, AddedImage, AddedText, Align, Content, Family, MarkerScan, add_content, delete_content, first_undrawable, list_added, scan_markers,
