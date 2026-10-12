@@ -2439,3 +2439,29 @@ fn a_font_operator_with_a_stray_operand_is_read_from_its_last_two() {
     let lines = text::text_lines(&doc, 0).unwrap();
     assert_eq!((lines[0].text.as_str(), lines[0].size, lines[0].base_font.as_str()), ("Large", 24.0, "Helvetica"));
 }
+
+#[test]
+fn the_adjustment_after_a_replaced_word_still_places_the_next_one() {
+    // Exact positioning: an adjustment after every glyph, including the last of each word.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td [(c) -5 (a) 12 (t) 40 ( ) -3 (d) 7 (o) -9 (g)] TJ ET");
+    let line = |d: &Document| text::text_lines(d, 0).unwrap()[0].clone();
+    assert_eq!(line(&doc).text, "cat dog");
+    let right = line(&doc).rect[2];
+    text::replace_line(&mut doc, 0, 0, "tac dog").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("40 ( ) -3 (d) 7 (o) -9 (g)"), "the word after keeps its place: {s}");
+    assert_eq!(line(&doc).text, "tac dog");
+    assert!((line(&doc).rect[2] - right).abs() < 0.01, "the reversed word takes the room it had");
+}
+
+#[test]
+fn dot_leaders_do_not_lend_their_spacing_to_a_retyped_word() {
+    // A table-of-contents line: the leader dots are spaced with adjustments, the words are not.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td [(2.2) -371 (Feistel) -250 (ciphers) -172 (.) -190 (.) -190 (.) -190 (18)] TJ ET");
+    let line = text::text_lines(&doc, 0).unwrap()[0].text.clone();
+    text::replace_line(&mut doc, 0, 0, &line.replace("Feistel", "letsieF")).unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("-371 (letsieF) -250"), "{s}");
+}

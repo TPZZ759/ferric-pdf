@@ -262,9 +262,13 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     let mut deleted: Vec<Range<usize>> = Vec::new();
     // Where the words being replaced started: text typed in their place goes there.
     let mut replaced: Option<usize> = None;
+    // Adjustments after the last glyph of a replaced word: they place what follows, so they go
+    // after the text typed in its place.
+    let mut trail: Vec<Unit> = Vec::new();
     for step in &steps {
         if matches!(step, Step::Keep(_)) {
             replaced = None;
+            seq.append(&mut trail);
         }
         match *step {
             Step::Keep(i) => seq.extend(old_tokens.get(i).map(|t| t.0.clone()).into_iter().flatten().filter_map(|u| units.get(u).cloned())),
@@ -284,6 +288,11 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
                 if replaced.is_none() {
                     replaced = token.iter().find(|u| matches!(u.kind, Kind::Glyph(_))).map(|u| u.op);
                 }
+                // Adjustments before its first glyph or after its last one stay.
+                let first = token.iter().position(|u| !u.is_kern()).unwrap_or(0);
+                let last = token.iter().rposition(|u| !u.is_kern()).map_or(token.len(), |l| l + 1);
+                seq.extend(token.get(..first).unwrap_or_default().iter().cloned());
+                trail.extend(token.get(last..).unwrap_or_default().iter().cloned());
                 deleted.push(range);
             }
             Step::Insert(j) => {
@@ -292,6 +301,7 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
             }
         }
     }
+    seq.append(&mut trail);
     // New text goes where the words it replaces started, else in the run it is typed after (after a
     // gap between operators, the run that starts there); at the very start, the first run.
     let mut host = *line.ops.first().ok_or("an empty line")?;
@@ -314,7 +324,11 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     // Letters typed in are tracked like the words they replace (else like the line's words): the
     // average TJ adjustment between two glyphs of a word. Pair kerning can't be known without the
     // font program, but tracking (an adjustment between every pair) is common and kept this way.
-    let word_ranges: Vec<Range<usize>> = old_tokens.iter().filter(|t| !t.1).map(|t| t.0.clone()).collect();
+    let word_ranges: Vec<Range<usize>> = old_tokens
+        .iter()
+        .filter(|t| !t.1 && t.2.chars().any(char::is_alphabetic) && t.2.chars().all(char::is_alphanumeric))
+        .map(|t| t.0.clone())
+        .collect();
     let tracking = average_tracking(&units, &deleted).or_else(|| average_tracking(&units, &word_ranges)).unwrap_or(0.0);
     // Encode the new text in its run's font.
     let by_font = used_codes(ops, shown);
@@ -382,8 +396,8 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     Ok(Patch::Ops { edits, right })
 }
 
-/// The average TJ adjustment between two neighbouring glyphs inside `ranges` of `units`, when most
-/// neighbours have one (tracking, not pair kerning); `None` otherwise.
+/// The average TJ adjustment between two neighbouring glyphs inside `ranges` of `units` when most
+/// neighbours have one (tracking), else 0 (pair kerning, or none); `None` without neighbours.
 fn average_tracking(units: &[Unit], ranges: &[Range<usize>]) -> Option<f64> {
     let (mut sum, mut pairs, mut adjusted) = (0.0, 0usize, 0usize);
     for r in ranges {
@@ -408,7 +422,7 @@ fn average_tracking(units: &[Unit], ranges: &[Range<usize>]) -> Option<f64> {
             }
         }
     }
-    (pairs > 0 && adjusted * 2 >= pairs).then(|| sum / pairs as f64)
+    (pairs > 0).then(|| if adjusted * 2 >= pairs { sum / pairs as f64 } else { 0.0 })
 }
 
 /// For each font resource, the code the page already shows each single character with. A subset
@@ -586,6 +600,30 @@ mod tests {
                 Err(e) => format!("REFUSED: {e}"),
             };
             println!("{:>3} {:?} [{}] {r}", i + 1, l.text.chars().take(50).collect::<String>(), l.base_font);
+        }
+        let crop = p.crop(&doc)[2];
+        for (i, b) in super::super::group_blocks(&lines).iter().enumerate() {
+            let mut words: Vec<String> = b.text.split(' ').map(str::to_string).collect();
+            if let Some(w) = words.iter_mut().skip(1).find(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic)) {
+                *w = w.chars().rev().collect();
+            }
+            let r = super::super::one_line_change(&lines, b, &words.join(" "), crop);
+            println!("paragraph {:>3}: {:?}", i + 1, r.clone().map(|(l, t, limit)| (l + 1, t.chars().take(40).collect::<String>(), limit)));
+            if let Some((li, t, limit)) = r {
+                let mut copy = doc.clone();
+                let done = super::super::patched_line(&mut copy, page, &lines, li, &t, Some(limit));
+                println!("    patched: {:?}", done.map(|e| e.is_some()));
+                let why = match patch_line(&lines[li], &t, &ops, &shown) {
+                    Ok(Patch::Same) => "same".to_string(),
+                    Ok(Patch::Ops { right, .. }) => format!("ops right {right:?}"),
+                    Err(e) => e.to_string(),
+                };
+                println!(
+                    "    patch_line: {why}; line text {:?} -> {:?}",
+                    lines[li].text.chars().take(30).collect::<String>(),
+                    t.chars().take(30).collect::<String>()
+                );
+            }
         }
     }
 
