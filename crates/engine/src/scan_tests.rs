@@ -303,6 +303,13 @@ fn scan_edit_degraded_page() {
     let wi = line.text.split_whitespace().position(|w| w.to_lowercase().contains("liquor")).unwrap();
     let o = edit_and_measure(&ocr, &mut s, id, dpi, Edit::EditTextWord { page: 0, line: li, word: wi, text: "orange".into() }, &[line.rect]);
     report(&s, id, dpi, "degraded word", &o);
+    if let Some(dir) = std::env::var_os("SCANEDIT_OUT") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::write(dir.join("degraded-after.pdf"), s.save_bytes(id).unwrap().as_slice()).unwrap();
+        s.undo(id).unwrap();
+        std::fs::write(dir.join("degraded-before.pdf"), s.save_bytes(id).unwrap().as_slice()).unwrap();
+        s.redo(id).unwrap();
+    }
     assert_eq!(o.max, 0);
     assert!(o.read.contains("orange") && !o.read.contains("liquor"), "{}", o.read);
 }
