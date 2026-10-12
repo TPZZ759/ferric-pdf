@@ -2066,10 +2066,7 @@ pub fn replace_word(doc: &mut Document, page: usize, line: usize, word: usize, t
     let lines = text_lines(doc, page)?;
     let target = lines.get(line).ok_or_else(|| EditError::Invalid(format!("page {} has no line {}", page + 1, line + 1)))?;
     if target.scanned {
-        let groups = word_groups(target);
-        let ops =
-            groups.get(word).cloned().ok_or_else(|| EditError::Invalid(format!("line {} has {} words, not {}", line + 1, groups.len(), word + 1)))?;
-        return crate::scan::edit(doc, page, &lines, crate::scan::Target::Word { line, words: ops }, text, &BlockStyle::default());
+        return crate::scan::edit_scanned(doc, page, line, Some(word), text, &BlockStyle::default());
     }
     let mut words: Vec<&str> = target.text.split_whitespace().collect();
     let count = words.len();

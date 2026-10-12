@@ -112,7 +112,7 @@ pub(crate) fn mark_scanned(doc: &Document, page: usize, lines: &mut [TextLine]) 
     let rects: Vec<[f64; 4]> = images.iter().filter(|i| i.width > 1 && i.height > 1).map(|i| i.rect).collect();
     for l in lines.iter_mut() {
         let c = centre(l.rect);
-        l.scanned = l.invisible && !l.vertical && !l.rtl && !l.words.is_empty() && rects.iter().any(|r| inside(r, c));
+        l.scanned = l.invisible && !l.vertical && !l.words.is_empty() && rects.iter().any(|r| inside(r, c));
     }
 }
 
@@ -394,7 +394,7 @@ pub fn scan_look(doc: &Document, page: usize, line: usize) -> Result<ScanLook, E
         return Err(EditError::Invalid(format!("line {} is not recognised text over a scan", line + 1)));
     }
     let scan = Scan::under(doc, page, centre(l.rect))?;
-    let ml = measure_line(&scan, l)?;
+    let ml = measure_line(&scan, &visual(l))?;
     let st = resolve_style(&scan, &ml, &BlockStyle::default());
     let (a, b) = baseline_fit(&ml.m);
     let s0 = ml.m.words.first().and_then(|w| w.ink_s).map_or(0.0, |s| s.0);
@@ -513,14 +513,35 @@ pub fn edit_scanned(
     let l = lines.get(line).ok_or_else(|| EditError::Invalid(format!("page {} has no line {}", page + 1, line + 1)))?;
     let target = match word {
         Some(w) => {
-            let groups = crate::text::word_groups(l);
-            let words =
-                groups.get(w).cloned().ok_or_else(|| EditError::Invalid(format!("line {} has {} words, not {}", line + 1, groups.len(), w + 1)))?;
+            let words = word_range(l, w)
+                .ok_or_else(|| EditError::Invalid(format!("line {} has {} words, not {}", line + 1, crate::text::word_groups(l).len(), w + 1)))?;
             Target::Word { line, words }
         }
         None => Target::Line(line),
     };
     edit(doc, page, &lines, target, text, style)
+}
+
+/// `line` with its drawn words in the order they stand on the page (left to right along the
+/// words' own direction), whatever order they were drawn in (right-to-left text is drawn from
+/// the right).
+fn visual(line: &TextLine) -> TextLine {
+    let mut l = line.clone();
+    let Some(first) = l.words.first() else { return l };
+    let along = sub(first.quad[1], first.quad[0]);
+    let key = |w: &ShownWord| dot(add(w.quad[0], w.quad[1]), along);
+    l.words.sort_by(|a, b| key(a).total_cmp(&key(b)));
+    l
+}
+
+/// The drawn words (in page order, see [`visual`]) that make up word `word` of a scanned line, counting
+/// its words in reading order ([`TextLine::text`]): a right-to-left line's words are drawn from
+/// the left, so its first word is its last drawn.
+pub(crate) fn word_range(line: &TextLine, word: usize) -> Option<std::ops::Range<usize>> {
+    let line = visual(line);
+    let groups = crate::text::word_groups(&line);
+    let i = if line.rtl { groups.len().checked_sub(1)?.checked_sub(word)? } else { word };
+    groups.get(i).cloned()
 }
 
 /// Edit scanned text: erase `target`'s words from the scan and draw `text` in their place.
@@ -541,7 +562,7 @@ pub(crate) fn edit(
         return Err(EditError::Invalid(format!("\"{}\" is not recognised text over a scan", l.text)));
     }
     let mut scan = Scan::under(doc, page, centre(first.rect))?;
-    let measured: Vec<Measured> = members.iter().filter_map(|i| lines.get(*i)).map(|l| measure_line(&scan, l)).collect::<Result<_, _>>()?;
+    let measured: Vec<Measured> = members.iter().filter_map(|i| lines.get(*i)).map(|l| measure_line(&scan, &visual(l))).collect::<Result<_, _>>()?;
     let ml0 = measured.first().ok_or_else(|| EditError::Invalid("there is no such line".into()))?;
     let mut st = resolve_style(&scan, ml0, style);
     if measured.len() > 1 {
@@ -579,7 +600,53 @@ pub(crate) fn edit(
         Metrics::new(face, st.family, st.bold)
     };
     let no_direction = || EditError::Invalid("the line has no direction".into());
+    let rtl = ml0.line.rtl;
     let metrics = match &target {
+        Target::Word { words, .. } if rtl => {
+            // Right to left: the new word ends where the old one did, drawn in display order;
+            // when it doesn't fit, the words after it (to its left) move along.
+            let ml = ml0;
+            let none = || EditError::Invalid("the line has no such word".into());
+            let wi = ml.m.words.get(words.start).ok_or_else(none)?;
+            let last = ml.m.words.get(words.end.saturating_sub(1)).ok_or_else(none)?;
+            let rest = crate::bidi::to_logical(&ml.line.words.iter().take(words.start).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "));
+            let all = format!("{joined} {rest}");
+            let metrics = pick(&all);
+            let end = last.ink_s.map_or(last.box_s.1, |s| s.1);
+            let mut text = joined.clone();
+            let width = metrics.advance(&crate::bidi::display(&text)) * st.px;
+            let prev = words.start.checked_sub(1).and_then(|p| ml.m.words.get(p)).map(|p| p.ink_s.map_or(p.box_s.1, |s| s.1));
+            let old_start = wi.ink_s.map_or(wi.box_s.0, |s| s.0);
+            let mut scale = 1.0;
+            let mut from = words.start;
+            if let Some(prev) = prev {
+                let gap = (old_start - prev).clamp(0.15 * st.px, 0.35 * st.px);
+                let room = end - (prev + gap);
+                if width > room {
+                    if width * 0.85 <= room {
+                        scale = room / width.max(1e-6);
+                    } else {
+                        from = 0;
+                        text = all.trim().to_string();
+                    }
+                }
+            }
+            let shown = crate::bidi::display(&text);
+            let start = end - metrics.advance(&shown) * st.px * scale;
+            if let Some(e) = erase_words.first_mut() {
+                *e = (from..words.end).collect();
+            }
+            let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
+            runs.push(Run { text: shown, origin: o, u, v, scale });
+            let groups = crate::text::word_groups(&ml.line);
+            let before: Vec<_> = groups.iter().filter(|g| g.end <= from).cloned().collect();
+            let after: Vec<_> = groups.iter().filter(|g| g.start >= words.end).cloned().collect();
+            let mut line = kept_words(&scan, ml, &before, st.pt);
+            line.push(Slot::Run(0));
+            line.extend(kept_words(&scan, ml, &after, st.pt));
+            layer_lines.push(line);
+            metrics
+        }
         Target::Word { words, .. } => {
             let ml = ml0;
             let none = || EditError::Invalid("the line has no such word".into());
@@ -625,13 +692,20 @@ pub(crate) fn edit(
         Target::Line(_) => {
             let ml = ml0;
             let metrics = pick(&joined);
+            let shown = if rtl { crate::bidi::display(&joined) } else { joined.clone() };
             let w0 = ml.m.words.first();
-            let start = w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * st.px;
+            let start = if rtl {
+                // Right to left: the line keeps its right end.
+                let end = ml.m.words.last().map_or(ml.frame.len, |w| w.ink_s.map_or(w.box_s.1, |s| s.1));
+                end - metrics.advance(&shown) * st.px
+            } else {
+                w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * st.px
+            };
             if let Some(e) = erase_words.first_mut() {
                 *e = (0..ml.line.words.len()).collect();
             }
             let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
-            runs.push(Run { text: joined.clone(), origin: o, u, v, scale: 1.0 });
+            runs.push(Run { text: shown, origin: o, u, v, scale: 1.0 });
             layer_lines.push(vec![Slot::Run(0)]);
             metrics
         }
@@ -664,18 +738,22 @@ pub(crate) fn edit(
                 Some(w) if w.is_finite() && w > 0.0 => w,
                 _ => width.max(st.pt),
             };
-            let advance = |s: &str| metrics.advance(s) * st.pt;
+            let shown = |s: &str| if rtl { crate::bidi::display(s) } else { s.to_string() };
+            let advance = |s: &str| metrics.advance(&shown(s)) * st.pt;
             let wrapped = crate::text::wrap(&joined, width, advance);
             for (j, line) in wrapped.iter().enumerate() {
                 let shift = match style.align {
                     Some(Align::Center) => (width - advance(line)) / 2.0,
                     Some(Align::Right) => width - advance(line),
+                    Some(Align::Left) => 0.0,
+                    // Right-to-left paragraphs keep their right edge.
+                    _ if rtl => width - advance(line),
                     _ => 0.0,
                 };
                 let down = j as f64 * pitch;
                 let o = [origin[0] + u[0] * shift - v[0] * down, origin[1] + u[1] * shift - v[1] * down];
                 layer_lines.push(vec![Slot::Run(runs.len())]);
-                runs.push(Run { text: line.clone(), origin: o, u, v, scale: 1.0 });
+                runs.push(Run { text: shown(line), origin: o, u, v, scale: 1.0 });
             }
             metrics
         }

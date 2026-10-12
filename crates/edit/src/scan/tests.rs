@@ -1081,3 +1081,72 @@ fn serif_sans_and_italic_are_read_from_the_letters() {
         }
     }
 }
+
+/// A Hebrew line on the synthetic scan: "שלום עולם" read right to left, so "שלום" is the right
+/// box (x 160–260) and "עולם" the left one (40–140); each word drawn in visual order in an
+/// invisible font, the right word first, as Scan & OCR writes right-to-left text.
+fn hebrew_scan() -> Document {
+    let boxes = [("שלום", [160.0, 34.0, 260.0, 76.0]), ("עולם", [40.0, 34.0, 140.0, 76.0])];
+    let words: Vec<Word> = boxes.iter().map(|(t, px)| Word { text: t, px: *px }).collect();
+    let px = draw(600, 200, &words, 0);
+    let mut glyphs: Vec<String> = Vec::new();
+    let mut layer = String::from("/OCR BMC\nBT\n3 Tr\n/PCHebT 1 Tf\n");
+    for (text, [l, t, r, b]) in boxes {
+        let visual: String = text.chars().rev().collect();
+        let mut codes = String::new();
+        for c in visual.chars() {
+            let i = glyphs.iter().position(|g| g == &c.to_string()).unwrap_or_else(|| {
+                glyphs.push(c.to_string());
+                glyphs.len() - 1
+            });
+            codes.push_str(&format!("{:02X}", i + 1));
+        }
+        let em = (b - t) * 0.5 / 0.93;
+        let n = visual.chars().count() as f64;
+        layer.push_str(&format!(
+            "{} 0 0 {} {} {} Tm <{codes}> Tj\n",
+            num((r - l) * 0.5 / n),
+            num(em),
+            num(l * 0.5),
+            num(100.0 - b * 0.5 + em * 0.21)
+        ));
+    }
+    layer.push_str("ET\nEMC\n");
+    let mut doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        "",
+        &[],
+    );
+    crate::stamp_invisible_text(&mut doc, 0, "OCR", layer.into_bytes(), &[("PCHebT".to_string(), glyphs)]).unwrap();
+    doc
+}
+
+#[test]
+fn a_right_to_left_scanned_word_is_replaced_from_the_right() {
+    let Some(face) = model_face("lookalike-sanshebrew.ttf", "Noto Sans Hebrew") else {
+        eprintln!("skipped: no Hebrew look-alike in PDFCRAFT_MODELS");
+        return;
+    };
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    for ink in [ScanInk::Vector, ScanInk::Raster] {
+        let mut doc = hebrew_scan();
+        let lines = crate::text_lines(&doc, 0).unwrap();
+        assert_eq!((lines[0].text.as_str(), lines[0].rtl, lines[0].scanned), ("שלום עולם", true, true), "{lines:?}");
+        // The first word as read is the right one.
+        assert_eq!(word_range(&lines[0], 0), Some(1..2));
+        edit_scanned(&mut doc, 0, 0, Some(0), "בית", &BlockStyle { scan_ink: Some(ink), ..Default::default() }).unwrap();
+        let doc = reopen(&doc);
+        let lines = crate::text_lines(&doc, 0).unwrap();
+        assert_eq!((lines[0].text.as_str(), lines[0].rtl, lines[0].scanned), ("בית עולם", true, true), "{ink:?}: {lines:?}");
+        // The new word ends where the old one's ink did (x 248 px = 124 pt); the left word stays.
+        let right = lines[0].words.iter().map(|w| w.quad[1][0]).fold(f64::MIN, f64::max);
+        assert!((right - 124.0).abs() < 3.0, "{ink:?}: {right}");
+        let (after, _) = image_pixels(&doc);
+        assert_eq!(after.data[60 * 600 + 52], INK, "{ink:?}: the left word keeps its letters");
+        // The new word's own letters can be edited again, first word first.
+        assert_eq!(word_range(&lines[0], 0).map(|r| r.start), Some(lines[0].words.len() - 1));
+    }
+}
