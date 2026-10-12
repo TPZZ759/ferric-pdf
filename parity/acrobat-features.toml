@@ -6479,6 +6479,18 @@ evidence = []
 notes = ""
 
 [[feature]]
+id = "ocr.edit-scanned-text"
+title = "Edit recognised text on a scanned page"
+area = "I"
+tier = "P0"
+milestone = "M10"
+status = "partial"
+commands = ["edit.edit_text"]
+tools = ["text_lines", "text_paragraphs", "text_edit"]
+evidence = ["crates/engine/src/scan_tests.rs::scan_edit_word_line_paragraph_300_dpi", "crates/engine/src/scan_tests.rs::scan_edit_jpeg_page", "crates/engine/src/scan_tests.rs::scan_edit_degraded_page", "crates/engine/src/scan_tests.rs::scan_edit_scaled_and_offset_image", "crates/engine/src/scan_tests.rs::scan_edit_image_with_soft_mask", "crates/edit/src/scan/tests.rs::ccitt_and_jbig2_scans_are_edited_and_written_back_lossless", "crates/automation/tests/automation.rs::text_edit_on_a_scan_repaints_it_and_keeps_search_right"]
+notes = "Recognised lines (invisible text over a page image) are listed as scanned; editing a word, a line or a paragraph measures the scan (paper and ink colour, baseline and slope, size from the letters' height, stroke weight, serif contrast), erases the old letters from the image (connected pieces of ink touching the line's core band, their fringe, repainted from the paper with its grain; neighbouring lines' ascenders/descenders kept) and writes it back (JPEG stays JPEG at q90; Flate/LZW/CCITT/JBIG2 become Flate with a PNG predictor; colour space, /Decode, /SMask kept), draws the new text as real text in an installed or look-alike face (Type 3 with ToUnicode) and removes the old invisible words. Not yet: JPEG 2000 and CMYK JPEG scans, images inside form XObjects, right-to-left and vertical scanned lines, italic detection, reflowing a word edit beyond its line."
+
+[[feature]]
 id = "ocr.ocr-downsample"
 title = "Downsample images during OCR"
 area = "I"
