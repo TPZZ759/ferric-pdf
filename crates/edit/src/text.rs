@@ -2468,6 +2468,11 @@ pub(crate) fn rewrite_block_with_limit(
     let lines = text_lines(doc, page)?;
     let blocks = group_blocks(&lines);
     let b = blocks.get(block).cloned().ok_or_else(|| EditError::Invalid(format!("page {} has no paragraph {}", page + 1, block + 1)))?;
+    // The paragraph's own text in its own style changes nothing, on a scan too.
+    let words = |s: &str| s.split(paragraph_separator).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    if *style == BlockStyle::default() && text.is_some_and(|t| t == b.editor_text || !t.contains('\n') && words(t) == words(&b.text)) {
+        return Ok(LineEdit { substituted: None });
+    }
     if b.scanned {
         let target = match b.lines.as_slice() {
             [one] => crate::scan::Target::Line(*one),
@@ -2483,11 +2488,7 @@ pub(crate) fn rewrite_block_with_limit(
     if *style == BlockStyle::default()
         && let Some(new) = text.filter(|t| !t.contains('\n'))
     {
-        let words = |s: &str| s.split(paragraph_separator).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
         let new = words(new);
-        if new == words(&b.text) {
-            return Ok(LineEdit { substituted: None });
-        }
         let crop = page_dict(doc, page)?.crop(doc);
         if !b.rtl
             && !b.vertical
