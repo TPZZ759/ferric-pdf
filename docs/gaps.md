@@ -1,6 +1,6 @@
 # Where PdfCraft falls short of Acrobat Pro
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-10 · **Change:** minor (alpha markers removed after the gate was re-judged: no gap blocks alpha) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-12 · **Change:** minor (alpha markers removed after the gate was re-judged: no gap blocks alpha) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 
 Every known shortfall, one entry each, ranked by what it costs users. This is the work list: agents
 choose from the top unless the owner says otherwise, and prefer these over new P2/P3 checklist
@@ -89,6 +89,12 @@ update the numbers.
   (2026-10-11).
 - **Done:** right-to-left (Arabic, Hebrew) and CJK editing, including vertical text drawn a
   character at a time (2026-10-11, #766).
+- **Done:** edits patch only the words that change: unchanged words keep their glyph codes, TJ
+  kerning and every text-state operator (Tc, Tw, Tz, Ts, Tr, colour, font and size, also when they
+  change mid-line); an unchanged line or paragraph changes nothing; rewrapped paragraphs keep word
+  spacing, render mode and stroke, and the text after them stays in place. Measured by
+  `cargo xtask edit-fidelity` on the pdf.js corpus: identity edits pixel-identical 54 % → 100 % of
+  paragraphs, retyping a word passes all checks 77 % → 94 % (2026-10-12).
 - **Missing:** robust in-place editing of text PdfCraft didn't write: look-alikes for fonts
   beyond Calibri, Cambria, Arial/Helvetica, Times and Courier; scripts that need OpenType
   shaping (Indic, Thai), rotated text, lists, superscript/subscript, keeping
@@ -314,6 +320,7 @@ update the numbers.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-10-12 | minor | Gap 3: edits patch only the words that change (`cargo xtask edit-fidelity` measures it) |
 | 2026-10-11 | minor | Gap 8: Excel, PowerPoint and exact-layout Word export; Create PDF from Office |
 | 2026-10-11 | minor | Gap 3: right-to-left and CJK (and vertical) text can be edited |
 | 2026-10-11 | minor | Gap 3: edits keep a subset font word by word; the fallback matches its cap height |
