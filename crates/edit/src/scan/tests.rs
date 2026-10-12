@@ -999,3 +999,85 @@ fn a_scan_inside_a_shared_form_is_edited_on_its_page_only() {
     assert!((40..70).all(|y| (44..256).all(|x| edited[y * 600 + x] > 200)), "the letters are erased on the edited page");
     assert_eq!(edited[130 * 600 + 52], INK);
 }
+
+/// A look-alike face from the models directory, or `None` (the test skips).
+fn model_face(file: &str, family: &str) -> Option<Face> {
+    let dir = std::env::var_os("PDFCRAFT_MODELS")?;
+    Face::from_file(&std::path::Path::new(&dir).join(file), family, pdfcraft_fonts::faces::Source::LookAlike)
+}
+
+/// A one-line scan of `text` set in `face` at 50 pixels to the em (12 pt at 300 dpi), slightly
+/// soft, with its recognised words over it.
+fn face_scan(face: &Face, text: &str) -> Document {
+    let (w, h) = (1400usize, 120usize);
+    let (size, base, x0) = (50.0, 85.0, 20.0);
+    let mut glyphs = Vec::new();
+    let mut words: Vec<(String, f64, f64)> = Vec::new();
+    let mut pen = x0;
+    for c in text.chars() {
+        let g = face.glyph(c).unwrap_or(GlyphPath { ops: Vec::new(), advance: 0.25, bbox: [0.0; 4] });
+        let adv = g.advance * size;
+        if c.is_whitespace() {
+            words.push((String::new(), pen + adv, pen + adv));
+        } else {
+            match words.last_mut() {
+                Some(wd) if !wd.0.is_empty() || wd.1 == wd.2 => {
+                    wd.0.push(c);
+                    wd.2 = pen + adv;
+                }
+                _ => words.push((c.to_string(), pen, pen + adv)),
+            }
+        }
+        glyphs.push((g, Matrix([size / 1000.0, 0.0, 0.0, -size / 1000.0, pen, base])));
+        pen += adv;
+    }
+    let placed: Vec<ink::Placed> = glyphs.iter().map(|(g, m)| ink::Placed { glyph: g, to_px: *m }).collect();
+    let look = ink::InkLook { blur: 0.4, stroke: None, origin: [0.0, base], up: [0.0, -1.0], band: (0.0, 0.0) };
+    let grid = ink::coverage(&placed, &look, w, h).unwrap();
+    let mut px = vec![PAPER; w * h];
+    for gy in 0..grid.h {
+        for gx in 0..grid.w {
+            let (x, y) = (grid.x0 as usize + gx, grid.y0 as usize + gy);
+            let c = grid.v[gy * grid.w + gx];
+            px[y * w + x] = (f32::from(PAPER) * (1.0 - c) + f32::from(INK) * c).round() as u8;
+        }
+    }
+    let boxes: Vec<Word> = words
+        .iter()
+        .filter(|wd| !wd.0.is_empty())
+        .map(|wd| Word { text: Box::leak(wd.0.clone().into_boxed_str()), px: [wd.1, base - 0.75 * size, wd.2, base + 0.21 * size] })
+        .collect();
+    scan_pdf(
+        (w as f64 * 0.24, h as f64 * 0.24),
+        &format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"),
+        &pdfcraft_filters::encode_flate(&px),
+        &format!("{} 0 0 {} 0 0 cm", w as f64 * 0.24, h as f64 * 0.24),
+        &ocr_layer(&boxes, 0.24, h as f64 * 0.24),
+        &[],
+    )
+}
+
+#[test]
+fn serif_sans_and_italic_are_read_from_the_letters() {
+    let faces = [
+        ("lookalike-arimo.ttf", false, false),
+        ("lookalike-arimo-italic.ttf", false, true),
+        ("lookalike-tinos-regular.ttf", true, false),
+        ("lookalike-tinos-italic.ttf", true, true),
+    ];
+    let text = "The committee reviewed the quarterly figures and found them sound";
+    for (file, serif, italic) in faces {
+        let Some(face) = model_face(file, file) else {
+            eprintln!("skipped: no {file} in PDFCRAFT_MODELS");
+            return;
+        };
+        let doc = face_scan(&face, text);
+        let look = scan_look(&doc, 0, 0).unwrap();
+        assert_eq!((look.serif, look.italic), (serif, italic), "{file}: {look:?}");
+        if italic {
+            assert!((8.0..20.0).contains(&look.slant), "{file}: {look:?}");
+        } else {
+            assert!(look.slant.abs() < 4.0, "{file}: {look:?}");
+        }
+    }
+}
