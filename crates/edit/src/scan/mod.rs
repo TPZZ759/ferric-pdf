@@ -587,8 +587,14 @@ fn finish(
     let (font, label, encode): (String, String, Encoder) = match &metrics.face {
         Some(face) if !all.trim().is_empty() => {
             let t3 = crate::text::outline_type3(doc, &mut fonts, face, &all, None)?;
-            let (name, label) = (t3.name.clone(), t3.label.clone());
-            (name, label, Box::new(move |s: &str| crate::text::type3_encode(&t3, s)))
+            // An outline font is one font (at most 240 glyphs): its runs are all in `name`.
+            let name = t3.names.first().cloned().ok_or_else(|| EditError::Invalid("the scan's face drew no glyphs".into()))?;
+            let label = t3.label.clone();
+            (
+                name,
+                label,
+                Box::new(move |s: &str| crate::text::type3_encode(&t3, s).map(|runs| runs.into_iter().flat_map(|(_, bytes)| bytes).collect())),
+            )
         }
         _ => {
             crate::drawable([all.as_str()])?;

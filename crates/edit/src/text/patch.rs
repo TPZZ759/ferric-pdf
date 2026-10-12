@@ -238,7 +238,7 @@ fn diff(a: &[(bool, &str)], b: &[(bool, &str)]) -> Vec<Step> {
 /// Patch `line` (one of `text_lines`) to read `new`. `ops` are the page's operators (its streams
 /// parsed joined) and `shown` what `interpret` read from them. `Err` says why it can't be patched.
 pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]) -> Result<Patch, &'static str> {
-    if line.rtl || line.vertical || crate::bidi::logical_rtl(new) {
+    if line.rtl || line.vertical || new.chars().any(crate::bidi::is_rtl) {
         return Err("right-to-left or vertical text");
     }
     let by_op: HashMap<usize, &Shown> = shown.iter().map(|s| (s.op, s)).collect();
@@ -592,7 +592,7 @@ mod tests {
         let streams = super::super::content_streams(&doc, &p.dict);
         let pieces = pdfcraft_content::Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
         let ops = pieces.parse().ops;
-        let shown = super::super::interpret(&doc, &ops, &fonts, &mut HashMap::new(), &mut super::super::Carry::new(), None);
+        let shown = super::super::interpret(&doc, &ops, &fonts, &mut HashMap::new(), &mut super::super::Carry::new(), None, false);
         for (i, l) in lines.iter().enumerate() {
             let words: Vec<String> =
                 l.text.split(' ').map(|w| if w.chars().count() >= 3 { w.chars().rev().collect() } else { w.to_string() }).collect();

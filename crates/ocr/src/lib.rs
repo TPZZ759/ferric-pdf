@@ -627,6 +627,24 @@ mod tests {
         assert_eq!(w.up, [0.0, 20.0]);
     }
 
+    /// Upstream's guard (#1112) that every character the model can recognise fits the text layer:
+    /// characters Helvetica's WinAnsiEncoding can't hold go into invisible Type 3 fonts with
+    /// ToUnicode meanings, so none is ever saved as `?`.
+    #[test]
+    fn the_model_alphabet_fits_the_text_layer_font() {
+        let at = |text: &str| PlacedWord { text: text.into(), origin: [0.0, 0.0], across: [30.0, 0.0], up: [0.0, 9.3] };
+        let words: Vec<PlacedWord> =
+            ["Ünïcödé", "Ελληνικά", "Кириллица", "中文", "日本語", "한국어", "العربية", "हिन्दी", "ไทย"].iter().map(|t| at(t)).collect();
+        let layer = text_layer(&words);
+        let held: String = layer.fonts.iter().flat_map(|f| f.glyphs.iter().cloned()).collect();
+        for w in &words {
+            for c in w.text.chars().filter(|c| pdfcraft_fonts::first_undrawable(&c.to_string()).is_some()) {
+                assert!(held.contains(c), "{c:?} of {:?} has no glyph in the text layer", w.text);
+            }
+        }
+        assert!(!String::from_utf8_lossy(&layer.content).contains('?'), "nothing is written as ?");
+    }
+
     #[test]
     fn text_layer_is_invisible_text_fitted_to_each_box() {
         let w = PlacedWord { text: "Hi".into(), origin: [10.0, 20.0], across: [30.0, 0.0], up: [0.0, 9.3] };
