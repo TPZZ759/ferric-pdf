@@ -260,7 +260,12 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     // The units the line will show, in order.
     let mut seq: Vec<Unit> = Vec::new();
     let mut deleted: Vec<Range<usize>> = Vec::new();
+    // Where the words being replaced started: text typed in their place goes there.
+    let mut replaced: Option<usize> = None;
     for step in &steps {
+        if matches!(step, Step::Keep(_)) {
+            replaced = None;
+        }
         match *step {
             Step::Keep(i) => seq.extend(old_tokens.get(i).map(|t| t.0.clone()).into_iter().flatten().filter_map(|u| units.get(u).cloned())),
             Step::Delete(i) => {
@@ -276,20 +281,26 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
                     seq.extend(token.iter().cloned());
                     continue;
                 }
+                if replaced.is_none() {
+                    replaced = token.iter().find(|u| matches!(u.kind, Kind::Glyph(_))).map(|u| u.op);
+                }
                 deleted.push(range);
             }
             Step::Insert(j) => {
                 let text = new_tokens.get(j).ok_or("bad edit script")?.1.clone();
-                seq.push(Unit { op: usize::MAX, kind: Kind::New, text, adv: 0.0 });
+                seq.push(Unit { op: replaced.unwrap_or(usize::MAX), kind: Kind::New, text, adv: 0.0 });
             }
         }
     }
-    // New text goes in the run it is typed after (after a gap between operators, the run that
-    // starts there); at the very start, the first run.
+    // New text goes where the words it replaces started, else in the run it is typed after (after a
+    // gap between operators, the run that starts there); at the very start, the first run.
     let mut host = *line.ops.first().ok_or("an empty line")?;
     for u in &mut seq {
         if matches!(u.kind, Kind::New) {
-            u.op = host;
+            if u.op == usize::MAX {
+                u.op = host;
+            }
+            host = u.op;
         } else {
             host = u.op;
         }
@@ -306,6 +317,8 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     let word_ranges: Vec<Range<usize>> = old_tokens.iter().filter(|t| !t.1).map(|t| t.0.clone()).collect();
     let tracking = average_tracking(&units, &deleted).or_else(|| average_tracking(&units, &word_ranges)).unwrap_or(0.0);
     // Encode the new text in its run's font.
+    let by_font = used_codes(ops, shown);
+    let used: HashMap<usize, &HashMap<char, Vec<u8>>> = line.ops.iter().filter_map(|oi| Some((*oi, by_font.get(&by_op.get(oi)?.font)?))).collect();
     let mut encoded: Vec<Unit> = Vec::with_capacity(seq.len());
     for u in seq {
         if !matches!(u.kind, Kind::New) {
@@ -315,7 +328,7 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
         let run = Run { shown: by_op.get(&u.op).ok_or("a run without its state")? };
         let (_, m) = run.shown.state.font.as_ref().ok_or("a run without a font")?;
         if u.text.chars().all(char::is_whitespace) {
-            let as_glyph = (glyph_spaces || gap.is_none()).then(|| own_encode(m, " ")).flatten();
+            let as_glyph = (glyph_spaces || gap.is_none()).then(|| encode(m, used.get(&u.op), " ")).flatten();
             match as_glyph {
                 Some(bytes) => {
                     for _ in u.text.chars() {
@@ -329,7 +342,7 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
                 }
             }
         } else {
-            let bytes = own_encode(m, &u.text).ok_or("the run's font lacks a glyph")?;
+            let bytes = encode(m, used.get(&u.op), &u.text).ok_or("the run's font lacks a glyph")?;
             // One unit per code, so advances add up per run.
             let mut at = 0usize;
             for (i, (_, len)) in m.codes(&bytes).into_iter().enumerate() {
@@ -352,11 +365,11 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
         }
     }
     let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
-    let mut advances: HashMap<usize, f64> = HashMap::new();
+    let mut advances: HashMap<usize, Option<f64>> = HashMap::new();
     for &oi in &line.ops {
         let now: Vec<&Unit> = per_op.remove(&oi).unwrap_or_default();
         let before: Vec<&Unit> = units.iter().filter(|u| u.op == oi && !matches!(u.kind, Kind::Join)).collect();
-        advances.insert(oi, now.iter().map(|u| u.adv).sum());
+        advances.insert(oi, (!now.is_empty()).then(|| now.iter().map(|u| u.adv).sum()));
         if same_units(&before, &now) {
             continue;
         }
@@ -396,6 +409,55 @@ fn average_tracking(units: &[Unit], ranges: &[Range<usize>]) -> Option<f64> {
         }
     }
     (pairs > 0 && adjusted * 2 >= pairs).then(|| sum / pairs as f64)
+}
+
+/// For each font resource, the code the page already shows each single character with. A subset
+/// font certainly has those glyphs, whatever its widths table leaves out.
+fn used_codes(ops: &[Op], shown: &[Shown]) -> HashMap<Vec<u8>, HashMap<char, Vec<u8>>> {
+    let mut out: HashMap<Vec<u8>, HashMap<char, Vec<u8>>> = HashMap::new();
+    for s in shown {
+        let (Some((_, m)), Some(op)) = (s.state.font.as_ref(), ops.get(s.op)) else { continue };
+        let map = out.entry(s.font.clone()).or_default();
+        let strings: Vec<&[u8]> = match op.op.as_slice() {
+            b"TJ" => op
+                .operands
+                .first()
+                .and_then(Object::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o.as_string().map(|s| s.bytes.as_slice()))
+                .collect(),
+            _ => op.operands.last().and_then(|o| o.as_string()).map(|s| s.bytes.as_slice()).into_iter().collect(),
+        };
+        for bytes in strings {
+            let mut at = 0usize;
+            for (code, len) in m.codes(bytes) {
+                let Some(b) = bytes.get(at..at.saturating_add(len)) else { break };
+                at += len;
+                let Some(t) = m.text_of(code) else { continue };
+                let mut chars = t.chars();
+                if let (Some(c), None) = (chars.next(), chars.next()) {
+                    map.entry(c).or_insert_with(|| b.to_vec());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The bytes that show `text` in `m`: its own encoding, else character by character the codes the
+/// page already uses for them.
+fn encode(m: &pdfcraft_fonts::pdf::Metrics, used: Option<&&HashMap<char, Vec<u8>>>, text: &str) -> Option<Vec<u8>> {
+    own_encode(m, text).or_else(|| {
+        let mut out = Vec::new();
+        for c in text.chars() {
+            match used.and_then(|u| u.get(&c)) {
+                Some(b) => out.extend_from_slice(b),
+                None => out.extend(own_encode(m, c.encode_utf8(&mut [0u8; 4]))?),
+            }
+        }
+        Some(out)
+    })
 }
 
 fn number(u: &Unit) -> Option<f64> {
@@ -460,31 +522,39 @@ fn rebuild(op: &Op, units: &[&Unit]) -> Vec<Op> {
 }
 
 /// Where the patched line ends (user space x), or `None` when a run that grew would run into text
-/// placed after it. Runs that flow on from the one before move with it.
-fn fits(line: &TextLine, ops: &[Op], by_op: &HashMap<usize, &Shown>, advances: &HashMap<usize, f64>) -> Option<f64> {
+/// placed after it. Runs that flow on from the one before move with it; runs placed where they are
+/// (Td, Tm, …) stay; runs left empty take no room.
+fn fits(line: &TextLine, ops: &[Op], by_op: &HashMap<usize, &Shown>, advances: &HashMap<usize, Option<f64>>) -> Option<f64> {
+    let tol = line.size.max(1.0) * 0.05;
     let mut right = f64::MIN;
-    let mut prev: Option<(usize, f64, f64)> = None; // (op, old end, new end)
+    let mut prev_op: Option<usize> = None;
+    // How far the text position has moved from where it was, and the last run with glyphs (its
+    // old and new end).
+    let mut shift = 0.0;
+    let mut last: Option<(f64, f64)> = None;
     for &oi in &line.ops {
         let s = *by_op.get(&oi)?;
-        let run = Run { shown: s };
-        let k = run.k();
-        let flows = prev.is_some_and(|(p, _, _)| !ops.get(p + 1..oi).unwrap_or_default().iter().any(positions));
-        let tol = line.size.max(1.0) * 0.05;
-        let start = match prev {
-            Some((_, old_end, new_end)) if flows => s.start_x + (new_end - old_end),
-            Some((_, old_end, new_end)) => {
-                if new_end > s.start_x + tol && old_end <= s.start_x + tol {
-                    return None;
-                }
-                s.start_x
-            }
-            None => s.start_x,
+        let k = Run { shown: s }.k();
+        let flows = prev_op.is_some_and(|p| !ops.get(p + 1..oi).unwrap_or_default().iter().any(positions));
+        prev_op = Some(oi);
+        let start = if flows { s.start_x + shift } else { s.start_x };
+        let Some(adv) = advances.get(&oi).copied().flatten() else {
+            shift = start - s.end_x;
+            continue;
         };
-        let new_end = start + advances.get(&oi).copied().unwrap_or(0.0) * k;
+        if !flows
+            && let Some((old_end, new_end)) = last
+            && new_end > s.start_x + tol
+            && old_end <= s.start_x + tol
+        {
+            return None;
+        }
+        let new_end = start + adv * k;
         right = right.max(new_end);
-        prev = Some((oi, s.end_x, new_end));
+        shift = new_end - s.end_x;
+        last = Some((s.end_x, new_end));
     }
-    Some(right)
+    Some(if right == f64::MIN { line.rect[0] } else { right })
 }
 
 #[cfg(test)]

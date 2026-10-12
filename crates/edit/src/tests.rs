@@ -2418,3 +2418,16 @@ fn letters_typed_into_tracked_text_are_tracked_like_the_word_they_replace() {
     assert!(s.contains("(T) -30 (h) -30 (e) ( d) -30 (r) -30 (o) -30 (w)") || s.contains("-30 (r) -30 (o) -30 (w)"), "{s}");
     assert!((width(&doc) - before).abs() < 0.01, "the reversed word keeps the line's width");
 }
+
+#[test]
+fn a_word_drawn_a_glyph_at_a_time_is_retyped_where_it_started() {
+    // Justified text drawn glyph by glyph, each placed with its own Td (as Chrome writes it).
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (a) Tj 7 0 Td (b) Tj 7 0 Td (c) Tj 7 0 Td ( ) Tj 5 0 Td (x) Tj ET");
+    assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "abc x");
+    text::replace_line(&mut doc, 0, 0, "cba x").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("72 700 Td\n(cba) Tj") || s.contains("(cba) Tj"), "{s}");
+    assert!(s.contains("5 0 Td (x) Tj"), "the glyphs after the word keep their places: {s}");
+    assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "cba x");
+}
