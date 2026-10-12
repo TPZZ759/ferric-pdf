@@ -278,6 +278,9 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         .collect();
     let ink = median_rgb(r, &strong).unwrap_or([0.0; 3]);
     let (ink_raw, ink_sd) = raw_stats(r, &strong);
+    // The ink's own grain is no more than the paper's (the scanner's noise): more spread among
+    // the strong ink cells is the soft edges of strokes, not texture.
+    let ink_sd: Vec<f32> = ink_sd.into_iter().map(|v| v.min(noise)).collect();
 
     // The line's slope (a crooked scan), from the ink in the box: the slope that lines the ink
     // up best along the line (the sharpest profile across it). Everything across the line is
@@ -457,7 +460,26 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
     let mut out_words = Vec::with_capacity(words.len());
     for (wi, &(ws0, ws1)) in words.iter().enumerate() {
         let wc: Vec<usize> = cols_in.iter().copied().filter(|&c| (ws0..=ws1).contains(&s_of(c))).collect();
-        let inked: Vec<usize> = wc.iter().copied().filter(|&c| inked_col(c)).collect();
+        let mut inked: Vec<usize> = wc.iter().copied().filter(|&c| inked_col(c)).collect();
+        // A recognised box often reaches over the last letter of the word before or the first
+        // of the word after: ink at the box's ends cut off by a word space (wider than half
+        // the x-height), and narrower than the rest, belongs to the neighbour.
+        let space = 0.45 * (x_t - base_t) / step;
+        let gaps: Vec<usize> = inked.windows(2).enumerate().filter(|(_, w)| (w[1] - w[0]) as f64 > space).map(|(i, _)| i).collect();
+        let width = |v: &[usize]| v.first().zip(v.last()).map_or(0, |(a, b)| b - a + 1);
+        if let Some(&g) = gaps.first() {
+            let (head, rest) = inked.split_at(g + 1);
+            if width(head) * 2 < width(rest) {
+                inked = rest.to_vec();
+            }
+        }
+        let gaps: Vec<usize> = inked.windows(2).enumerate().filter(|(_, w)| (w[1] - w[0]) as f64 > space).map(|(i, _)| i).collect();
+        if let Some(&g) = gaps.last() {
+            let (rest, tail) = inked.split_at(g + 1);
+            if width(tail) * 2 < width(rest) {
+                inked = rest.to_vec();
+            }
+        }
         let left_lim = wi.checked_sub(1).and_then(|p| words.get(p)).map_or(f64::NEG_INFINITY, |p| (p.1 + ws0) / 2.0);
         let right_lim = words.get(wi + 1).map_or(f64::INFINITY, |n| (ws1 + n.0) / 2.0);
         let grow = |from: usize, dir: i64| -> usize {
