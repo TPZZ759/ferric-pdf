@@ -74,6 +74,35 @@ pub(crate) struct ShownWord {
     pub text: String,
     pub quad: [[f64; 2]; 3],
     pub op: usize,
+    /// Where it starts: the text matrix and text line matrix (text space) and the CTM; its
+    /// advance (text space) and the text space units one `TJ` thousandth is times 1000 (font
+    /// size × horizontal scaling); the operators setting its text state (font, character and
+    /// word spacing, horizontal scaling, rise). A scan edit rewrites invisible words with these
+    /// and leaves the text state as it found it.
+    pub tm: [f64; 6],
+    pub tlm: [f64; 6],
+    pub ctm: [f64; 6],
+    pub advance: f64,
+    pub unit: f64,
+    pub state: Vec<Op>,
+}
+
+impl ShownWord {
+    fn of(s: &Shown) -> ShownWord {
+        let mut state = TextState::of(&s.state).ops();
+        state.retain(|o| matches!(o.op.as_slice(), b"Tf" | b"Tc" | b"Tw" | b"Tz" | b"Ts"));
+        ShownWord {
+            text: s.text.clone(),
+            quad: s.quad,
+            op: s.op,
+            tm: s.tm.0,
+            tlm: s.tlm.0,
+            ctm: s.state.ctm.0,
+            advance: s.advance,
+            unit: s.state.size * s.state.scale,
+            state,
+        }
+    }
 }
 
 /// Text and graphics state captured for rewriting.
@@ -325,6 +354,8 @@ struct Shown {
     quad: [[f64; 2]; 3],
     /// Drawn invisibly (rendering mode 3 or 7).
     invisible: bool,
+    /// Its advance in text space.
+    advance: f64,
 }
 
 /// The graphics state carried from one of a page's content streams to the next: the streams
@@ -521,6 +552,7 @@ fn interpret(
                     decodable,
                     quad: [[corners[0].0, corners[0].1], [corners[1].0, corners[1].1], [corners[2].0, corners[2].1]],
                     invisible: matches!(ts.render_mode, 3 | 7),
+                    advance: x_text,
                 });
             }
             _ => {}
@@ -574,7 +606,7 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
             l.text.push_str(&s.text);
             l.rect = [l.rect[0].min(s.rect[0]), l.rect[1].min(s.rect[1]), l.rect[2].max(s.rect[2]), l.rect[3].max(s.rect[3])];
             l.ops.push(s.op);
-            l.words.push(ShownWord { text: s.text.clone(), quad: s.quad, op: s.op });
+            l.words.push(ShownWord::of(&s));
             l.decodable &= s.decodable;
             l.color = fill_color(&s.state.fill);
         } else {
@@ -597,7 +629,7 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
                 height: s.frame.height(),
                 scanned: false,
                 invisible: s.invisible,
-                words: vec![ShownWord { text: s.text.clone(), quad: s.quad, op: s.op }],
+                words: vec![ShownWord::of(&s)],
                 stream: si,
                 ops: vec![s.op],
                 origin: Origin {
@@ -827,7 +859,7 @@ fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<(usize, Frame, f64)>, 
         l.text.push_str(&s.text);
         l.rect = [l.rect[0].min(s.rect[0]), l.rect[1].min(s.rect[1]), l.rect[2].max(s.rect[2]), l.rect[3].max(s.rect[3])];
         l.ops.push(s.op);
-        l.words.push(ShownWord { text: s.text.clone(), quad: s.quad, op: s.op });
+        l.words.push(ShownWord::of(&s));
         l.decodable &= s.decodable;
         l.color = fill_color(&s.state.fill);
     } else {
@@ -850,7 +882,7 @@ fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<(usize, Frame, f64)>, 
             height: s.frame.height(),
             scanned: false,
             invisible: s.invisible,
-            words: vec![ShownWord { text: s.text.clone(), quad: s.quad, op: s.op }],
+            words: vec![ShownWord::of(&s)],
             stream,
             ops: vec![s.op],
             origin: Origin {
@@ -1795,6 +1827,9 @@ pub struct BlockStyle {
     pub offset: Option<[f64; 2]>,
     /// Rewrap to this width in user space (dragging the box's edge).
     pub width: Option<f64>,
+    /// On a scan: draw the new letters into the scan or as outlines over it (`None`: automatic,
+    /// see [`crate::scan::ScanInk`]).
+    pub scan_ink: Option<crate::scan::ScanInk>,
 }
 
 /// Rewrite paragraph `block` with new text (or its own) and formatting, rewrapped to its width.

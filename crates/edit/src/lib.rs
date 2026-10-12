@@ -398,7 +398,7 @@ pub fn stamp_invisible_text(doc: &mut Document, page: usize, tag: &str, content:
 }
 
 /// A Type 3 font of `glyphs.len()` empty, one-em glyphs (codes 1…), each drawn by `empty`.
-fn invisible_font(doc: &mut Document, glyphs: &[String], empty: pdfcraft_cos::ObjRef) -> pdfcraft_cos::ObjRef {
+pub(crate) fn invisible_font(doc: &mut Document, glyphs: &[String], empty: pdfcraft_cos::ObjRef) -> pdfcraft_cos::ObjRef {
     let mut differences = vec![Object::Int(1)];
     let mut charprocs = Dict::new();
     let mut to_unicode = Vec::new();
@@ -725,7 +725,7 @@ pub use text::{
     BlockStyle, LineEdit, TextBlock, TextLine, reading_blocks, replace_block, replace_line, replace_word, rewrite_block, text_blocks, text_lines,
 };
 pub mod scan;
-pub use scan::{ScanLook, Weight, scan_look};
+pub use scan::{ScanInk, ScanLook, Weight, edit_scanned, scan_look};
 pub mod added;
 pub use added::{Added, AddedImage, AddedText, Align, Content, Family, add_content, delete_content, first_undrawable, list_added, update_content};
 

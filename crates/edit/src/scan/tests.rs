@@ -399,19 +399,135 @@ fn an_unsupported_scan_is_refused_without_changing_anything() {
     assert_eq!(write_incremental(&doc, &SaveOptions::default()).unwrap(), before);
 }
 
+/// The open look-alike for Arial from the models directory (`PDFCRAFT_MODELS`), so tests don't
+/// depend on the fonts installed where they run; `None` (and the test skips) without it.
+fn arimo() -> Option<Face> {
+    let dir = std::env::var_os("PDFCRAFT_MODELS")?;
+    let face = Face::from_file(&std::path::Path::new(&dir).join("lookalike-arimo.ttf"), "Arimo", pdfcraft_fonts::faces::Source::LookAlike);
+    if face.is_none() {
+        eprintln!("skipped: no Arimo in PDFCRAFT_MODELS");
+    }
+    face
+}
+
+/// The page's content streams, joined.
+fn page_content(doc: &Document) -> String {
+    let p = crate::text::page_dict(doc, 0).unwrap();
+    crate::text::content_streams(doc, &p.dict).iter().map(|(_, d)| String::from_utf8_lossy(d).into_owned()).collect::<Vec<_>>().join(
+        "
+",
+    )
+}
+
 #[test]
-fn a_look_alike_face_draws_the_new_text_with_a_unicode_map() {
-    let Some(face) = pdfcraft_fonts::faces::face_for("Arial", false, false) else {
-        eprintln!("skipped: no Arial or Arimo here (set PDFCRAFT_MODELS)");
-        return;
-    };
+fn a_look_alike_face_draws_the_new_text_as_outlines_over_recognised_text() {
+    let Some(face) = arimo() else { return };
     pdfcraft_fonts::faces::override_on_this_thread(Some(face));
     let (mut doc, _) = flate_scan(0);
-    let edit = crate::replace_line(&mut doc, 0, 0, "Grüße").unwrap();
-    assert!(edit.substituted.is_some_and(|s| s.contains('(')));
-    let doc = reopen(&doc);
+    let style = BlockStyle { scan_ink: Some(ScanInk::Vector), ..Default::default() };
     let lines = crate::text_lines(&doc, 0).unwrap();
-    assert!(lines.iter().any(|l| l.text == "Grüße" && !l.scanned), "{lines:?}");
+    let edit = edit(&mut doc, 0, &lines, Target::Line(0), "Grüße", &style).unwrap();
+    assert!(edit.substituted.is_some_and(|s| s.contains("Arimo")));
+    let doc = reopen(&doc);
+    // The new text is recognised text over the scan (found once by search), drawn as outlines.
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned)).collect();
+    assert_eq!(texts, [("Grüße", true), ("Second line", true)]);
+    let content = page_content(&doc);
+    assert_eq!(content.matches("/PCScanInk").count(), 1, "{content}");
+    assert!(!content.contains(" Tr 0") && !content.contains("0 Tr"), "no visible text: {content}");
+}
+
+/// The synthetic scan turned by `degrees` about its centre (counter-clockwise as seen), with
+/// the recognised words' boxes upright around their turned letters, as OCR reports them.
+fn skewed_scan(degrees: f64, grain: u8) -> (Document, Vec<u8>) {
+    let words = two_lines();
+    let (w, h) = (600usize, 200usize);
+    let flat = draw(w, h, &words, grain);
+    let (sin, cos) = (-degrees).to_radians().sin_cos();
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    let mut px = vec![PAPER; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+            let (sx, sy) = (cos * dx + sin * dy + cx - 0.5, -sin * dx + cos * dy + cy - 0.5);
+            let (x0, y0) = (sx.floor(), sy.floor());
+            let (fx, fy) = (sx - x0, sy - y0);
+            let at = |xx: f64, yy: f64| -> f64 {
+                if xx < 0.0 || yy < 0.0 || xx >= w as f64 || yy >= h as f64 {
+                    f64::from(PAPER)
+                } else {
+                    f64::from(flat[yy as usize * w + xx as usize])
+                }
+            };
+            let v = at(x0, y0) * (1.0 - fx) * (1.0 - fy)
+                + at(x0 + 1.0, y0) * fx * (1.0 - fy)
+                + at(x0, y0 + 1.0) * (1.0 - fx) * fy
+                + at(x0 + 1.0, y0 + 1.0) * fx * fy;
+            px[y * w + x] = v.round() as u8;
+        }
+    }
+    let turn = |x: f64, y: f64| {
+        let (dx, dy) = (x - cx, y - cy);
+        (cos * dx - sin * dy + cx, sin * dx + cos * dy + cy)
+    };
+    let boxes: Vec<Word> = words
+        .iter()
+        .map(|wd| {
+            let [l, t, r, b] = wd.px;
+            let c = [turn(l, t), turn(r, t), turn(l, b), turn(r, b)];
+            let xs = c.map(|p| p.0);
+            let ys = c.map(|p| p.1);
+            let lo = |v: [f64; 4]| v.iter().copied().fold(f64::MAX, f64::min);
+            let hi = |v: [f64; 4]| v.iter().copied().fold(f64::MIN, f64::max);
+            Word { text: wd.text, px: [lo(xs), lo(ys), hi(xs), hi(ys)] }
+        })
+        .collect();
+    let data = pdfcraft_filters::encode_flate(&px);
+    let doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &data,
+        "300 0 0 100 0 0 cm",
+        &ocr_layer(&boxes, 0.5, 100.0),
+        &[],
+    );
+    (doc, px)
+}
+
+#[test]
+fn a_word_edited_on_a_skewed_scan_stays_on_its_line() {
+    let Some(face) = arimo() else { return };
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    for degrees in [2.0, 4.0] {
+        for ink in [ScanInk::Vector, ScanInk::Raster] {
+            let (mut doc, _) = skewed_scan(degrees, 2);
+            let lines = crate::text_lines(&doc, 0).unwrap();
+            let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(texts, ["Hello world", "Second line"], "{degrees}°");
+            let look = scan_look(&doc, 0, 0).unwrap();
+            assert!((look.angle - degrees).abs() < 0.8, "{degrees}°: {look:?}");
+            let style = BlockStyle { scan_ink: Some(ink), ..Default::default() };
+            let groups = crate::text::word_groups(&lines[0]);
+            edit(&mut doc, 0, &lines, Target::Word { line: 0, words: groups[1].clone() }, "earth", &style).unwrap();
+            let doc = reopen(&doc);
+            let after: Vec<(String, bool)> = crate::text_lines(&doc, 0).unwrap().iter().map(|l| (l.text.clone(), l.scanned)).collect();
+            assert_eq!(after, [("Hello earth".to_string(), true), ("Second line".to_string(), true)], "{degrees}° {ink:?}");
+            // The line follows its baseline, and can be edited again, a word at a time.
+            let lines = crate::text_lines(&doc, 0).unwrap();
+            assert!((lines[0].angle - degrees).abs() < 0.8, "{degrees}° {ink:?}: {}", lines[0].angle);
+            let mut doc = doc;
+            let groups = crate::text::word_groups(&lines[0]);
+            assert_eq!(groups.len(), 2);
+            edit(&mut doc, 0, &lines, Target::Word { line: 0, words: groups[0].clone() }, "Hi", &style).unwrap();
+            let after: Vec<String> = crate::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.clone()).collect();
+            assert_eq!(after, ["Hi earth", "Second line"], "{degrees}° {ink:?}");
+            // Vector letters drawn for a word go when it is edited again.
+            if ink == ScanInk::Vector {
+                assert_eq!(page_content(&doc).matches("/PCScanInk").count(), 2);
+            }
+        }
+    }
 }
 
 #[test]
