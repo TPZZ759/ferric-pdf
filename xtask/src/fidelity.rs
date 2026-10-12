@@ -36,15 +36,19 @@ const PAD_PT: f64 = 2.0;
 const DIFF_THRESHOLD: u8 = 16;
 /// Identity diffs below this share of the box count as faithful (0.1 %).
 const GOOD: f64 = 0.001;
+/// What a tool says when the document's permissions forbid changing it.
+const RESTRICTED: &str = "security settings don't allow changes";
 /// Most Form XObjects per page whose text is extracted for the coverage split.
 const MAX_FORMS: usize = 24;
 
-const USAGE: &str = "usage: cargo xtask edit-fidelity <dir> [--report out.json] [--limit N] [--max-bytes 2000000] \
+const USAGE: &str = "usage: cargo xtask edit-fidelity <dir>... [--report out.json] [--limit N] [--max-bytes 2000000] \
 [--cli path/to/pdfcraft-cli] [--pages 5] [--timeout 60] [--budget-minutes M] [--paragraphs 20] [--lines 20] \
 [--retype 6] [--dpi 100] [--jobs 3] [--label name]";
 
 struct Options {
+    /// Where file names are shown from: the folder, or the first folder's parent.
     dir: PathBuf,
+    dirs: Vec<PathBuf>,
     report: PathBuf,
     limit: usize,
     max_bytes: u64,
@@ -63,6 +67,7 @@ struct Options {
 fn options(args: &[String]) -> anyhow::Result<Options> {
     let mut o = Options {
         dir: PathBuf::new(),
+        dirs: Vec::new(),
         report: gates::target_dir().join("edit-fidelity.json"),
         limit: usize::MAX,
         max_bytes: 2_000_000,
@@ -77,13 +82,11 @@ fn options(args: &[String]) -> anyhow::Result<Options> {
         jobs: 3,
         label: String::new(),
     };
-    let mut dir = None;
+    let mut dirs = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if !a.starts_with("--") {
-            if dir.replace(PathBuf::from(a)).is_some() {
-                bail!("more than one folder given\n{USAGE}");
-            }
+            dirs.push(PathBuf::from(a));
             continue;
         }
         let v = it.next().with_context(|| format!("{a} needs a value\n{USAGE}"))?;
@@ -105,10 +108,18 @@ fn options(args: &[String]) -> anyhow::Result<Options> {
             _ => bail!("unknown option {a}\n{USAGE}"),
         }
     }
-    o.dir = dir.with_context(|| format!("missing folder\n{USAGE}"))?;
-    if !o.dir.is_dir() {
-        bail!("{} is not a folder", o.dir.display());
+    if dirs.is_empty() {
+        bail!("missing folder\n{USAGE}");
     }
+    if let Some(d) = dirs.iter().find(|d| !d.is_dir()) {
+        bail!("{} is not a folder", d.display());
+    }
+    o.dir = match dirs.as_slice() {
+        [one] => one.clone(),
+        [first, ..] => first.parent().map_or_else(|| first.clone(), Path::to_path_buf),
+        [] => PathBuf::new(),
+    };
+    o.dirs = dirs;
     if o.label.is_empty() {
         o.label = o.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     }
@@ -127,7 +138,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     if !cli.is_file() {
         bail!("{} not found", cli.display());
     }
-    let all = pdfs(&o.dir);
+    let all: Vec<PathBuf> = o.dirs.iter().flat_map(|d| pdfs(d)).collect();
     let found = all.len();
     let mut files: Vec<(PathBuf, u64)> = all.into_iter().filter_map(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len()))).collect();
     let too_big = files.iter().filter(|(_, n)| *n > o.max_bytes).count();
@@ -171,6 +182,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         "tool": "cargo xtask edit-fidelity",
         "label": o.label,
         "dir": o.dir.to_string_lossy(),
+        "dirs": o.dirs.iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         "cli": cli.to_string_lossy(),
         "settings": {
             "dpi": o.dpi, "pad_pt": PAD_PT, "diff_threshold": DIFF_THRESHOLD, "pages_per_file": o.pages,
@@ -218,7 +230,7 @@ fn pdfs(dir: &Path) -> Vec<PathBuf> {
 struct FileReport {
     file: String,
     bytes: u64,
-    /// ok, open-error, read-only, timeout, crash, error.
+    /// ok, open-error, read-only, restricted (permissions forbid changes), timeout, crash, error.
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -551,6 +563,12 @@ fn measure(m: &mut Mcp, path: &Path, o: &Options, rep: &mut FileReport) -> Resul
     for p in 1..=pages {
         let mut pr = PageReport { page: p, ..Default::default() };
         let r = measure_page(m, doc, p, o, &mut pr);
+        let restricted = pr.error.as_deref().is_some_and(|e| e.contains(RESTRICTED));
+        if restricted {
+            rep.status = "restricted".into();
+            rep.error = pr.error.take();
+            return r;
+        }
         rep.pages.push(pr);
         r?;
     }
@@ -653,6 +671,11 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageRepo
             let it = &list[i];
             let mut rec = Identity { index: it.index, text: clip(&it.text, 120), font: it.font.clone(), rect: it.rect, ..Default::default() };
             match m.tool("text_edit", json!({ "doc": doc, "page": page, kind: it.index, "text": it.text }))? {
+                // The document's permissions forbid changes: nothing on it can be measured.
+                Err(e) if e.contains(RESTRICTED) => {
+                    pr.error = Some(e);
+                    return Ok(());
+                }
                 Err(e) => rec.error = Some(e),
                 Ok(_) => {
                     let after_lines = m.tool("text_lines", at.clone())?.ok().map(|v| items(&v, "lines", "line"));
