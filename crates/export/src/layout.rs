@@ -174,7 +174,7 @@ fn slide_emu(pt: f64) -> i64 {
 
 /// A PowerPoint presentation (.pptx): one slide per page, the size of the first page, each slide
 /// its page's picture with the text in editable boxes over it.
-pub fn pptx(pages: &[LayoutPage], title: &str) -> Vec<u8> {
+pub fn pptx_layout(pages: &[LayoutPage], title: &str) -> Vec<u8> {
     let (sw, sh) = pages.first().map_or((9_144_000, 6_858_000), |p| (slide_emu(p.width), slide_emu(p.height)));
     let mut z = Zip::default();
     let mut types = String::from(
@@ -450,14 +450,20 @@ mod tests {
         LayoutPage {
             width: 612.0,
             height: 792.0,
-            background: Some(Image { ext: "png", bytes: vec![0x89, b'P', b'N', b'G'], rect: [0.0, 0.0, 612.0, 792.0] }),
+            background: Some(Image {
+                ext: "png",
+                bytes: vec![0x89, b'P', b'N', b'G'],
+                rect: [0.0, 0.0, 612.0, 792.0],
+                size: [612.0, 792.0],
+                rotation: 0.0,
+            }),
             boxes: vec![tb(&[("Invoice <2026> & co", [72.0, 690.0, 200.0, 700.0])], false)],
         }
     }
 
     #[test]
     fn a_presentation_has_a_slide_per_page_with_its_picture_and_text() {
-        let bytes = pptx(&[page(), page()], "Deck");
+        let bytes = pptx_layout(&[page(), page()], "Deck");
         let names = unzip_names(&bytes);
         for part in [
             "ppt/presentation.xml",
