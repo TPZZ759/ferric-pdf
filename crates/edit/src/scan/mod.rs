@@ -3,35 +3,44 @@
 //! anyone sees. Editing a word, a line or a paragraph of a scan instead
 //!
 //! 1. measures how the old text looks in the page image ([`look::measure`]): the paper and ink
-//!    colours, the baseline, the height of the letters (hence the size in points), the stroke
-//!    weight (regular or bold) and whether the face has serifs;
+//!    colours, the baseline and its slope, the height of the letters (hence the size in points),
+//!    the stroke weight (regular or bold), whether the face has serifs, how soft the edges are;
 //! 2. erases the old words from the image ([`look::erase`]: only the pixels that aren't paper are
-//!    repainted, from the paper around them with its grain) and writes the image back as a new
-//!    XObject (a JPEG stays a JPEG; other images become Flate with a PNG predictor; the colour
-//!    space, `/Decode`, `/SMask` and every other entry are kept);
-//! 3. draws the new text as real, visible page text at the measured size, colour and baseline, in
-//!    a matching face from [`pdfcraft_fonts::faces`] (installed, else an open look-alike; sans
-//!    unless serifs were seen, bold when the strokes are heavy) as a Type 3 font with a ToUnicode
-//!    map, so search and copy find it; and
-//! 4. removes the old words' invisible text, so search doesn't find them any more.
+//!    repainted, from the paper around them with its grain);
+//! 3. draws the new letters in a matching face from [`pdfcraft_fonts::faces`] (installed, else an
+//!    open look-alike; sans unless serifs were seen, bold when the strokes are heavy), either
+//!    *into the scan* ([`ScanInk::Raster`], [`ink`]: at the image's resolution, as heavy and as
+//!    soft as the letters around them, in the ink's colour and grain, thresholded on a bi-level
+//!    image), or as crisp vector outlines over it ([`ScanInk::Vector`]); [`ScanInk::Auto`] draws
+//!    into degraded scans (below 250 dpi, soft, grainy, bi-level or palette images);
+//! 4. writes the image back as a new XObject (a JPEG stays a JPEG; other images become Flate with
+//!    a PNG predictor; the colour space, `/Decode`, `/SMask` and every other entry are kept); and
+//! 5. writes the edited lines' invisible text again ([`layer`]): untouched words where they were,
+//!    the new words over the new letters, each line one line along its measured baseline, so
+//!    search and copy find the new text (and not the old), a crooked line still reads as one
+//!    line, and the line can be edited again like any recognised line.
+//!
+//! Without any face to draw with (no installed font and no look-alikes), the new text is drawn
+//! as visible text in a standard font instead, outside the recognised layer.
 //!
 //! A *scanned line* ([`TextLine::scanned`]) is invisible text (rendering mode 3 or 7) whose box
 //! lies on an image drawn by the page: PdfCraft's own text layer (`/OCR` marked content, fonts
 //! `/PCHelv` and `/PCOcr…`) and the layers other OCR tools write alike.
 
+mod ink;
+mod layer;
 mod look;
+mod placed;
 mod raster;
-
-use std::collections::HashSet;
 
 use pdfcraft_content::{Matrix, Pieces};
 use pdfcraft_cos::{Dict, Document, Object};
-use pdfcraft_fonts::faces::Face;
+use pdfcraft_fonts::faces::{Face, GlyphPath};
 
 use crate::EditError;
 use crate::added::{Align, Family};
-use crate::images::PageImage;
-use crate::text::{BlockStyle, LineEdit, TextLine};
+use crate::text::{BlockStyle, LineEdit, ShownWord, TextLine};
+use layer::LayerWord;
 use look::{Frame, Measure, Rng};
 use raster::Raster;
 
@@ -41,6 +50,20 @@ pub enum Weight {
     Light,
     Regular,
     Bold,
+}
+
+/// How the new letters of a scan edit are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScanInk {
+    /// Into the scan on a degraded one (below 250 dpi, soft or grainy, bi-level or palette
+    /// images), as vector outlines on a clean one.
+    #[default]
+    Auto,
+    /// Crisp vector outlines over the scan.
+    Vector,
+    /// Into the scan's own pixels ("scan-matched"): at its resolution, with its blur, stroke
+    /// weight, ink colour and grain.
+    Raster,
 }
 
 /// How a line of scanned text looks, as measured in the page image.
@@ -55,25 +78,41 @@ pub struct ScanLook {
     /// Stroke thickness as a fraction of the size.
     pub stroke: f64,
     pub serif: bool,
-    /// Where the baseline starts (user space) and its angle (degrees counter-clockwise from the
-    /// word boxes' direction; non-zero on a crooked scan).
+    /// The evidence for `serif`: how much wider the stems' ink is at their feet than across the
+    /// x-height (median ratio; serif faces' feet are two or three times as wide), and the
+    /// thickness of horizontal strokes over vertical ones (serif faces' are thinner), when the
+    /// scan shows them.
+    pub feet: Option<f64>,
+    pub contrast: Option<f64>,
+    /// Whether the letters lean (italic or oblique), and by how much (degrees from upright,
+    /// positive leaning right).
+    pub italic: bool,
+    pub slant: f64,
+    /// Where the baseline starts (user space) and its direction (degrees counter-clockwise from
+    /// the user-space x axis; a few degrees on a crooked scan).
     pub baseline: [f64; 2],
     pub angle: f64,
     /// The paper's grain (standard deviation of its lightness, 0–255).
     pub grain: f64,
+    /// The scan's resolution along the line (pixels per inch) and how soft its letters' edges are
+    /// (Gaussian σ in pixels; 0 when it couldn't be read).
+    pub dpi: f64,
+    pub blur: f64,
+    /// Whether [`ScanInk::Auto`] draws new text into this scan.
+    pub scan_matched: bool,
 }
 
 /// Mark the lines that are recognised text over a scan: invisible, with their centre on an
-/// image the page draws.
+/// image the page shows (drawn by the page or by a form it draws).
 pub(crate) fn mark_scanned(doc: &Document, page: usize, lines: &mut [TextLine]) {
     if !lines.iter().any(|l| l.invisible) {
         return;
     }
-    let Ok(images) = crate::images::page_images(doc, page) else { return };
-    let rects: Vec<[f64; 4]> = images.iter().filter(|i| !i.is_form && i.width > 1 && i.height > 1).map(|i| i.rect).collect();
+    let Ok(images) = placed::shown_images(doc, page) else { return };
+    let rects: Vec<[f64; 4]> = images.iter().filter(|i| i.width > 1 && i.height > 1).map(|i| i.rect).collect();
     for l in lines.iter_mut() {
         let c = centre(l.rect);
-        l.scanned = l.invisible && !l.vertical && !l.rtl && !l.words.is_empty() && rects.iter().any(|r| inside(r, c));
+        l.scanned = l.invisible && !l.vertical && !l.words.is_empty() && rects.iter().any(|r| inside(r, c));
     }
 }
 
@@ -87,6 +126,14 @@ fn inside(r: &[f64; 4], p: [f64; 2]) -> bool {
 
 fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [a[0] - b[0], a[1] - b[1]]
+}
+
+fn add(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] + b[0], a[1] + b[1]]
+}
+
+fn mul(a: [f64; 2], k: f64) -> [f64; 2] {
+    [a[0] * k, a[1] * k]
 }
 
 fn len(a: [f64; 2]) -> f64 {
@@ -104,7 +151,7 @@ fn dot(a: [f64; 2], b: [f64; 2]) -> f64 {
 
 /// The page image under a line, decoded.
 struct Scan {
-    image: PageImage,
+    image: placed::ShownImage,
     dict: Dict,
     raster: Raster,
     /// User space → image unit square.
@@ -112,14 +159,15 @@ struct Scan {
 }
 
 impl Scan {
-    /// The topmost image the page draws under `at` (user space).
+    /// The topmost image the page shows under `at` (user space).
     fn under(doc: &Document, page: usize, at: [f64; 2]) -> Result<Scan, EditError> {
-        let images = crate::images::page_images(doc, page)?;
-        let image =
-            images.into_iter().rev().find(|i| !i.is_form && i.width > 1 && i.height > 1 && i.object.is_some() && inside(&i.rect, at)).ok_or_else(
-                || EditError::Invalid("this text is not over an image the page draws itself (the scan may be inside a form XObject)".into()),
-            )?;
-        let obj = doc.get(image.object.ok_or_else(|| EditError::Invalid("the scan image has no object".into()))?);
+        let images = placed::shown_images(doc, page)?;
+        let image = images
+            .into_iter()
+            .rev()
+            .find(|i| i.width > 1 && i.height > 1 && inside(&i.rect, at))
+            .ok_or_else(|| EditError::Invalid("this text is not over an image the page shows".into()))?;
+        let obj = doc.get(image.object);
         let Object::Stream(s) = &*obj else { return Err(EditError::Invalid("the scan image is not a stream".into())) };
         let raster = Raster::load(doc, s)?;
         let inverse = Matrix(image.matrix).invert().ok_or_else(|| EditError::Invalid("the scan image has no area".into()))?;
@@ -147,7 +195,8 @@ struct Measured {
     text: String,
 }
 
-/// Measure scanned line `line` in `scan`.
+/// Measure scanned line `line` in `scan`. Its measured words ([`Measure::words`]) are its drawn
+/// words ([`TextLine::words`]), one for one.
 fn measure_line(scan: &Scan, line: &TextLine) -> Result<Measured, EditError> {
     let first = line.words.first().ok_or_else(|| EditError::Invalid("the line has no words".into()))?;
     let last = line.words.last().unwrap_or(first);
@@ -159,9 +208,14 @@ fn measure_line(scan: &Scan, line: &TextLine) -> Result<Measured, EditError> {
     let mut height = frame.height;
     for w in &line.words {
         let [a, b, t] = w.quad.map(px);
-        let (Some((s0, t0)), Some((s1, _)), Some((_, t1))) = (frame.local(a), frame.local(b), frame.local(t)) else { continue };
-        spans.push((s0.min(s1), s0.max(s1)));
-        height = height.max(t1 - t0.min(0.0));
+        match (frame.local(a), frame.local(b), frame.local(t)) {
+            (Some((s0, t0)), Some((s1, _)), Some((_, t1))) => {
+                spans.push((s0.min(s1), s0.max(s1)));
+                height = height.max(t1 - t0.min(0.0));
+            }
+            // A word with no extent keeps its place in the list.
+            _ => spans.push((0.0, 0.0)),
+        }
     }
     frame.height = height;
     frame.len = spans.iter().map(|s| s.1).fold(frame.len, f64::max);
@@ -196,7 +250,7 @@ impl Metrics {
         if let Some(v) = self.cache.borrow().get(&c) {
             return *v;
         }
-        let v = match self.face.as_ref().and_then(|f| f.glyph(c)) {
+        let v = match self.outline(c) {
             Some(g) if g.bbox[3] > g.bbox[1] => (g.bbox[3] / 1000.0, g.bbox[0] / 1000.0, g.advance),
             Some(g) => (0.0, 0.0, g.advance),
             None => {
@@ -219,6 +273,15 @@ impl Metrics {
         };
         self.cache.borrow_mut().insert(c, v);
         v
+    }
+
+    /// The face's outline of `c` (or of the letter an Arabic form stands for); a space the face
+    /// doesn't map still takes room.
+    fn outline(&self, c: char) -> Option<GlyphPath> {
+        let face = self.face.as_ref()?;
+        face.glyph(c)
+            .or_else(|| crate::bidi::isolated_letter(c).and_then(|l| face.glyph(l)))
+            .or_else(|| c.is_whitespace().then(|| GlyphPath { ops: Vec::new(), advance: face.advance(' ').unwrap_or(0.25), bbox: [0.0; 4] }))
     }
 
     /// The tallest ink top among `text`'s letters (em).
@@ -273,6 +336,28 @@ fn scale_along(scan: &Scan, at: [f64; 2], dir: [f64; 2]) -> f64 {
     len(sub(scan.to_user([at[0] + dir[0], at[1] + dir[1]]), scan.to_user(at)))
 }
 
+/// The scan's resolution along a measured line (pixels per inch).
+fn dpi(scan: &Scan, ml: &Measured) -> f64 {
+    let s = scale_along(scan, ml.frame.o, ml.frame.ax);
+    if s > 1e-9 { 72.0 / s } else { 0.0 }
+}
+
+/// What [`look::edge_blur`] reads on perfectly sharp letters sampled by pixels (anti-aliased
+/// edges, read between pixel centres), measured on letters drawn by [`ink`] without blur.
+pub(crate) const SHARP_EDGE: f64 = 0.57;
+
+/// The blur new letters need on top of a pixel's own area (σ, pixels) to look like letters whose
+/// edges read as `total`.
+pub(crate) fn extra_blur(total: Option<f64>) -> f64 {
+    total.map_or(0.0, |s| (s * s - SHARP_EDGE * SHARP_EDGE).max(0.0).sqrt())
+}
+
+/// Whether [`ScanInk::Auto`] draws into this scan: below 250 dpi, visibly soft edges, grainy
+/// paper, or samples that can't blend (bi-level, palette, mask).
+fn degraded(scan: &Scan, ml: &Measured) -> bool {
+    dpi(scan, ml) < 250.0 || extra_blur(ml.m.blur) >= 0.45 || ml.m.noise >= 5.0 || !scan.raster.continuous()
+}
+
 /// What a line looks like, with its measured style resolved.
 struct Style {
     family: Family,
@@ -290,7 +375,8 @@ fn resolve_style(scan: &Scan, ml: &Measured, style: &BlockStyle) -> Style {
     let serif = ml.m.serif();
     let provisional = Metrics::new(None, if serif { Family::Times } else { Family::Helvetica }, false);
     let weight = weight_of(ml.m.stroke / size_px(ml, &provisional).max(1e-6));
-    let (family, bold, italic) = style.family.unwrap_or((if serif { Family::Times } else { Family::Helvetica }, weight == Weight::Bold, false));
+    let (family, bold, italic) =
+        style.family.unwrap_or((if serif { Family::Times } else { Family::Helvetica }, weight == Weight::Bold, ml.m.italic()));
     let bold = style.bold.unwrap_or(bold);
     let metrics = Metrics::new(pdfcraft_fonts::faces::face_for(face_name(family), bold, italic), family, bold);
     let px = size_px(ml, &metrics);
@@ -308,11 +394,13 @@ pub fn scan_look(doc: &Document, page: usize, line: usize) -> Result<ScanLook, E
         return Err(EditError::Invalid(format!("line {} is not recognised text over a scan", line + 1)));
     }
     let scan = Scan::under(doc, page, centre(l.rect))?;
-    let ml = measure_line(&scan, l)?;
+    let ml = measure_line(&scan, &visual(l))?;
     let st = resolve_style(&scan, &ml, &BlockStyle::default());
     let (a, b) = baseline_fit(&ml.m);
     let s0 = ml.m.words.first().and_then(|w| w.ink_s).map_or(0.0, |s| s.0);
     let origin = scan.to_user(ml.frame.at(s0, a + b * s0));
+    let mirrored = is_mirrored(&scan, &ml.frame);
+    let along = direction(&scan, &ml, s0).map_or([1.0, 0.0], |d| d.1);
     Ok(ScanLook {
         background: ml.m.bg.map(|v| f64::from(v / 255.0)),
         ink: st.ink,
@@ -320,9 +408,16 @@ pub fn scan_look(doc: &Document, page: usize, line: usize) -> Result<ScanLook, E
         weight: st.weight,
         stroke: ml.m.stroke / st.px.max(1e-6),
         serif: st.serif,
+        feet: ml.m.serif_feet,
+        contrast: ml.m.stroke_v.map(|v| v / ml.m.stroke.max(1e-9)),
+        italic: ml.m.italic(),
+        slant: ml.m.slant.unwrap_or(0.0).atan().to_degrees() * if mirrored { -1.0 } else { 1.0 },
         baseline: origin,
-        angle: b.atan().to_degrees() * if is_mirrored(&scan, &ml.frame) { -1.0 } else { 1.0 },
+        angle: along[1].atan2(along[0]).to_degrees(),
         grain: f64::from(ml.m.noise),
+        dpi: dpi(&scan, &ml),
+        blur: ml.m.blur.unwrap_or(0.0),
+        scan_matched: degraded(&scan, &ml),
     })
 }
 
@@ -334,18 +429,9 @@ fn is_mirrored(scan: &Scan, f: &Frame) -> bool {
     a[0] * u[1] - a[1] * u[0] < 0.0
 }
 
-/// The line's baseline as `t = a + b·s`: the words' baselines fitted, or the line's when they
-/// don't agree on a slope.
+/// The line's baseline as `t = a + b·s` (frame pixels).
 fn baseline_fit(m: &Measure) -> (f64, f64) {
-    let b = m.slope();
-    if b == 0.0 {
-        return (m.base_t, 0.0);
-    }
-    let pts: Vec<(f64, f64)> =
-        m.words.iter().filter_map(|w| Some((w.ink_s.map_or((w.box_s.0 + w.box_s.1) / 2.0, |(x, y)| (x + y) / 2.0), w.base_t?))).collect();
-    let n = pts.len().max(1) as f64;
-    let (ms, mt) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
-    (mt - b * ms, b)
+    m.baseline()
 }
 
 /// What to edit.
@@ -386,6 +472,78 @@ fn direction(scan: &Scan, ml: &Measured, s: f64) -> Option<([f64; 2], [f64; 2], 
     Some((o, u, v))
 }
 
+/// One word of an edited line's new recognised text: an untouched word (already placed) or the
+/// words of run `i`.
+enum Slot {
+    Kept(LayerWord),
+    Run(usize),
+}
+
+/// The recognised words of `ml`'s word groups `groups` (ranges of [`TextLine::words`]), placed
+/// along the line's fitted baseline over their ink.
+fn kept_words(scan: &Scan, ml: &Measured, groups: &[std::ops::Range<usize>], pt: f64) -> Vec<Slot> {
+    let (a, b) = baseline_fit(&ml.m);
+    let mut out = Vec::new();
+    for g in groups {
+        let text: String = ml.line.words.get(g.clone()).map(|ws| ws.iter().map(|w| w.text.trim()).collect()).unwrap_or_default();
+        let spans: Vec<(f64, f64)> = ml.m.words.get(g.clone()).map(|ws| ws.iter().map(|w| w.ink_s.unwrap_or(w.box_s)).collect()).unwrap_or_default();
+        let (Some(s0), Some(s1)) = (spans.iter().map(|s| s.0).reduce(f64::min), spans.iter().map(|s| s.1).reduce(f64::max)) else { continue };
+        let Some((o, _, v)) = direction(scan, ml, s0) else { continue };
+        let e = scan.to_user(ml.frame.at(s1, a + b * s1));
+        if text.is_empty() {
+            continue;
+        }
+        out.push(Slot::Kept(LayerWord { text, origin: o, across: sub(e, o), up: mul(v, pt) }));
+    }
+    out
+}
+
+/// Replace scanned line `line` (an index into [`crate::text_lines`]) on `page`, or its word
+/// `word` (0-based, as [`crate::replace_word`] counts), with `text`, drawn as `style` says (its
+/// [`BlockStyle::scan_ink`] chooses between drawing into the scan and outlines over it).
+pub fn edit_scanned(
+    doc: &mut Document,
+    page: usize,
+    line: usize,
+    word: Option<usize>,
+    text: &str,
+    style: &BlockStyle,
+) -> Result<LineEdit, EditError> {
+    let lines = crate::text::text_lines(doc, page)?;
+    let l = lines.get(line).ok_or_else(|| EditError::Invalid(format!("page {} has no line {}", page + 1, line + 1)))?;
+    let target = match word {
+        Some(w) => {
+            let words = word_range(l, w)
+                .ok_or_else(|| EditError::Invalid(format!("line {} has {} words, not {}", line + 1, crate::text::word_groups(l).len(), w + 1)))?;
+            Target::Word { line, words }
+        }
+        None => Target::Line(line),
+    };
+    edit(doc, page, &lines, target, text, style)
+}
+
+/// `line` with its drawn words in the order they stand on the page (left to right along the
+/// words' own direction), whatever order they were drawn in (right-to-left text is drawn from
+/// the right).
+fn visual(line: &TextLine) -> TextLine {
+    let mut l = line.clone();
+    let Some(first) = l.words.first() else { return l };
+    let along = sub(first.quad[1], first.quad[0]);
+    let key = |w: &ShownWord| dot(add(w.quad[0], w.quad[1]), along);
+    l.words.sort_by(|a, b| key(a).total_cmp(&key(b)));
+    l
+}
+
+/// The drawn words (in page order, see [`visual`]) that make up word `word` of a scanned line, counting
+/// its words in reading order ([`TextLine::text`]): a right-to-left line's words are drawn from
+/// the left, so its first word is its last drawn.
+pub(crate) fn word_range(line: &TextLine, word: usize) -> Option<std::ops::Range<usize>> {
+    let line = visual(line);
+    let groups = crate::text::word_groups(&line);
+    let i = if line.rtl { groups.len().checked_sub(1)?.checked_sub(word)? } else { word };
+    groups.get(i).cloned()
+}
+
 /// Edit scanned text: erase `target`'s words from the scan and draw `text` in their place.
 pub(crate) fn edit(
     doc: &mut Document,
@@ -404,7 +562,7 @@ pub(crate) fn edit(
         return Err(EditError::Invalid(format!("\"{}\" is not recognised text over a scan", l.text)));
     }
     let mut scan = Scan::under(doc, page, centre(first.rect))?;
-    let measured: Vec<Measured> = members.iter().filter_map(|i| lines.get(*i)).map(|l| measure_line(&scan, l)).collect::<Result<_, _>>()?;
+    let measured: Vec<Measured> = members.iter().filter_map(|i| lines.get(*i)).map(|l| measure_line(&scan, &visual(l))).collect::<Result<_, _>>()?;
     let ml0 = measured.first().ok_or_else(|| EditError::Invalid("there is no such line".into()))?;
     let mut st = resolve_style(&scan, ml0, style);
     if measured.len() > 1 {
@@ -431,16 +589,64 @@ pub(crate) fn edit(
     let joined = words_text.join(" ");
     // What gets erased (per measured line: the indexes of its words) and what gets drawn.
     let mut erase_words: Vec<Vec<usize>> = measured.iter().map(|_| Vec::new()).collect();
-    let mut drawn: Vec<String> = Vec::new();
     let mut runs: Vec<Run> = Vec::new();
+    // The edited lines' recognised words afterwards, line by line.
+    let mut layer_lines: Vec<Vec<Slot>> = Vec::new();
     // The face, chosen for everything that will be drawn (known once the text is laid out; the
     // candidates are the new text and, for a word that doesn't fit, the rest of its line).
     let rest_of_line = |ml: &Measured, from: usize| ml.line.words.iter().skip(from).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
     let pick = |all: &str| {
-        let face = pdfcraft_fonts::faces::face_covering(face_name(st.family), st.bold, st.italic, all);
+        let face = crate::fallback::face_for(face_name(st.family), None, st.bold, st.italic, all);
         Metrics::new(face, st.family, st.bold)
     };
-    match &target {
+    let no_direction = || EditError::Invalid("the line has no direction".into());
+    let rtl = ml0.line.rtl;
+    let metrics = match &target {
+        Target::Word { words, .. } if rtl => {
+            // Right to left: the new word ends where the old one did, drawn in display order;
+            // when it doesn't fit, the words after it (to its left) move along.
+            let ml = ml0;
+            let none = || EditError::Invalid("the line has no such word".into());
+            let wi = ml.m.words.get(words.start).ok_or_else(none)?;
+            let last = ml.m.words.get(words.end.saturating_sub(1)).ok_or_else(none)?;
+            let rest = crate::bidi::to_logical(&ml.line.words.iter().take(words.start).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "));
+            let all = format!("{joined} {rest}");
+            let metrics = pick(&all);
+            let end = last.ink_s.map_or(last.box_s.1, |s| s.1);
+            let mut text = joined.clone();
+            let width = metrics.advance(&crate::bidi::display(&text)) * st.px;
+            let prev = words.start.checked_sub(1).and_then(|p| ml.m.words.get(p)).map(|p| p.ink_s.map_or(p.box_s.1, |s| s.1));
+            let old_start = wi.ink_s.map_or(wi.box_s.0, |s| s.0);
+            let mut scale = 1.0;
+            let mut from = words.start;
+            if let Some(prev) = prev {
+                let gap = (old_start - prev).clamp(0.15 * st.px, 0.35 * st.px);
+                let room = end - (prev + gap);
+                if width > room {
+                    if width * 0.85 <= room {
+                        scale = room / width.max(1e-6);
+                    } else {
+                        from = 0;
+                        text = all.trim().to_string();
+                    }
+                }
+            }
+            let shown = crate::bidi::display(&text);
+            let start = end - metrics.advance(&shown) * st.px * scale;
+            if let Some(e) = erase_words.first_mut() {
+                *e = (from..words.end).collect();
+            }
+            let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
+            runs.push(Run { text: shown, origin: o, u, v, scale });
+            let groups = crate::text::word_groups(&ml.line);
+            let before: Vec<_> = groups.iter().filter(|g| g.end <= from).cloned().collect();
+            let after: Vec<_> = groups.iter().filter(|g| g.start >= words.end).cloned().collect();
+            let mut line = kept_words(&scan, ml, &before, st.pt);
+            line.push(Slot::Run(0));
+            line.extend(kept_words(&scan, ml, &after, st.pt));
+            layer_lines.push(line);
+            metrics
+        }
         Target::Word { words, .. } => {
             let ml = ml0;
             let none = || EditError::Invalid("the line has no such word".into());
@@ -468,72 +674,172 @@ pub(crate) fn edit(
                     }
                 }
             }
-            erase_words[0] = (words.start..upto).collect();
-            let (o, u, v) = direction(&scan, ml, start).ok_or_else(|| EditError::Invalid("the line has no direction".into()))?;
-            drawn.push(text.clone());
+            if let Some(e) = erase_words.first_mut() {
+                *e = (words.start..upto).collect();
+            }
+            let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
             runs.push(Run { text, origin: o, u, v, scale });
-            return finish(doc, page, &mut scan, &measured, &erase_words, runs, &st, metrics, style, &drawn);
+            // The line's other words stay where they are.
+            let groups = crate::text::word_groups(&ml.line);
+            let before: Vec<_> = groups.iter().filter(|g| g.end <= words.start).cloned().collect();
+            let after: Vec<_> = groups.iter().filter(|g| g.start >= upto).cloned().collect();
+            let mut line = kept_words(&scan, ml, &before, st.pt);
+            line.push(Slot::Run(0));
+            line.extend(kept_words(&scan, ml, &after, st.pt));
+            layer_lines.push(line);
+            metrics
         }
         Target::Line(_) => {
             let ml = ml0;
             let metrics = pick(&joined);
+            let shown = if rtl { crate::bidi::display(&joined) } else { joined.clone() };
             let w0 = ml.m.words.first();
-            let start = w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * st.px;
-            erase_words[0] = (0..ml.line.words.len()).collect();
-            let (o, u, v) = direction(&scan, ml, start).ok_or_else(|| EditError::Invalid("the line has no direction".into()))?;
-            drawn.push(joined.clone());
-            runs.push(Run { text: joined.clone(), origin: o, u, v, scale: 1.0 });
-            return finish(doc, page, &mut scan, &measured, &erase_words, runs, &st, metrics, style, &drawn);
+            let start = if rtl {
+                // Right to left: the line keeps its right end.
+                let end = ml.m.words.last().map_or(ml.frame.len, |w| w.ink_s.map_or(w.box_s.1, |s| s.1));
+                end - metrics.advance(&shown) * st.px
+            } else {
+                w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * st.px
+            };
+            if let Some(e) = erase_words.first_mut() {
+                *e = (0..ml.line.words.len()).collect();
+            }
+            let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
+            runs.push(Run { text: shown, origin: o, u, v, scale: 1.0 });
+            layer_lines.push(vec![Slot::Run(0)]);
+            metrics
         }
-        Target::Paragraph(_) => {}
-    }
-    // A paragraph: rewrapped to its width at its line spacing, from its first line's start.
-    let metrics = pick(&joined);
-    let w0 = ml0.m.words.first();
-    let start = w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * st.px;
-    let (origin, u, v) = direction(&scan, ml0, start).ok_or_else(|| EditError::Invalid("the paragraph has no direction".into()))?;
-    let mut baselines = Vec::new();
-    let mut width: f64 = 0.0;
-    for (i, ml) in measured.iter().enumerate() {
-        erase_words[i] = (0..ml.line.words.len()).collect();
-        let (a, b) = baseline_fit(&ml.m);
-        let s0 = ml.m.words.first().map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0));
-        let s1 = ml.m.words.last().map_or(ml.frame.len, |w| w.ink_s.map_or(w.box_s.1, |s| s.1));
-        baselines.push(scan.to_user(ml.frame.at(s0, a + b * s0)));
-        let end = scan.to_user(ml.frame.at(s1, a + b * s1));
-        width = width.max(dot(sub(end, origin), u));
-    }
-    let mut gaps: Vec<f64> = baselines.windows(2).map(|w| dot(sub(w[0], w[1]), v)).filter(|g| *g > 0.0).collect();
-    gaps.sort_by(f64::total_cmp);
-    let pitch = match style.line_spacing {
-        Some(ls) if ls.is_finite() && ls > 0.0 => ls * st.pt,
-        _ => gaps.get(gaps.len() / 2).copied().unwrap_or(st.pt * 1.2),
+        Target::Paragraph(_) => {
+            // Rewrapped to the paragraph's width at its line spacing, from its first line's start.
+            let metrics = pick(&joined);
+            let w0 = ml0.m.words.first();
+            let start = w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * st.px;
+            let (origin, u, v) = direction(&scan, ml0, start).ok_or_else(|| EditError::Invalid("the paragraph has no direction".into()))?;
+            let mut baselines = Vec::new();
+            let mut width: f64 = 0.0;
+            for (i, ml) in measured.iter().enumerate() {
+                if let Some(e) = erase_words.get_mut(i) {
+                    *e = (0..ml.line.words.len()).collect();
+                }
+                let (a, b) = baseline_fit(&ml.m);
+                let s0 = ml.m.words.first().map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0));
+                let s1 = ml.m.words.last().map_or(ml.frame.len, |w| w.ink_s.map_or(w.box_s.1, |s| s.1));
+                baselines.push(scan.to_user(ml.frame.at(s0, a + b * s0)));
+                let end = scan.to_user(ml.frame.at(s1, a + b * s1));
+                width = width.max(dot(sub(end, origin), u));
+            }
+            let mut gaps: Vec<f64> = baselines.windows(2).map(|w| dot(sub(w[0], w[1]), v)).filter(|g| *g > 0.0).collect();
+            gaps.sort_by(f64::total_cmp);
+            let pitch = match style.line_spacing {
+                Some(ls) if ls.is_finite() && ls > 0.0 => ls * st.pt,
+                _ => gaps.get(gaps.len() / 2).copied().unwrap_or(st.pt * 1.2),
+            };
+            let width = match style.width {
+                Some(w) if w.is_finite() && w > 0.0 => w,
+                _ => width.max(st.pt),
+            };
+            let shown = |s: &str| if rtl { crate::bidi::display(s) } else { s.to_string() };
+            let advance = |s: &str| metrics.advance(&shown(s)) * st.pt;
+            let wrapped = crate::text::wrap(&joined, width, advance);
+            for (j, line) in wrapped.iter().enumerate() {
+                let shift = match style.align {
+                    Some(Align::Center) => (width - advance(line)) / 2.0,
+                    Some(Align::Right) => width - advance(line),
+                    Some(Align::Left) => 0.0,
+                    // Right-to-left paragraphs keep their right edge.
+                    _ if rtl => width - advance(line),
+                    _ => 0.0,
+                };
+                let down = j as f64 * pitch;
+                let o = [origin[0] + u[0] * shift - v[0] * down, origin[1] + u[1] * shift - v[1] * down];
+                layer_lines.push(vec![Slot::Run(runs.len())]);
+                runs.push(Run { text: shown(line), origin: o, u, v, scale: 1.0 });
+            }
+            metrics
+        }
     };
-    let width = match style.width {
-        Some(w) if w.is_finite() && w > 0.0 => w,
-        _ => width.max(st.pt),
+    let ink = match style.scan_ink.unwrap_or_default() {
+        _ if metrics.face.is_none() => Drawn::Text,
+        ScanInk::Raster => Drawn::Raster,
+        ScanInk::Vector => Drawn::Vector,
+        ScanInk::Auto if degraded(&scan, ml0) => Drawn::Raster,
+        ScanInk::Auto => Drawn::Vector,
     };
-    let advance = |s: &str| metrics.advance(s) * st.pt;
-    let wrapped = crate::text::wrap(&joined, width, advance);
-    for (j, line) in wrapped.iter().enumerate() {
-        let shift = match style.align {
-            Some(Align::Center) => (width - advance(line)) / 2.0,
-            Some(Align::Right) => width - advance(line),
-            _ => 0.0,
-        };
-        let down = j as f64 * pitch;
-        let o = [origin[0] + u[0] * shift - v[0] * down, origin[1] + u[1] * shift - v[1] * down];
-        drawn.push(line.clone());
-        runs.push(Run { text: line.clone(), origin: o, u, v, scale: 1.0 });
+    finish(doc, page, &mut scan, &measured, &erase_words, &runs, &layer_lines, &st, &metrics, style, ink)
+}
+
+/// How the new letters end up on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drawn {
+    /// In the scan's pixels.
+    Raster,
+    /// As outlines over the scan.
+    Vector,
+    /// As visible text in a standard font (no face to draw outlines with).
+    Text,
+}
+
+/// One glyph of a run: its character, where it starts along the run (em) and its outline.
+struct RunGlyph {
+    c: char,
+    pen: f64,
+    advance: f64,
+    outline: Option<GlyphPath>,
+}
+
+fn run_glyphs(run: &Run, metrics: &Metrics) -> Vec<RunGlyph> {
+    let mut pen = 0.0;
+    run.text
+        .chars()
+        .map(|c| {
+            let outline = metrics.outline(c);
+            let advance = outline.as_ref().map_or_else(|| metrics.glyph(c).2, |g| g.advance);
+            let g = RunGlyph { c, pen, advance, outline };
+            pen += advance;
+            g
+        })
+        .collect()
+}
+
+/// The em of run `run` in user space: 1000-unit glyph space → user space at pen position 0.
+fn run_matrix(run: &Run, pt: f64) -> Matrix {
+    let (x, y) = (mul(run.u, pt * run.scale / 1000.0), mul(run.v, pt / 1000.0));
+    Matrix([x[0], x[1], y[0], y[1], run.origin[0], run.origin[1]])
+}
+
+/// The words of a run (split at spaces) as recognised words over the letters drawn.
+fn run_words(run: &Run, glyphs: &[RunGlyph], pt: f64) -> Vec<LayerWord> {
+    let k = pt * run.scale;
+    let mut out = Vec::new();
+    let mut word: Option<(String, f64, f64)> = None;
+    for g in glyphs {
+        if g.c.is_whitespace() {
+            out.extend(word.take());
+            continue;
+        }
+        let w = word.get_or_insert_with(|| (String::new(), g.pen, g.pen));
+        w.0.push(g.c);
+        w.2 = g.pen + g.advance;
     }
-    finish(doc, page, &mut scan, &measured, &erase_words, runs, &st, metrics, style, &drawn)
+    out.extend(word.take());
+    out.into_iter()
+        .map(|(text, a, b)| LayerWord { text, origin: add(run.origin, mul(run.u, a * k)), across: mul(run.u, (b - a) * k), up: mul(run.v, pt) })
+        .collect()
 }
 
 /// Turns text into the codes of the font it is drawn in.
 type Encoder = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
 
-/// Erase the words, write the image back, take the old words' invisible text away and draw the
-/// new runs.
+fn fmt(v: f64) -> String {
+    match pdfcraft_content::num(v) {
+        Object::Int(i) => i.to_string(),
+        Object::Real(r) => format!("{r}"),
+        _ => "0".into(),
+    }
+}
+
+/// Erase the words, draw the new letters, write the image back and write the edited lines'
+/// recognised text again.
 #[allow(clippy::too_many_arguments)]
 fn finish(
     doc: &mut Document,
@@ -541,15 +847,25 @@ fn finish(
     scan: &mut Scan,
     measured: &[Measured],
     erase_words: &[Vec<usize>],
-    runs: Vec<Run>,
+    runs: &[Run],
+    layer_lines: &[Vec<Slot>],
     st: &Style,
-    metrics: Metrics,
+    metrics: &Metrics,
     style: &BlockStyle,
-    drawn: &[String],
+    drawn: Drawn,
 ) -> Result<LineEdit, EditError> {
+    let offset = style.offset.filter(|o| o.iter().all(|v| v.is_finite())).unwrap_or([0.0; 2]);
+    let runs: Vec<Run> = runs.iter().map(|r| Run { text: r.text.clone(), origin: add(r.origin, offset), u: r.u, v: r.v, scale: r.scale }).collect();
+    let glyphs: Vec<Vec<RunGlyph>> = runs.iter().map(|r| run_glyphs(r, metrics)).collect();
+    if drawn != Drawn::Text
+        && let Some(g) = glyphs.iter().flatten().find(|g| g.outline.is_none())
+    {
+        let family = metrics.face.as_ref().map_or("the face", |f| f.family.as_str());
+        return Err(EditError::Invalid(format!("{family} has no glyph for U+{:04X}", g.c as u32)));
+    }
     // 1. Erase: one region per run of consecutive words, between the neighbours left standing.
     let mut rng = Rng::new(0x5ca7_ed17 ^ page as u64);
-    let mut dropped: HashSet<usize> = HashSet::new();
+    let mut regions: Vec<[f64; 4]> = Vec::new();
     for (ml, words) in measured.iter().zip(erase_words) {
         let Some((&lo, &hi)) = words.first().zip(words.last()) else { continue };
         let ink = |i: usize| ml.m.words.get(i).map(|w| w.ink_s.unwrap_or(w.box_s));
@@ -566,37 +882,144 @@ fn finish(
         let above = (ml.m.base_t + 1.05 * st.px).min(1.35 * h).max(ml.m.top_t + 2.0);
         let t = (below, above);
         look::erase(&mut scan.raster, &ml.frame, (a.0, b.1), lim, t, &ml.m, &mut rng);
-        dropped.extend(words.iter().filter_map(|i| ml.line.words.get(*i)).map(|w| w.op));
+        let corners = [(lim.0, t.0), (lim.1, t.0), (lim.0, t.1), (lim.1, t.1)].map(|(s, t)| scan.to_user(ml.frame.at(s, ml.m.t_at(s, t))));
+        regions.push(
+            corners.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, p| [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[0]), r[3].max(p[1])]),
+        );
     }
-    // 2. The image, written back as a new object under the same resource name.
+    // 2. Scan-matched letters, drawn into the image.
+    let ml0 = measured.first().ok_or_else(|| EditError::Invalid("there is no such line".into()))?;
+    if drawn == Drawn::Raster {
+        let mut placed = Vec::new();
+        for (run, gs) in runs.iter().zip(&glyphs) {
+            let em = run_matrix(run, st.pt);
+            // 1000-unit em → user → pixels (`to_px` is affine: three points give it).
+            let p0 = scan.to_px(run.origin);
+            let px = sub(scan.to_px(add(run.origin, [em.0[0], em.0[1]])), p0);
+            let py = sub(scan.to_px(add(run.origin, [em.0[2], em.0[3]])), p0);
+            let to_px = Matrix([px[0], px[1], py[0], py[1], p0[0], p0[1]]);
+            for g in gs {
+                if let Some(o) = &g.outline {
+                    placed.push((o, Matrix::translate(g.pen * 1000.0, 0.0).then(&to_px)));
+                }
+            }
+        }
+        let placed: Vec<ink::Placed> = placed.iter().map(|(g, m)| ink::Placed { glyph: g, to_px: *m }).collect();
+        let (a, b) = baseline_fit(&ml0.m);
+        let s0 = ml0.m.words.first().map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0));
+        // The frame's up unit vector, tilted with the baseline.
+        let tilt = (1.0 + b * b).sqrt();
+        let up = [(ml0.frame.ay[0] - b * ml0.frame.ax[0]) / tilt, (ml0.frame.ay[1] - b * ml0.frame.ax[1]) / tilt];
+        let xh = (ml0.m.x_t - ml0.m.base_t).max(1.0);
+        let look = ink::InkLook {
+            blur: extra_blur(ml0.m.blur),
+            stroke: Some(ml0.m.stroke),
+            origin: ml0.frame.at(s0, a + b * s0),
+            up,
+            band: (0.25 * xh, 0.75 * xh),
+        };
+        if let Some(grid) = ink::coverage(&placed, &look, scan.raster.w, scan.raster.h) {
+            ink::lay(&mut scan.raster, &grid, &ml0.m, &mut rng);
+        }
+    }
+    // 3. The image, written back as a new object under the same resource name.
     let image = doc.add(Object::Stream(scan.raster.encode(&scan.dict)?));
-    // 3. The old words' invisible text goes.
+    // 4. The edited lines' recognised text, written again; letters an earlier vector edit drew
+    // over erased words go.
+    let run_layer: Vec<Vec<LayerWord>> = runs.iter().zip(&glyphs).map(|(r, g)| run_words(r, g, st.pt)).collect();
+    let new_lines: Vec<Vec<LayerWord>> = layer_lines
+        .iter()
+        .map(|slots| {
+            slots
+                .iter()
+                .flat_map(|s| match s {
+                    Slot::Kept(w) => vec![w.clone()],
+                    // Visible standard-font text is found by search itself.
+                    Slot::Run(_) if drawn == Drawn::Text => Vec::new(),
+                    Slot::Run(i) => run_layer.get(*i).cloned().unwrap_or_default(),
+                })
+                .collect()
+        })
+        .collect();
     let p = crate::text::page_dict(doc, page)?;
     let streams = crate::text::content_streams(doc, &p.dict);
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
-    let new_data = crate::text::splice(&pieces, &ops, |i| (Vec::new(), !dropped.contains(&i)));
+    let old: Vec<&ShownWord> = measured.iter().flat_map(|ml| ml.line.words.iter()).collect();
+    let layer = layer::rewrite(&old, &ops, &new_lines).ok_or_else(|| EditError::Invalid("the line's recognised text can't be rewritten".into()))?;
+    let stale = layer::ink_over(&ops, &regions);
+    let new_data = crate::text::splice(&pieces, &ops, |i| match layer.replace.get(&i) {
+        Some(v) => (v.clone(), false),
+        None => (Vec::new(), !stale.contains(&i)),
+    });
     let contents = crate::text::rewritten_contents(doc, &streams, new_data);
     let mut res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-    let mut xo = res.get(b"XObject").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()).unwrap_or_default();
-    xo.set(scan.image.name.clone().into_bytes(), Object::Ref(image));
-    res.set(b"XObject".to_vec(), Object::Dict(xo));
+    placed::put_image(doc, &mut res, &scan.image, image)?;
     let mut fonts = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
-    // 4. The font: the face's outlines as a Type 3 font, or a standard font.
-    let all: String = drawn.join(" ");
-    let (font, label, encode): (String, String, Encoder) = match &metrics.face {
-        Some(face) if !all.trim().is_empty() => {
-            let t3 = crate::text::outline_type3(doc, &mut fonts, face, &all, None)?;
-            // An outline font is one font (at most 240 glyphs): its runs are all in `name`.
-            let name = t3.names.first().cloned().ok_or_else(|| EditError::Invalid("the scan's face drew no glyphs".into()))?;
-            let label = t3.label.clone();
-            (
-                name,
-                label,
-                Box::new(move |s: &str| crate::text::type3_encode(&t3, s).map(|runs| runs.into_iter().flat_map(|(_, bytes)| bytes).collect())),
-            )
+    if !layer.fonts.is_empty() {
+        let empty = doc.add(Object::Stream(pdfcraft_cos::Stream::flate(Dict::new(), b"")));
+        for (name, glyphs) in &layer.fonts {
+            if !fonts.contains(name.as_bytes()) {
+                let f = crate::invisible_font(doc, glyphs, empty);
+                fonts.set(name.clone().into_bytes(), Object::Ref(f));
+            }
         }
-        _ => {
+    }
+    // 5. The letters drawn over the scan: outlines, or standard-font text.
+    let [r, g, b] = st.ink;
+    let fill = if (r - g).abs() < 0.03 && (g - b).abs() < 0.03 {
+        format!("{} g", fmt((r + g + b) / 3.0))
+    } else {
+        format!("{} {} {} rg", fmt(r), fmt(g), fmt(b))
+    };
+    let mut label = metrics.face.as_ref().map_or_else(
+        || st.family.base_font(st.bold, st.italic).to_string(),
+        |face| {
+            let source = match face.source {
+                pdfcraft_fonts::faces::Source::Installed => "installed",
+                pdfcraft_fonts::faces::Source::LookAlike => "look-alike",
+            };
+            format!("{} ({source})", face.family)
+        },
+    );
+    let mut content: Vec<u8> = Vec::new();
+    match drawn {
+        Drawn::Raster => label.push_str(", drawn into the scan"),
+        Drawn::Vector => {
+            content.extend_from_slice(format!("q\n{fill}\n").as_bytes());
+            for (run, gs) in runs.iter().zip(&glyphs) {
+                let em = run_matrix(run, st.pt);
+                for w in run_words(run, gs, st.pt) {
+                    let (lo, hi) = (mul(w.up, -0.21), mul(w.up, 0.72));
+                    let end = add(w.origin, w.across);
+                    let quad = [add(w.origin, lo), add(end, lo), add(w.origin, hi), add(end, hi)];
+                    let bx = quad
+                        .iter()
+                        .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, p| [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[0]), r[3].max(p[1])]);
+                    if !bx.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    content.extend_from_slice(format!("/{} << /Box [{}] >> BDC\n", layer::INK_TAG, bx.map(fmt).join(" ")).as_bytes());
+                    // The glyphs of this word: those whose pen lies inside it.
+                    let k = st.pt * run.scale;
+                    let (wa, wb) = (dot(sub(w.origin, run.origin), run.u) / k, dot(sub(add(w.origin, w.across), run.origin), run.u) / k);
+                    for g in gs.iter().filter(|g| g.pen >= wa - 1e-9 && g.pen < wb - 1e-9) {
+                        let Some(o) = g.outline.as_ref().filter(|o| !o.ops.is_empty()) else { continue };
+                        let m = Matrix::translate(g.pen * 1000.0, 0.0).then(&em);
+                        if !m.0.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
+                        content.extend_from_slice(format!("q {} cm\n", m.0.map(fmt).join(" ")).as_bytes());
+                        content.extend_from_slice(&o.ops);
+                        content.extend_from_slice(b"\nf\nQ\n");
+                    }
+                    content.extend_from_slice(b"EMC\n");
+                }
+            }
+            content.extend_from_slice(b"Q\n");
+        }
+        Drawn::Text => {
+            let all: String = runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ");
             crate::drawable([all.as_str()])?;
             let base = st.family.base_font(st.bold, st.italic);
             let name = format!("PCScan{}", base.replace('-', ""));
@@ -606,49 +1029,37 @@ fn finish(
             f.set(b"BaseFont".to_vec(), Object::name(base));
             f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
             fonts.set(name.clone().into_bytes(), Object::Dict(f));
-            (name, base.to_string(), Box::new(|s: &str| Some(pdfcraft_fonts::win_ansi(s))))
+            let encode: Encoder = Box::new(|s: &str| Some(pdfcraft_fonts::win_ansi(s)));
+            // The text state is reset: an OCR layer drawn before (outside q … Q) leaves rendering
+            // mode 3 (invisible) behind.
+            content.extend_from_slice(format!("q\nBT\n0 Tr 0 Tc 0 Tw 0 Ts\n{fill}\n/{name} 1 Tf\n").as_bytes());
+            for run in &runs {
+                if run.text.is_empty() {
+                    continue;
+                }
+                let bytes = encode(&run.text).ok_or_else(|| EditError::Invalid(format!("\"{}\" can't be drawn in {base}", run.text)))?;
+                let s = st.pt;
+                let m = [run.u[0] * s, run.u[1] * s, run.v[0] * s, run.v[1] * s, run.origin[0], run.origin[1]];
+                if !m.iter().all(|v| v.is_finite()) {
+                    return Err(EditError::Invalid("the new text's position is not a number".into()));
+                }
+                content.extend_from_slice(format!("{} Tz\n", fmt(run.scale * 100.0)).as_bytes());
+                content.extend_from_slice(format!("{} Tm\n", m.map(fmt).join(" ")).as_bytes());
+                content.extend(pdfcraft_fonts::literal(&bytes));
+                content.extend_from_slice(b" Tj\n");
+            }
+            content.extend_from_slice(b"ET\nQ\n");
         }
-    };
+    }
     res.set(b"Font".to_vec(), Object::Dict(fonts));
     doc.update_dict(p.obj, |d| {
         d.set(b"Contents".to_vec(), contents);
         d.set(b"Resources".to_vec(), Object::Dict(res));
     })?;
-    // 5. The new text, on top.
-    let n = |v: f64| pdfcraft_content::num(v);
-    let fmt = |v: f64| match n(v) {
-        Object::Int(i) => i.to_string(),
-        Object::Real(r) => format!("{r}"),
-        _ => "0".into(),
-    };
-    let [r, g, b] = st.ink;
-    let fill = if (r - g).abs() < 0.03 && (g - b).abs() < 0.03 {
-        format!("{} g", fmt((r + g + b) / 3.0))
-    } else {
-        format!("{} {} {} rg", fmt(r), fmt(g), fmt(b))
-    };
-    // The text state is reset: an OCR layer drawn before (outside q … Q) leaves rendering mode
-    // 3 (invisible) behind.
-    let mut content = format!("q\nBT\n0 Tr 0 Tc 0 Tw 0 Ts\n{fill}\n/{font} 1 Tf\n").into_bytes();
-    let offset = style.offset.filter(|o| o.iter().all(|v| v.is_finite())).unwrap_or([0.0; 2]);
-    for run in &runs {
-        if run.text.is_empty() {
-            continue;
-        }
-        let bytes = encode(&run.text).ok_or_else(|| EditError::Invalid(format!("\"{}\" can't be drawn in {label}", run.text)))?;
-        let s = st.pt;
-        let m = [run.u[0] * s, run.u[1] * s, run.v[0] * s, run.v[1] * s, run.origin[0] + offset[0], run.origin[1] + offset[1]];
-        if !m.iter().all(|v| v.is_finite()) {
-            return Err(EditError::Invalid("the new text's position is not a number".into()));
-        }
-        content.extend_from_slice(format!("{} Tz\n", fmt(run.scale * 100.0)).as_bytes());
-        content.extend_from_slice(format!("{} Tm\n", m.map(fmt).join(" ")).as_bytes());
-        content.extend(pdfcraft_fonts::literal(&bytes));
-        content.extend_from_slice(b" Tj\n");
+    if !content.is_empty() {
+        let page_obj = crate::text::page_dict(doc, page)?;
+        crate::place_tagged(doc, &page_obj, "ScanText", content, false)?;
     }
-    content.extend_from_slice(b"ET\nQ\n");
-    let page_obj = crate::text::page_dict(doc, page)?;
-    crate::place_tagged(doc, &page_obj, "ScanText", content, false)?;
     Ok(LineEdit { substituted: Some(label) })
 }
 

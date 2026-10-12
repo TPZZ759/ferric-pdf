@@ -22,6 +22,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # Decoding a scan's CCITT fax and JBIG2 images; already in the tree (the renderer's hayro).
 hayro-ccitt = { version = "0.3.0", default-features = false }
 hayro-jbig2 = { version = "0.3.0", default-features = false }
+# Decoding a scan's JPEG 2000 image; already in the tree (the renderer's hayro). Apache-2.0 OR MIT.
+hayro-jpeg2000 = { version = "0.3.5", default-features = false, features = ["std"] }
+# Decoding a scan's CMYK JPEG to its raw samples; already in the tree (image's JPEG decoder).
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+zune-core = { version = "0.5", default-features = false, features = ["std"] }
 # Display order of right-to-left lines in added text, and reading and writing order in Edit text;
 # already in the tree via the interface.
 unicode-bidi = "0.3"

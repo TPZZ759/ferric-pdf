@@ -131,9 +131,14 @@ struct Outcome {
 
 fn edit_and_measure(ocr: &ocr::Ocr, s: &mut Session, id: DocId, dpi: f64, edit: Edit, boxes_user: &[[f64; 4]]) -> Outcome {
     let (w, h, before) = image_grey(s, id);
+    let old_lines: Vec<String> = s.get(id).unwrap().text_lines(0).iter().map(|l| l.text.clone()).collect();
     let t = Instant::now();
     s.apply(id, edit).unwrap();
     let ms = t.elapsed().as_millis();
+    // Letters drawn into the scan may reach past the old line (a longer word): the new lines'
+    // boxes count as edited too.
+    let mut boxes_user = boxes_user.to_vec();
+    boxes_user.extend(s.get(id).unwrap().text_lines(0).iter().filter(|l| !old_lines.contains(&l.text)).map(|l| l.rect));
     let (w2, h2, after) = image_grey(s, id);
     assert_eq!((w, h), (w2, h2));
     if let Some(dir) = std::env::var_os("SCANEDIT_OUT") {
@@ -401,4 +406,353 @@ fn scan_edit_timing_a4_300_dpi() {
     let read = read_back(&ocr, &s, id, dpi);
     eprintln!("SCANEDIT A4 300 dpi ({w}×{h}): OCR {ocr_ms} ms, word edit {word_ms} ms, line edit {line_ms} ms");
     assert!(read.contains("orange") && read.contains("vex"), "{read}");
+}
+
+/// One truth line of a corpus scan: its box (user space), source font, bold and italic.
+struct TruthLine {
+    rect: [f64; 4],
+    font: String,
+    bold: bool,
+    italic: bool,
+}
+
+/// A corpus scan's truth, as `truth_tsv.py` writes it: `#dpi N`, then one line per text line
+/// (`x0 y0 x1 y1 TAB font TAB bold TAB italic TAB text`).
+fn read_truth(path: &std::path::Path) -> Option<(f64, Vec<TruthLine>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut dpi = 300.0;
+    let mut lines = Vec::new();
+    for l in text.lines() {
+        if let Some(d) = l.strip_prefix("#dpi ") {
+            dpi = d.trim().parse().unwrap_or(300.0);
+            continue;
+        }
+        let f: Vec<&str> = l.split('\t').collect();
+        let [b, font, bold, italic, ..] = f.as_slice() else { continue };
+        let r: Vec<f64> = b.split(' ').filter_map(|v| v.parse().ok()).collect();
+        let Ok(rect) = <[f64; 4]>::try_from(r) else { continue };
+        lines.push(TruthLine { rect, font: font.to_string(), bold: *bold == "1", italic: *italic == "1" });
+    }
+    Some((dpi, lines))
+}
+
+/// A source font's kind: 0 sans, 1 serif, 2 monospaced; `None` for scripts and CJK faces.
+fn font_kind(font: &str) -> Option<usize> {
+    let f = font.to_lowercase();
+    if ["courier", "consolas", "cousine", "mono"].iter().any(|k| f.contains(k)) {
+        Some(2)
+    } else if ["times", "georgia", "cambria", "garamond", "palatino", "book", "caladea", "tinos", "serif"].iter().any(|k| f.contains(k)) {
+        Some(1)
+    } else if ["arial", "helvetica", "calibri", "trebuchet", "aptos", "segoeui", "verdana", "tahoma", "comic", "carlito", "arimo"]
+        .iter()
+        .any(|k| f.contains(k))
+    {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+fn iou(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let ix = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let iy = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    let inter = ix * iy;
+    let area = |r: [f64; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    let u = area(a) + area(b) - inter;
+    if u > 0.0 { inter / u } else { 0.0 }
+}
+
+/// Ink statistics of a region of a grey page image: edge sharpness (90th percentile gradient
+/// over the contrast), ink density (how dark the ink pixels are, as a share of the contrast),
+/// ink grain (standard deviation in the ink's core, over the contrast) and the paper and ink
+/// levels.
+#[derive(Clone, Copy, Debug, Default)]
+struct InkStats {
+    sharp: f64,
+    density: f64,
+    grain: f64,
+    paper: f64,
+    ink: f64,
+}
+
+fn ink_stats(g: &[u8], w: usize, h: usize, r: [usize; 4]) -> Option<InkStats> {
+    let [x0, y0, x1, y1] = r;
+    let (x1, y1) = (x1.min(w.saturating_sub(1)), y1.min(h.saturating_sub(1)));
+    if x1 <= x0 + 2 || y1 <= y0 + 2 {
+        return None;
+    }
+    let mut v: Vec<u8> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| g[y * w + x])).collect();
+    v.sort_unstable();
+    let paper = f64::from(v[v.len() * 9 / 10]);
+    let ink = f64::from(v[v.len() * 3 / 100]);
+    let contrast = paper - ink;
+    if contrast < 30.0 {
+        return None;
+    }
+    let (mut dens, mut n_ink, mut core) = (0.0, 0usize, Vec::new());
+    let mut grads = Vec::new();
+    for y in y0 + 1..y1 {
+        for x in x0 + 1..x1 {
+            let l = f64::from(g[y * w + x]);
+            if l < paper - 0.5 * contrast {
+                dens += (paper - l) / contrast;
+                n_ink += 1;
+            }
+            if l < paper - 0.75 * contrast {
+                core.push(l);
+            }
+            let gx = (f64::from(g[y * w + x + 1]) - f64::from(g[y * w + x - 1])) / 2.0;
+            let gy = (f64::from(g[(y + 1) * w + x]) - f64::from(g[(y - 1) * w + x])) / 2.0;
+            let m = gx.hypot(gy);
+            if m > 0.05 * contrast {
+                grads.push(m);
+            }
+        }
+    }
+    if n_ink < 10 || grads.len() < 10 {
+        return None;
+    }
+    grads.sort_by(f64::total_cmp);
+    let mean = core.iter().sum::<f64>() / core.len().max(1) as f64;
+    let sd = (core.iter().map(|c| (c - mean).powi(2)).sum::<f64>() / core.len().max(1) as f64).sqrt();
+    Some(InkStats { sharp: grads[grads.len() * 9 / 10] / contrast, density: dens / n_ink as f64, grain: sd / contrast, paper, ink })
+}
+
+/// How "pasted on" an edited word looks next to its neighbours: the mean absolute log ratio of
+/// edge sharpness, ink density and ink grain (0 when they read alike).
+fn pasted_on(e: &InkStats, n: &InkStats) -> f64 {
+    let lr = |a: f64, b: f64| ((a + 0.01) / (b + 0.01)).ln().abs();
+    (lr(e.sharp, n.sharp) + lr(e.density, n.density) + lr(e.grain, n.grain)) / 3.0
+}
+
+fn mean_stats(v: &[InkStats]) -> Option<InkStats> {
+    if v.is_empty() {
+        return None;
+    }
+    let n = v.len() as f64;
+    Some(InkStats {
+        sharp: v.iter().map(|s| s.sharp).sum::<f64>() / n,
+        density: v.iter().map(|s| s.density).sum::<f64>() / n,
+        grain: v.iter().map(|s| s.grain).sum::<f64>() / n,
+        paper: v.iter().map(|s| s.paper).sum::<f64>() / n,
+        ink: v.iter().map(|s| s.ink).sum::<f64>() / n,
+    })
+}
+
+/// User-space box → pixel box of a page rendered at `k` pixels per point, `page_h` points tall.
+fn to_px_box(r: [f64; 4], k: f64, page_h: f64, pad: f64) -> [usize; 4] {
+    let c = |v: f64| v.max(0.0) as usize;
+    [c((r[0] - pad) * k), c((page_h - r[3] - pad) * k), c((r[2] + pad) * k), c((page_h - r[1] + pad) * k)]
+}
+
+/// The word's letters reversed, keeping its pattern of capitals.
+fn reversed_word(w: &str) -> String {
+    w.chars()
+        .zip(w.chars().rev())
+        .flat_map(|(a, b)| if a.is_uppercase() { b.to_uppercase().collect::<Vec<_>>() } else { b.to_lowercase().collect() })
+        .collect()
+}
+
+/// The report for M10 (scan2): on the corpus scans (`SCAN2_CORPUS`, truth TSVs in
+/// `SCAN2_TRUTH`), the serif/sans, italic and bold decisions against the source fonts, and the
+/// "pasted-on" score of an edited word drawn as outlines (vector) and into the scan (raster).
+/// Crops (original, vector, raster) go to `SCAN2_OUT/crops`; recognised PDFs are cached in
+/// `SCAN2_OUT/ocr`.
+#[test]
+#[ignore = "corpus report: set SCAN2_CORPUS, SCAN2_TRUTH and SCAN2_OUT"]
+fn scan_corpus_report() {
+    use pdfcraft_edit::{BlockStyle, ScanInk};
+    let Some(_ocr) = ocr_engine() else { return };
+    let (Some(dir), Some(truth_dir), Some(out)) = (std::env::var_os("SCAN2_CORPUS"), std::env::var_os("SCAN2_TRUTH"), std::env::var_os("SCAN2_OUT"))
+    else {
+        eprintln!("skipped: SCAN2_CORPUS / SCAN2_TRUTH / SCAN2_OUT not set");
+        return;
+    };
+    let (dir, truth_dir, out) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(truth_dir), std::path::PathBuf::from(out));
+    std::fs::create_dir_all(out.join("ocr")).unwrap();
+    std::fs::create_dir_all(out.join("crops")).unwrap();
+    let only = std::env::var("SCAN2_ONLY").ok();
+    let verbose = std::env::var_os("SCAN2_VERBOSE").is_some();
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".pdf").map(str::to_string))
+        .filter(|n| truth_dir.join(format!("{n}.tsv")).is_file())
+        .filter(|n| only.as_deref().is_none_or(|o| o.split(',').any(|x| x == n)))
+        .collect();
+    names.sort();
+    // Truth kind (sans, serif, mono) × decision (sans, serif); italic and bold, truth × decision.
+    let mut serif = [[0usize; 2]; 3];
+    let mut italic = [[0usize; 2]; 2];
+    let mut bold = [[0usize; 2]; 2];
+    let mut pasted: Vec<(String, f64, f64, f64, u128, u128, bool)> = Vec::new();
+    for name in &names {
+        let Some((dpi, truth)) = read_truth(&truth_dir.join(format!("{name}.tsv"))) else { continue };
+        let cached = out.join("ocr").join(format!("{name}.pdf"));
+        let bytes = if cached.is_file() {
+            Arc::new(std::fs::read(&cached).unwrap())
+        } else {
+            let mut s = Session::new().with_clock(|| 1_700_000_000);
+            let id = s.open("scan.pdf", None, Arc::new(std::fs::read(dir.join(format!("{name}.pdf"))).unwrap()), None).unwrap();
+            if s.recognize_text(id, &[0], ocr::OcrSettings { dpi: dpi as f32, ..Default::default() }).is_err() {
+                continue;
+            }
+            let b = s.save_bytes(id).unwrap();
+            std::fs::write(&cached, b.as_slice()).unwrap();
+            b
+        };
+        let doc = pdfcraft_cos::Document::open(bytes.clone()).unwrap();
+        let lines = pdfcraft_edit::text_lines(&doc, 0).unwrap_or_default();
+        let mut usable = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            if !l.scanned {
+                continue;
+            }
+            let Some(t) = truth.iter().max_by(|a, b| iou(a.rect, l.rect).total_cmp(&iou(b.rect, l.rect))) else { continue };
+            if iou(t.rect, l.rect) < 0.3 {
+                continue;
+            }
+            let Ok(look) = pdfcraft_edit::scan_look(&doc, 0, i) else { continue };
+            let it = t.italic || t.font.contains("Italic") || t.font.contains("Oblique");
+            italic[usize::from(it)][usize::from(look.italic)] += 1;
+            bold[usize::from(t.bold || t.font.contains("Bold"))][usize::from(look.weight == pdfcraft_edit::Weight::Bold)] += 1;
+            if let Some(k) = font_kind(&t.font) {
+                serif[k][usize::from(look.serif)] += 1;
+                usable.push(i);
+            }
+            if verbose {
+                eprintln!(
+                    "  {name} line {i} {:?} truth {} italic={it} | serif {} italic {} slant {:.1} bold {:?} blur {:.2} dpi {:.0}",
+                    l.text, t.font, look.serif, look.italic, look.slant, look.weight, look.blur, look.dpi
+                );
+                eprintln!(
+                    "FEAT	{name}	{}	{}	{}	{}	{}	{}	{:.4}	{:.3}	{:.0}	{:.2}	{}",
+                    t.font,
+                    font_kind(&t.font).map_or(-1, |k| k as i64),
+                    usize::from(t.bold || t.font.contains("Bold")),
+                    usize::from(it),
+                    look.feet.unwrap_or(-1.0),
+                    look.contrast.unwrap_or(-1.0),
+                    look.stroke,
+                    look.slant,
+                    look.dpi,
+                    look.blur,
+                    l.text.chars().count()
+                );
+            }
+        }
+        // Pasted-on: the middle word of up to two lines of three or more words, letters reversed.
+        let k = dpi / 72.0;
+        let mut done = 0;
+        for &i in &usable {
+            if done >= 2 {
+                break;
+            }
+            let l = &lines[i];
+            let words: Vec<&str> = l.text.split_whitespace().collect();
+            if words.len() < 3 {
+                continue;
+            }
+            let wi = words.len() / 2;
+            let Some(w) = words.get(wi).filter(|w| w.chars().count() >= 4 && w.chars().all(char::is_alphabetic)) else { continue };
+            let new = reversed_word(w);
+            let auto_raster = pdfcraft_edit::scan_look(&doc, 0, i).is_ok_and(|l| l.scan_matched);
+            // Word boxes along the line by their share of its characters.
+            let total: usize = words.iter().map(|w| w.chars().count() + 1).sum();
+            let span = l.rect[2] - l.rect[0];
+            let mut at = 0usize;
+            let mut boxes = Vec::new();
+            for ww in &words {
+                let n = ww.chars().count();
+                let x0 = l.rect[0] + span * at as f64 / total as f64;
+                let x1 = l.rect[0] + span * (at + n) as f64 / total as f64;
+                boxes.push([x0, l.rect[1], x1, l.rect[3]]);
+                at += n + 1;
+            }
+            let render_grey = |b: &Arc<Vec<u8>>| -> (usize, usize, Vec<u8>) {
+                let (w, h, rgba) = render(b, 0, dpi);
+                (w as usize, h as usize, grey(&rgba))
+            };
+            let (w0, h0, orig) = render_grey(&bytes);
+            let page_h = h0 as f64 / k;
+            let mut results = Vec::new();
+            let mut crops = vec![orig.clone()];
+            for ink in [ScanInk::Vector, ScanInk::Raster] {
+                let mut d = pdfcraft_cos::Document::open(bytes.clone()).unwrap();
+                let t = Instant::now();
+                let r = pdfcraft_edit::edit_scanned(&mut d, 0, i, Some(wi), &new, &BlockStyle { scan_ink: Some(ink), ..Default::default() });
+                let ms = t.elapsed().as_millis();
+                if let Err(e) = r {
+                    eprintln!("  {name} line {i}: {ink:?} edit failed: {e}");
+                    results.clear();
+                    break;
+                }
+                let b = Arc::new(pdfcraft_cos::write_incremental(&d, &pdfcraft_cos::SaveOptions::default()).unwrap());
+                let (w, h, g) = render_grey(&b);
+                let edited = ink_stats(&g, w, h, to_px_box(boxes[wi], k, page_h, 1.0));
+                let neigh: Vec<InkStats> = boxes
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != wi)
+                    .filter_map(|(_, bx)| ink_stats(&g, w, h, to_px_box(*bx, k, page_h, 1.0)))
+                    .collect();
+                match (edited, mean_stats(&neigh)) {
+                    (Some(e), Some(n)) => results.push((pasted_on(&e, &n), ms, e, n)),
+                    _ => {
+                        results.clear();
+                        break;
+                    }
+                }
+                crops.push(g);
+            }
+            let [(pv, tv, ev, nv), (pr, tr, er, nr)] = results.as_slice() else { continue };
+            eprintln!(
+                "PASTED {name} line {i} {w:?}->{new:?}: vector {pv:.3} (sharp {:.2}/{:.2} dens {:.2}/{:.2} grain {:.3}/{:.3}) | raster {pr:.3} (sharp {:.2}/{:.2} dens {:.2}/{:.2} grain {:.3}/{:.3})",
+                ev.sharp, nv.sharp, ev.density, nv.density, ev.grain, nv.grain, er.sharp, nr.sharp, er.density, nr.density, er.grain, nr.grain
+            );
+            pasted.push((format!("{name}#{i}"), *pv, *pr, dpi, *tv, *tr, auto_raster));
+            // Crop: the line, padded; original, vector and raster stacked.
+            let [x0, y0, x1, y1] = to_px_box(l.rect, k, page_h, 6.0);
+            let (x1, y1) = (x1.min(w0 - 1), y1.min(h0 - 1));
+            let cw = x1 - x0 + 1;
+            let mut img = Vec::new();
+            for (n, g) in crops.iter().enumerate() {
+                if n > 0 {
+                    img.extend(std::iter::repeat_n(128u8, cw * 2));
+                }
+                for y in y0..=y1 {
+                    img.extend_from_slice(&g[y * w0 + x0..=y * w0 + x1]);
+                }
+            }
+            let total_h = (img.len() / cw) as u32;
+            std::fs::write(out.join("crops").join(format!("{name}-{i}.png")), png_grey(cw as u32, total_h, &img)).unwrap();
+            done += 1;
+        }
+    }
+    let both = |r: &[usize; 2]| r[0] + r[1];
+    eprintln!("SERIF confusion (rows truth sans/serif/mono, cols decided sans/serif): {serif:?}");
+    let correct = serif[0][0] + serif[1][1];
+    let n = both(&serif[0]) + both(&serif[1]);
+    eprintln!("SERIF accuracy on sans+serif lines: {correct}/{n} = {:.3}", correct as f64 / n.max(1) as f64);
+    eprintln!("ITALIC confusion (rows truth upright/italic, cols decided upright/italic): {italic:?}");
+    eprintln!("ITALIC accuracy: {:.3}", (italic[0][0] + italic[1][1]) as f64 / (both(&italic[0]) + both(&italic[1])).max(1) as f64);
+    eprintln!("BOLD confusion (rows truth regular/bold, cols decided regular/bold): {bold:?}");
+    if !pasted.is_empty() {
+        let n = pasted.len() as f64;
+        let (mv, mr) = (pasted.iter().map(|p| p.1).sum::<f64>() / n, pasted.iter().map(|p| p.2).sum::<f64>() / n);
+        let ma = pasted.iter().map(|p| if p.6 { p.2 } else { p.1 }).sum::<f64>() / n;
+        let picked = pasted.iter().filter(|p| p.6).count();
+        eprintln!("PASTED-ON mean over {} edits: vector {mv:.3}, raster {mr:.3}, auto {ma:.3} (raster chosen for {picked})", pasted.len());
+        for p in &pasted {
+            eprintln!(
+                "PASTED  {:<48} dpi {:>4} vector {:.3} raster {:.3} auto={} ({} ms / {} ms)",
+                p.0,
+                p.3,
+                p.1,
+                p.2,
+                if p.6 { "raster" } else { "vector" },
+                p.4,
+                p.5
+            );
+        }
+    }
 }

@@ -3702,6 +3702,7 @@ dependencies = [
  "fax",
  "hayro-ccitt",
  "hayro-jbig2",
+ "hayro-jpeg2000",
  "hayro-syntax",
  "image",
  "kurbo 0.13.1",
@@ -3714,6 +3715,8 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-bidi",
  "unicode-normalization",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
