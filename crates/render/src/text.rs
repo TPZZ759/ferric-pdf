@@ -849,8 +849,10 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                 let cjk = pt.chars().any(is_cjk) && ct.chars().any(is_cjk) && gap < s.h * 0.5;
                 let tight_cluster = (pt.chars().any(is_complex) || ct.chars().any(is_complex)) && gap < s.h * 0.6;
                 if gap > threshold && !cjk && !tight_cluster && !pt.trim().is_empty() && !ct.trim().is_empty() {
-                    // Mark the space before glyph `c` wherever it ended up after RTL reversal.
-                    if let Some(pos) = idx.iter().position(|x| *x == c.max(p)) {
+                    // Mark the space before whichever of the two comes second after RTL reversal
+                    // (not by drawing order: an edit may draw a word after the ones beside it).
+                    let at = |g: usize| idx.iter().position(|x| *x == g);
+                    if let Some(pos) = at(p).max(at(c)) {
                         spaces[pos] = true;
                     }
                 }
@@ -1137,6 +1139,16 @@ mod tests {
         word(&mut v, "Right2", 200.0, 24.0, 6.0);
         let t = layout(v);
         assert_eq!(t.plain_text(), "Left1\nLeft2\nRight1\nRight2");
+    }
+
+    #[test]
+    fn a_word_drawn_after_its_neighbours_keeps_its_spaces() {
+        // "The fox" drawn first, "green" drawn last between them (an edited scan does this).
+        let mut v = Vec::new();
+        word(&mut v, "The", 10.0, 10.0, 6.0);
+        word(&mut v, "fox", 74.0, 10.0, 6.0);
+        word(&mut v, "green", 36.0, 10.0, 6.0);
+        assert_eq!(layout(v).plain_text(), "The green fox");
     }
 
     #[test]

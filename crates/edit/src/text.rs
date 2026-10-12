@@ -52,12 +52,28 @@ pub struct TextLine {
     pub up_axis: [f64; 2],
     pub length: f64,
     pub height: f64,
+    /// Whether the line is recognised text over a scanned page (invisible text over an image,
+    /// as Scan & OCR writes it): editing it repaints the scan (see [`crate::scan`]).
+    pub scanned: bool,
+    /// Whether the line is drawn invisibly (rendering mode 3 or 7).
+    pub(crate) invisible: bool,
+    /// The words as drawn: one per text-showing operator.
+    pub(crate) words: Vec<ShownWord>,
     /// The content stream piece the line starts in, and its operators (indices into the page's
     /// streams parsed joined).
     stream: usize,
     ops: Vec<usize>,
     /// Where the line starts: text matrix (text space), the state there, and its `BT`.
     origin: Origin,
+}
+
+/// One text-showing operator of a line: its text, its box as drawn (user space: bottom-left,
+/// bottom-right and top-left corners, from the font's descent to its ascent) and its operator.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ShownWord {
+    pub text: String,
+    pub quad: [[f64; 2]; 3],
+    pub op: usize,
 }
 
 /// Text and graphics state captured for rewriting.
@@ -142,6 +158,8 @@ pub struct TextBlock {
     pub vertical: bool,
     /// The baseline direction of its first line in degrees (see [`TextLine::angle`]).
     pub angle: f64,
+    /// Whether the paragraph is recognised text over a scanned page ([`TextLine::scanned`]).
+    pub scanned: bool,
 }
 
 impl TextLine {
@@ -184,7 +202,7 @@ struct Ts {
     render_mode: i64,
 }
 
-fn content_streams(doc: &Document, page: &Dict) -> Vec<(Object, Vec<u8>)> {
+pub(crate) fn content_streams(doc: &Document, page: &Dict) -> Vec<(Object, Vec<u8>)> {
     let list: Vec<Object> = match page.get(b"Contents") {
         None => Vec::new(),
         Some(c) => match &*doc.resolve(c) {
@@ -252,7 +270,7 @@ pub(crate) fn rewritten_contents(doc: &mut Document, streams: &[(Object, Vec<u8>
     }
 }
 
-fn page_dict(doc: &Document, page: usize) -> Result<pdfcraft_model::Page, EditError> {
+pub(crate) fn page_dict(doc: &Document, page: usize) -> Result<pdfcraft_model::Page, EditError> {
     pdfcraft_model::pages(doc).into_iter().nth(page).ok_or(EditError::NoSuchPage(page))
 }
 
@@ -303,6 +321,10 @@ struct Shown {
     bold: bool,
     italic: bool,
     decodable: bool,
+    /// Bottom-left, bottom-right and top-left corners of its box (user space).
+    quad: [[f64; 2]; 3],
+    /// Drawn invisibly (rendering mode 3 or 7).
+    invisible: bool,
 }
 
 /// The graphics state carried from one of a page's content streams to the next: the streams
@@ -497,6 +519,8 @@ fn interpret(
                     bold: m.bold,
                     italic: m.italic,
                     decodable,
+                    quad: [[corners[0].0, corners[0].1], [corners[1].0, corners[1].1], [corners[2].0, corners[2].1]],
+                    invisible: matches!(ts.render_mode, 3 | 7),
                 });
             }
             _ => {}
@@ -531,20 +555,26 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
             let gap = geometry::continues(&prev, &s.frame, size)?;
             (piece == si && bt == s.bt).then_some(gap)
         });
+        // Recognised words each have their own size (their box's height): a line of them joins
+        // when the sizes are close.
+        let tolerance = |l: &TextLine| if l.invisible && s.invisible { l.size * 0.15 } else { 0.01 };
         let joins = run_gap.is_some()
-            && lines.last().is_some_and(|l| l.font.as_bytes() == s.font.as_slice())
-            && lines
-                .last()
-                .is_some_and(|l| (s.size - l.size).abs() < 0.01 && s.bold == l.bold && s.italic == l.italic && fill_color(&s.state.fill) == l.color);
+            && lines.last().is_some_and(|l| l.font.as_bytes() == s.font.as_slice() && l.invisible == s.invisible)
+            && lines.last().is_some_and(|l| {
+                (s.size - l.size).abs() < tolerance(l) && s.bold == l.bold && s.italic == l.italic && fill_color(&s.state.fill) == l.color
+            });
         if joins && let Some(l) = lines.last_mut() {
             let gap = run_gap.unwrap_or(0.0);
             l.origin.frame.absorb(&s.frame);
-            if gap > l.size * 0.2 && !l.text.ends_with(' ') && !s.text.starts_with(' ') {
+            // Recognised text draws one word per operator: any gap between two is a space.
+            let space = if l.invisible && s.invisible { l.size * 0.05 } else { l.size * 0.2 };
+            if gap > space && !l.text.ends_with(' ') && !s.text.starts_with(' ') {
                 l.text.push(' ');
             }
             l.text.push_str(&s.text);
             l.rect = [l.rect[0].min(s.rect[0]), l.rect[1].min(s.rect[1]), l.rect[2].max(s.rect[2]), l.rect[3].max(s.rect[3])];
             l.ops.push(s.op);
+            l.words.push(ShownWord { text: s.text.clone(), quad: s.quad, op: s.op });
             l.decodable &= s.decodable;
             l.color = fill_color(&s.state.fill);
         } else {
@@ -565,6 +595,9 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
                 up_axis: s.frame.up,
                 length: s.frame.length(),
                 height: s.frame.height(),
+                scanned: false,
+                invisible: s.invisible,
+                words: vec![ShownWord { text: s.text.clone(), quad: s.quad, op: s.op }],
                 stream: si,
                 ops: vec![s.op],
                 origin: Origin {
@@ -585,7 +618,9 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
     }
     // Lines of only spaces aren't editable text.
     lines.retain(|l| !l.text.trim().is_empty());
-    Ok(finish_lines(lines))
+    let mut lines = finish_lines(lines);
+    crate::scan::mark_scanned(doc, page, &mut lines);
+    Ok(lines)
 }
 
 /// Lines as typed: right-to-left runs of one line joined (writers draw each direction run on
@@ -672,6 +707,7 @@ fn join_vertical_runs(lines: Vec<TextLine>) -> Vec<TextLine> {
             line.rect = [line.rect[0].min(l.rect[0]), line.rect[1].min(l.rect[1]), line.rect[2].max(l.rect[2]), line.rect[3].max(l.rect[3])];
             line.origin.frame.absorb(&l.origin.frame);
             line.ops.extend(l.ops.iter().copied());
+            line.words.extend(l.words.iter().cloned());
             line.decodable &= l.decodable;
             skip.insert(i);
         }
@@ -759,6 +795,7 @@ fn join_rtl_runs(lines: Vec<TextLine>) -> Vec<TextLine> {
                 line.rect = [line.rect[0].min(l.rect[0]), line.rect[1].min(l.rect[1]), line.rect[2].max(l.rect[2]), line.rect[3].max(l.rect[3])];
                 line.origin.frame.absorb(&l.origin.frame);
                 line.ops.extend(l.ops.iter().copied());
+                line.words.extend(l.words.iter().cloned());
                 line.decodable &= l.decodable;
                 skip.insert(i);
             }
@@ -790,6 +827,7 @@ fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<(usize, Frame, f64)>, 
         l.text.push_str(&s.text);
         l.rect = [l.rect[0].min(s.rect[0]), l.rect[1].min(s.rect[1]), l.rect[2].max(s.rect[2]), l.rect[3].max(s.rect[3])];
         l.ops.push(s.op);
+        l.words.push(ShownWord { text: s.text.clone(), quad: s.quad, op: s.op });
         l.decodable &= s.decodable;
         l.color = fill_color(&s.state.fill);
     } else {
@@ -810,6 +848,9 @@ fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<(usize, Frame, f64)>, 
             up_axis: s.frame.up,
             length: s.frame.length(),
             height: s.frame.height(),
+            scanned: false,
+            invisible: s.invisible,
+            words: vec![ShownWord { text: s.text.clone(), quad: s.quad, op: s.op }],
             stream,
             ops: vec![s.op],
             origin: Origin {
@@ -976,7 +1017,7 @@ fn own_width(m: &Metrics, bytes: &[u8], size: f64, state: &TextState) -> f64 {
 }
 
 /// A standard font's width for `s` (approximate for Times and the bold faces).
-fn standard_width(family: crate::added::Family, bold: bool, s: &str, size: f64) -> f64 {
+pub(crate) fn standard_width(family: crate::added::Family, bold: bool, s: &str, size: f64) -> f64 {
     match family {
         crate::added::Family::Courier => s.chars().count() as f64 * 0.6 * size,
         crate::added::Family::Times => pdfcraft_fonts::helvetica_width(s, size) * 0.92,
@@ -1101,11 +1142,11 @@ const SUBSTITUTE: &[u8] = SUBSTITUTE_NAME.as_bytes();
 const MAX_TYPE3_GLYPHS: usize = 240;
 
 #[derive(Clone)]
-struct Type3Fallback {
-    name: String,
+pub(crate) struct Type3Fallback {
+    pub name: String,
     /// What the edit reports as substituted ("Shippori Mincho Type3", "Calibri (installed)").
-    label: String,
-    codes: Vec<(char, u8, f64)>,
+    pub label: String,
+    pub codes: Vec<(char, u8, f64)>,
 }
 
 fn pdf_num(v: f64) -> String {
@@ -1264,7 +1305,7 @@ fn type3_font(doc: &mut Document, fonts_res: &mut Dict, text: &str, family: crat
 ///
 /// `original` is the font being replaced: a look-alike that is not metric-compatible with it is
 /// drawn with the original's advances, so lines keep their length.
-fn outline_type3(
+pub(crate) fn outline_type3(
     doc: &mut Document,
     fonts_res: &mut Dict,
     face: &pdfcraft_fonts::faces::Face,
@@ -1369,7 +1410,7 @@ fn outline_type3(
     Ok(Type3Fallback { name, label: format!("{} ({source})", face.family), codes })
 }
 
-fn type3_encode(fallback: &Type3Fallback, text: &str) -> Option<Vec<u8>> {
+pub(crate) fn type3_encode(fallback: &Type3Fallback, text: &str) -> Option<Vec<u8>> {
     text.chars().map(|ch| fallback.codes.iter().find(|(c, _, _)| *c == ch).map(|(_, code, _)| *code)).collect()
 }
 
@@ -1378,6 +1419,10 @@ pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) ->
     let text = text.replace(['\n', '\r'], " ");
     let lines = text_lines(doc, page)?;
     let target = lines.get(line).cloned().ok_or_else(|| EditError::Invalid(format!("page {} has no line {}", page + 1, line + 1)))?;
+    // Recognised text over a scan: the scan itself is repainted.
+    if target.scanned {
+        return crate::scan::edit(doc, page, &lines, crate::scan::Target::Line(line), &text, &BlockStyle::default());
+    }
     // A vertical line is rewritten as the paragraph it is, a character at a time down its column.
     if target.vertical
         && let Some(block) = group_blocks(&lines).iter().position(|b| b.lines.contains(&line))
@@ -1518,6 +1563,57 @@ pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) ->
     Ok(LineEdit { substituted })
 }
 
+/// Replace word `word` (0-based, counting the line's words as [`TextLine::text`] separates them
+/// with spaces) of line `line` on `page` with `text`. On a scan only that word is repainted
+/// (and the rest of its line, when the new word doesn't fit before the next one); elsewhere the
+/// line is rewritten with the word changed.
+pub fn replace_word(doc: &mut Document, page: usize, line: usize, word: usize, text: &str) -> Result<LineEdit, EditError> {
+    let lines = text_lines(doc, page)?;
+    let target = lines.get(line).ok_or_else(|| EditError::Invalid(format!("page {} has no line {}", page + 1, line + 1)))?;
+    if target.scanned {
+        let groups = word_groups(target);
+        let ops =
+            groups.get(word).cloned().ok_or_else(|| EditError::Invalid(format!("line {} has {} words, not {}", line + 1, groups.len(), word + 1)))?;
+        return crate::scan::edit(doc, page, &lines, crate::scan::Target::Word { line, words: ops }, text, &BlockStyle::default());
+    }
+    let mut words: Vec<&str> = target.text.split_whitespace().collect();
+    let count = words.len();
+    let slot = words.get_mut(word).ok_or_else(|| EditError::Invalid(format!("line {} has {count} words, not {}", line + 1, word + 1)))?;
+    *slot = text;
+    let new = words.join(" ");
+    replace_line(doc, page, line, &new)
+}
+
+/// Which of a line's drawn words ([`TextLine::words`]) make up each of its space-separated
+/// words ([`TextLine::text`] split at spaces): a word may be drawn in pieces.
+pub(crate) fn word_groups(line: &TextLine) -> Vec<std::ops::Range<usize>> {
+    let one_each = || (0..line.words.len()).map(|i| i..i + 1).collect();
+    let text: Vec<char> = line.text.chars().collect();
+    let mut at = 0usize;
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, w) in line.words.iter().enumerate() {
+        let piece: Vec<char> = w.text.trim().chars().collect();
+        let mut spaced = at == 0;
+        while text.get(at).is_some_and(|c| c.is_whitespace()) {
+            at += 1;
+            spaced = true;
+        }
+        if piece.is_empty() {
+            continue;
+        }
+        if text.get(at..at + piece.len()) != Some(piece.as_slice()) {
+            // The line's text was rewritten (right-to-left, normalised): one word per piece.
+            return one_each();
+        }
+        at += piece.len();
+        match groups.last_mut() {
+            Some(g) if !spaced => g.end = i + 1,
+            _ => groups.push(i..i + 1),
+        }
+    }
+    groups
+}
+
 /// The size of the last `Tf` before operator `at`.
 fn font_size_before(ops: &[Op], at: usize) -> Option<f64> {
     ops[..at].iter().rev().find(|o| o.is("Tf")).and_then(|o| o.num(1))
@@ -1583,6 +1679,18 @@ fn group_blocks(lines: &[TextLine]) -> Vec<TextBlock> {
                 let g = geometry::line_gap(&prev.origin.frame, &l.origin.frame);
                 // Right-to-left lines an edit wrote may start in a fallback font. A vertical line
                 // is a paragraph of its own.
+                // Recognised lines of a scan: each line has its own size (its box), and a scan's
+                // line spacing wobbles a little.
+                if prev.scanned || l.scanned {
+                    return prev.scanned
+                        && l.scanned
+                        && prev.stream == l.stream
+                        && (prev.size - l.size).abs() < prev.size.max(l.size) * 0.25
+                        && (prev.rect[0] - l.rect[0]).abs() < l.size.max(1.0) * 1.5
+                        && g > l.size * 0.7
+                        && g < l.size * 2.2
+                        && gap.is_none_or(|first| (g - first).abs() < first * 0.25);
+                }
                 !prev.vertical
                     && !l.vertical
                     && prev.stream == l.stream
@@ -1625,6 +1733,7 @@ fn group_blocks(lines: &[TextLine]) -> Vec<TextBlock> {
                 rtl: l.rtl,
                 vertical: l.vertical,
                 angle: l.angle,
+                scanned: l.scanned,
             });
         }
     }
@@ -1638,7 +1747,7 @@ fn paragraph_separator(c: char) -> bool {
 }
 
 /// Greedy word wrapping to `width` with `advance` giving a string's width.
-fn wrap(text: &str, width: f64, advance: impl Fn(&str) -> f64) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: f64, advance: impl Fn(&str) -> f64) -> Vec<String> {
     let mut out = Vec::new();
     let mut line = String::new();
     for word in text.split(paragraph_separator).filter(|word| !word.is_empty()) {
@@ -1693,6 +1802,15 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
     let lines = text_lines(doc, page)?;
     let blocks = group_blocks(&lines);
     let b = blocks.get(block).cloned().ok_or_else(|| EditError::Invalid(format!("page {} has no paragraph {}", page + 1, block + 1)))?;
+    if b.scanned {
+        let target = match b.lines.as_slice() {
+            [one] => crate::scan::Target::Line(*one),
+            many => crate::scan::Target::Paragraph(many.to_vec()),
+        };
+        // One line keeps its own line unless the style asks for a box (a width to wrap to).
+        let target = if style.width.is_some() { crate::scan::Target::Paragraph(b.lines.clone()) } else { target };
+        return crate::scan::edit(doc, page, &lines, target, text.unwrap_or(&b.text), style);
+    }
     let members: Vec<&TextLine> = b.lines.iter().map(|i| &lines[*i]).collect();
     let first = members[0];
     let p = page_dict(doc, page)?;
