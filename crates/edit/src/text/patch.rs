@@ -15,13 +15,14 @@ use pdfcraft_content::Op;
 use pdfcraft_cos::{Object, PdfString};
 
 use super::{Shown, TextLine, own_encode};
+use crate::geometry::{self, Frame};
 
 /// What patching a line does.
 pub(super) enum Patch {
     /// The new text is the line's own: nothing changes.
     Same,
     /// New operators for some of the page's operators (by index), and where the line then ends
-    /// (user space x, upright lines only).
+    /// (along its baseline from where the line starts, in user-space lengths).
     Ops { edits: HashMap<usize, Vec<Op>>, right: Option<f64> },
 }
 
@@ -75,12 +76,6 @@ impl Run<'_> {
     fn number_advance(&self, n: f64) -> f64 {
         -n / 1000.0 * self.shown.state.size * self.shown.state.scale
     }
-
-    /// User-space units per text-space unit along the baseline.
-    fn k(&self) -> f64 {
-        let m = self.shown.tm.then(&self.shown.state.ctm).0;
-        (m[0] * m[0] + m[1] * m[1]).sqrt()
-    }
 }
 
 /// Operators that move the text position to a new place (the operators after them don't flow on
@@ -133,13 +128,16 @@ fn op_units(oi: usize, op: &Op, run: &Run, out: &mut Vec<Unit>) -> Option<()> {
 fn line_units(line: &TextLine, ops: &[Op], shown: &HashMap<usize, &Shown>) -> Option<Vec<Unit>> {
     let mut units = Vec::new();
     let mut text = String::new();
-    let mut last_end: Option<f64> = None;
+    let mut last: Option<(Frame, f64)> = None; // the previous run's frame and size
+    // As text_lines reads it: recognised (invisible) text draws a word per operator, so any gap is
+    // a space there.
+    let space = if line.invisible { line.size * 0.05 } else { line.size * 0.2 };
     for &oi in &line.ops {
         let s = *shown.get(&oi)?;
         let op = ops.get(oi)?;
-        if let Some(end) = last_end {
-            let gap = s.start_x - end;
-            if gap > line.size * 0.2 && !text.ends_with(' ') && !s.text.starts_with(' ') {
+        if let Some((prev, size)) = last {
+            let gap = geometry::continues(&prev, &s.frame, size).unwrap_or(0.0);
+            if gap > space && !text.ends_with(' ') && !s.text.starts_with(' ') {
                 units.push(Unit { op: oi, kind: Kind::Join, text: " ".into(), adv: 0.0 });
                 text.push(' ');
             }
@@ -149,7 +147,7 @@ fn line_units(line: &TextLine, ops: &[Op], shown: &HashMap<usize, &Shown>) -> Op
         for u in units.get(before..).unwrap_or_default() {
             text.push_str(&u.text);
         }
-        last_end = Some(s.end_x);
+        last = Some((s.frame, s.size.max(1.0)));
     }
     Some(units)
 }
@@ -392,7 +390,7 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     if !per_op.is_empty() {
         return Err("text went to a run outside the line");
     }
-    let right = if line.upright() { Some(fits(line, ops, &by_op, &advances).ok_or("a run would grow into text placed after it")?) } else { None };
+    let right = Some(fits(line, ops, &by_op, &advances).ok_or("a run would grow into text placed after it")?);
     Ok(Patch::Ops { edits, right })
 }
 
@@ -535,7 +533,8 @@ fn rebuild(op: &Op, units: &[&Unit]) -> Vec<Op> {
     out
 }
 
-/// Where the patched line ends (user space x), or `None` when a run that grew would run into text
+/// Where the patched line ends, along its own baseline from where it starts (user-space lengths,
+/// see [`geometry::Frame`]: rotated and mirrored lines are measured in their frame), or `None` when a run that grew would run into text
 /// placed after it. Runs that flow on from the one before move with it; runs placed where they are
 /// (Td, Tm, …) stay; runs left empty take no room.
 fn fits(line: &TextLine, ops: &[Op], by_op: &HashMap<usize, &Shown>, advances: &HashMap<usize, Option<f64>>) -> Option<f64> {
@@ -548,27 +547,30 @@ fn fits(line: &TextLine, ops: &[Op], by_op: &HashMap<usize, &Shown>, advances: &
     let mut last: Option<(f64, f64)> = None;
     for &oi in &line.ops {
         let s = *by_op.get(&oi)?;
-        let k = Run { shown: s }.k();
+        let k = s.frame.kx;
+        // The run's start and end along the line's baseline.
+        let at = line.origin.frame.coords(s.frame.origin).0;
+        let (start_x, end_x) = (at + s.frame.u[0], at + s.frame.u[1]);
         let flows = prev_op.is_some_and(|p| !ops.get(p + 1..oi).unwrap_or_default().iter().any(positions));
         prev_op = Some(oi);
-        let start = if flows { s.start_x + shift } else { s.start_x };
+        let start = if flows { start_x + shift } else { start_x };
         let Some(adv) = advances.get(&oi).copied().flatten() else {
-            shift = start - s.end_x;
+            shift = start - end_x;
             continue;
         };
         if !flows
             && let Some((old_end, new_end)) = last
-            && new_end > s.start_x + tol
-            && old_end <= s.start_x + tol
+            && new_end > start_x + tol
+            && old_end <= start_x + tol
         {
             return None;
         }
         let new_end = start + adv * k;
         right = right.max(new_end);
-        shift = new_end - s.end_x;
-        last = Some((s.end_x, new_end));
+        shift = new_end - end_x;
+        last = Some((end_x, new_end));
     }
-    Some(if right == f64::MIN { line.rect[0] } else { right })
+    Some(if right == f64::MIN { line.origin.frame.u[0] } else { right })
 }
 
 #[cfg(test)]
@@ -601,7 +603,7 @@ mod tests {
             };
             println!("{:>3} {:?} [{}] {r}", i + 1, l.text.chars().take(50).collect::<String>(), l.base_font);
         }
-        let crop = p.crop(&doc)[2];
+        let crop = p.crop(&doc);
         for (i, b) in super::super::group_blocks(&lines).iter().enumerate() {
             let mut words: Vec<String> = b.text.split(' ').map(str::to_string).collect();
             if let Some(w) = words.iter_mut().skip(1).find(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic)) {

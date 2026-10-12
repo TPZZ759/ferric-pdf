@@ -748,6 +748,8 @@ fn japanese_paragraph_keeps_ideographic_spaces() {
 /// leaves the page untouched, never a panic; Latin edits work as before.
 #[test]
 fn japanese_edit_without_craft_fonts_is_a_clear_error() {
+    // No look-alike (BIZ UDPGothic) either: this is the case with nothing to draw Japanese with.
+    pdfcraft_fonts::faces::override_on_this_thread(None);
     let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
     let before = page_content_bytes(&doc, 0);
     let line = text::replace_line(&mut doc, 0, 0, "日本語の文字");
@@ -785,6 +787,8 @@ fn mixed_font_runs_are_not_merged_into_one_source_style() {
 
 #[test]
 fn missing_glyphs_preserve_source_style_in_fallback() {
+    // Without any look-alike face, the standard font in the source's style draws them.
+    pdfcraft_fonts::faces::override_on_this_thread(None);
     let mut doc = descriptor_text_page();
     let result = text::replace_line(&mut doc, 0, 0, "Styled €").unwrap();
     assert_eq!(result.substituted.as_deref(), Some("Helvetica-BoldOblique"));
@@ -2170,6 +2174,97 @@ fn missing_glyphs_are_drawn_in_the_documents_own_typeface_when_it_is_available()
     assert_ne!(text::replace_line(&mut doc, 0, 0, "ab \u{4e2d}").map(|r| r.substituted).ok().flatten().as_deref(), Some("Inter (installed)"));
 }
 
+#[test]
+fn a_look_alike_with_other_metrics_is_drawn_with_the_originals_advances() {
+    // The subset NeutralFace defines "a".."f" as 600 wide each. Inter stands in as a look-alike
+    // that is not metric-compatible with it; the "z" it has to draw (a, b are defined) is scaled by the typical
+    // ratio between the two fonts, so the line keeps about the length the original would give it.
+    let inter = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/Inter-Regular.ttf");
+    let face = pdfcraft_fonts::faces::Face::from_file(&inter, "Inter", pdfcraft_fonts::faces::Source::Installed).unwrap().as_look_alike();
+    let mut ratios: Vec<f64> = "abcdef".chars().map(|c| 0.6 / face.advance(c).unwrap()).collect();
+    ratios.sort_by(f64::total_cmp);
+    let ratio = ratios[3];
+    let own_z = face.advance('z').unwrap();
+    assert!((ratio - 1.0).abs() > 0.03, "the test needs Inter to differ from 0.6 em: {ratio}");
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    let content = "BT /F3 10 Tf 72 600 Td (abc) Tj ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F3 5 0 R >> >> >>".into(),
+        format!("<< /Length {} >>
+stream
+{content}
+endstream", content.len()),
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+NeutralFace /FirstChar 97 /LastChar 102 /Widths [600 600 600 600 600 600] /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    let mut out = b"%PDF-1.7
+"
+    .to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(
+            format!(
+                "{} 0 obj
+{o}
+endobj
+",
+                i + 1
+            )
+            .as_bytes(),
+        );
+    }
+    let x = out.len();
+    out.extend_from_slice(
+        format!(
+            "xref
+0 {}
+0000000000 65535 f 
+",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    for o in offs {
+        out.extend_from_slice(
+            format!(
+                "{o:010} 00000 n 
+"
+            )
+            .as_bytes(),
+        );
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer
+<< /Size {} /Root 1 0 R >>
+startxref
+{x}
+%%EOF
+",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    let mut doc = Document::open(Arc::new(out)).unwrap();
+    let r = text::replace_line(&mut doc, 0, 0, "abz").unwrap();
+    assert_eq!(r.substituted.as_deref(), Some("Inter (look-alike)"));
+    let doc = reopen(&doc);
+    let p = &pdfcraft_model::pages(&doc)[0];
+    let res = doc.resolve(p.dict.get(b"Resources").unwrap());
+    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone();
+    let glyphs = doc.resolve(fonts.get(b"PCEdGlyphs").unwrap()).as_dict().unwrap().clone();
+    let widths: Vec<f64> = doc.resolve(glyphs.get(b"Widths").unwrap()).as_array().unwrap().iter().filter_map(|w| doc.resolve(w).as_f64()).collect();
+    // The whole replacement is drawn in the look-alike: a and b take the 600 the original gave them, z
+    // the typical ratio.
+    assert_eq!(widths.len(), 3, "{widths:?}");
+    assert_eq!(&widths[..2], &[600.0, 600.0], "{widths:?}");
+    assert!((widths[2] - (own_z * ratio * 1000.0).round()).abs() <= 1.0, "{widths:?} vs {}", own_z * ratio * 1000.0);
+    assert!((widths[2] - own_z * 1000.0).abs() > 10.0, "it is no longer Inter's own advance: {widths:?}");
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+}
+
 /// A page whose font F3 shows codes a, b, c, d as `chars` (its ToUnicode), each glyph 600 wide,
 /// with code 32 a space, and `content` as its page content.
 fn mapped_page(content: &str, chars: [char; 4]) -> Document {
@@ -2465,3 +2560,26 @@ fn dot_leaders_do_not_lend_their_spacing_to_a_retyped_word() {
     let s = streams(&doc, 0).join("\n");
     assert!(s.contains("-371 (letsieF) -250"), "{s}");
 }
+
+#[test]
+fn a_word_of_a_turned_line_is_patched_in_its_own_frame() {
+    // A line reading upwards (90°) and one at 30°: retyping a word patches only its string.
+    let mut doc = text_page(
+        "BT /F1 12 Tf 0 1 -1 0 300 400 Tm [(Turned) -20 ( words here)] TJ ET BT /F1 12 Tf 0.866 0.5 -0.5 0.866 100 100 Tm (Slanted line text) Tj ET",
+    );
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Turned words here", "Slanted line text"]);
+    text::replace_line(&mut doc, 0, 0, "Turned sdrow here").unwrap();
+    text::replace_line(&mut doc, 0, 1, "Slanted enil text").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join(
+        "
+",
+    );
+    assert!(s.contains("0 1 -1 0 300 400 Tm [(Turned) -20 ( sdrow here)] TJ"), "{s}");
+    assert!(s.contains("0.866 0.5 -0.5 0.866 100 100 Tm (Slanted enil text) Tj"), "{s}");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Turned sdrow here", "Slanted enil text"]);
+}
+
+mod rotated;

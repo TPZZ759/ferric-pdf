@@ -275,6 +275,8 @@ struct Identity {
 #[derive(Serialize, Default)]
 struct Retype {
     paragraph: u64,
+    /// The paragraph's baseline direction on the displayed page (degrees).
+    angle: f64,
     from: String,
     to: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -581,6 +583,8 @@ struct Item {
     text: String,
     font: String,
     rect: [f64; 4],
+    /// The baseline's direction on the displayed page, degrees (0 for ordinary text).
+    angle: f64,
 }
 
 fn items(v: &Value, key: &str, index: &str) -> Vec<Item> {
@@ -593,6 +597,7 @@ fn items(v: &Value, key: &str, index: &str) -> Vec<Item> {
                     text: x["text"].as_str().unwrap_or("").to_string(),
                     font: x["font"].as_str().unwrap_or("").to_string(),
                     rect: rect(&x["rect"]),
+                    angle: x["angle"].as_f64().unwrap_or(0.0),
                 })
                 .collect()
         })
@@ -709,7 +714,7 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageRepo
     for j in sample(candidates.len(), o.retypes) {
         let (i, (from, to, text)) = &candidates[j];
         let p = &paras[*i];
-        let mut rec = Retype { paragraph: p.index, from: from.clone(), to: to.clone(), ..Default::default() };
+        let mut rec = Retype { paragraph: p.index, angle: p.angle, from: from.clone(), to: to.clone(), ..Default::default() };
         match m.tool("text_edit", json!({ "doc": doc, "page": page, "paragraph": p.index, "text": text }))? {
             Err(e) => rec.error = Some(e),
             Ok(_) => {
@@ -1087,6 +1092,23 @@ fn identity_summary<'a>(recs: impl Iterator<Item = &'a Identity>) -> Value {
     })
 }
 
+/// Whether a baseline at `angle` degrees is turned (not ordinary left-to-right text).
+fn rotated(angle: f64) -> bool {
+    angle.abs() > 0.5
+}
+
+fn retype_summary(retypes: &[&Retype]) -> Value {
+    let ok = |r: &&&Retype| r.error.is_none() && r.reads_new == Some(true) && r.fonts_kept == Some(true) && r.outside_changed_px == Some(0);
+    json!({
+        "attempted": retypes.len(),
+        "errors": retypes.iter().filter(|r| r.error.is_some()).count(),
+        "reads_new": retypes.iter().filter(|r| r.reads_new == Some(true)).count(),
+        "fonts_kept": retypes.iter().filter(|r| r.fonts_kept == Some(true)).count(),
+        "outside_unchanged": retypes.iter().filter(|r| r.outside_changed_px == Some(0)).count(),
+        "all_pass": retypes.iter().filter(ok).count(),
+    })
+}
+
 fn summarize(files: &[FileReport], found: usize, too_big: usize, skipped_budget: usize, elapsed: Duration) -> Value {
     let mut status: BTreeMap<&str, usize> = BTreeMap::new();
     for f in files {
@@ -1101,7 +1123,6 @@ fn summarize(files: &[FileReport], found: usize, too_big: usize, skipped_budget:
         cov.missing += c.missing;
         cov.form_xobject += c.form_xobject;
     }
-    let ok = |r: &&&Retype| r.error.is_none() && r.reads_new == Some(true) && r.fonts_kept == Some(true) && r.outside_changed_px == Some(0);
     let mut errors: BTreeMap<String, usize> = BTreeMap::new();
     let all_errors = pages
         .iter()
@@ -1124,14 +1145,8 @@ fn summarize(files: &[FileReport], found: usize, too_big: usize, skipped_budget:
         "lines_listed": pages.iter().map(|p| p.lines_total).sum::<usize>(),
         "identity_paragraphs": identity_summary(pages.iter().flat_map(|p| &p.identity)),
         "identity_lines": identity_summary(pages.iter().flat_map(|p| &p.line_identity)),
-        "retype": {
-            "attempted": retypes.len(),
-            "errors": retypes.iter().filter(|r| r.error.is_some()).count(),
-            "reads_new": retypes.iter().filter(|r| r.reads_new == Some(true)).count(),
-            "fonts_kept": retypes.iter().filter(|r| r.fonts_kept == Some(true)).count(),
-            "outside_unchanged": retypes.iter().filter(|r| r.outside_changed_px == Some(0)).count(),
-            "all_pass": retypes.iter().filter(ok).count(),
-        },
+        "retype": retype_summary(&retypes),
+        "retype_rotated": retype_summary(&retypes.iter().copied().filter(|r| rotated(r.angle)).collect::<Vec<_>>()),
         "coverage": {
             "words_extracted": cov.extracted,
             "words_editable": cov.editable,
@@ -1191,11 +1206,13 @@ fn markdown(o: &Options, cli: &Path, s: &Value, files: &[FileReport]) -> String 
             pct(&v["page"]["median"])
         ));
     }
-    let r = &s["retype"];
-    line(format!(
-        "- Retype: {} attempted, {} errors; reads the new text {}, keeps its fonts {}, page outside the box unchanged {}; all three {}",
-        r["attempted"], r["errors"], r["reads_new"], r["fonts_kept"], r["outside_unchanged"], r["all_pass"]
-    ));
+    for (name, key) in [("Retype", "retype"), ("Retype, rotated lines", "retype_rotated")] {
+        let r = &s[key];
+        line(format!(
+            "- {name}: {} attempted, {} errors; reads the new text {}, keeps its fonts {}, page outside the box unchanged {}; all three {}",
+            r["attempted"], r["errors"], r["reads_new"], r["fonts_kept"], r["outside_unchanged"], r["all_pass"]
+        ));
+    }
     let c = &s["coverage"];
     line(format!(
         "- Coverage: {} of {} extracted words are editable ({}); {} missing, {} of them inside Form XObjects (form-xobject)\n",
