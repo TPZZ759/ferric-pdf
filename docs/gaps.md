@@ -143,12 +143,18 @@ update the numbers.
 
 - **Done:** 66 languages (accented Latin, CJK, Korean, Cyrillic, Greek, Arabic script, Indic,
   Thai) on PaddleOCR's Apache-2.0 PP-OCR models through rten; any script in the text layer.
-  On synthetic 300 dpi scans (clean, and skewed with noise and JPEG artefacts) character error
-  is 0–5% outside Arabic, against 18–370% with the previous ocrs models.
-- **Missing:** Hebrew and Vietnamese; Western digits inside Arabic lines; automatic language
-  detection; editable-text output; deskew, rotation, despeckle, background and camera clean-up;
-  MRC compression; OCR in the browser; scanner input. Text extraction can misorder a short,
-  right-aligned line on a skewed right-to-left scan.
+  Scan clean-up before reading (background flattening, show-through removal, despeckling,
+  deskew); script packs get the main model's reading of digits and Latin words (Arabic Western
+  digits, Latin names in Cyrillic text); automatic script detection (`language: "auto"`); word
+  confidence. On a 26-rung synthetic ladder of bad scans in 7 scripts (blur, noise, JPEG, low
+  resolution, 1-bit, fax, photographed, bleed-through, combinations) mean character error fell
+  from 5.7% to 1.0% (bleed-through 69% → 0.5%, Arabic 14.7% → 4.5%); on the 34 corpus scans
+  through the engine, 14.0% → 12.3%.
+- **Missing:** Hebrew and Vietnamese (no PP-OCR model published); Arabic full stops and colons
+  are still dropped; mixed-script pages read with one pack; editable-text output; page rotation
+  (90°/180°) detection; camera edge detection and dewarping; MRC compression; OCR in the
+  browser; scanner input. The PP-OCRv6 medium models were measured and gave no accuracy gain
+  over the small ones at 2–4× the time, so the accurate setting ships without models.
 - **Evidence:** `ocr.ocr-languages` shipped; [#744](https://github.com/storytold/pdfcraft/issues/744)
   (Dutch) is read.
 - **Impact:** scanned documents are a core Pro workflow; clean-up decides quality on phone photos.
@@ -317,6 +323,7 @@ update the numbers.
 | 2026-10-11 | minor | Gap 8: Excel, PowerPoint and exact-layout Word export; Create PDF from Office |
 | 2026-10-11 | minor | Gap 3: right-to-left and CJK (and vertical) text can be edited |
 | 2026-10-11 | minor | Gap 3: edits keep a subset font word by word; the fallback matches its cap height |
+| 2026-10-13 | minor | Gap 7: OCR scan clean-up, second opinion for script packs, automatic language, word confidence; measured on bad scans |
 | 2026-10-11 | minor | Gap 7: OCR reads 66 languages (PP-OCR models); remaining work is clean-up, output modes, Hebrew and Vietnamese |
 | 2026-10-10 | minor | Removed the alpha markers: with the cross-app gate rule, gaps 1 and 8 are partial sub-cases, not blockers; stage alpha |
 | 2026-10-10 | minor | Marked the alpha blockers (gap 1 and the Office part of gap 8) after the core-workflow gate put the stage at pre-alpha |

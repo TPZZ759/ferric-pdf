@@ -6439,8 +6439,8 @@ milestone = "M10"
 status = "shipped"
 commands = ["ocr.recognize"]
 tools = ["ocr_recognize"]
-evidence = ["crates/ui-egui/tests/ocr.rs::recognize_text_dialog_adds_searchable_text", "crates/ocr/src/lib.rs::every_language_has_a_model_and_a_unique_code", "crates/ocr/src/lib.rs::text_helvetica_cannot_encode_uses_invisible_fonts_one_em_per_character", "crates/edit/src/tests.rs::invisible_text_fonts_are_type3_with_unicode_meanings_and_are_reused_by_name"]
-notes = "66 languages on PaddleOCR PP-OCR models (pure-Rust rten): one model for Chinese, Japanese and accented Latin; packs for Korean, Cyrillic, East Slavic, Arabic-script, Devanagari, Thai, Tamil, Telugu, Greek. Text layer uses invisible Type 3 fonts with ToUnicode for non-WinAnsi text. Missing: Hebrew, Vietnamese, automatic language detection, mixed-script lines across packs; the Arabic pack drops Western digits."
+evidence = ["crates/ui-egui/tests/ocr.rs::recognize_text_dialog_adds_searchable_text", "crates/ocr/src/lib.rs::every_language_has_a_model_and_a_unique_code", "crates/ocr/src/lib.rs::detects_the_script_and_reports_confidence", "crates/ocr/src/rec.rs::the_main_models_digits_fill_gaps_and_fix_mixed_words", "crates/ocr/src/lib.rs::text_helvetica_cannot_encode_uses_invisible_fonts_one_em_per_character", "crates/edit/src/tests.rs::invisible_text_fonts_are_type3_with_unicode_meanings_and_are_reused_by_name"]
+notes = "66 languages on PaddleOCR PP-OCR models (pure-Rust rten): one model for Chinese, Japanese and accented Latin; packs for Korean, Cyrillic, East Slavic, Arabic-script, Devanagari, Thai, Tamil, Telugu, Greek. Text layer uses invisible Type 3 fonts with ToUnicode for non-WinAnsi text. Automatic detection (language \"auto\") picks the script from a sample of lines; script packs get the main model's reading of digits and Latin words. Missing: Hebrew, Vietnamese, mixed-script pages across packs; Arabic full stops and colons."
 
 [[feature]]
 id = "ocr.searchable-image"
@@ -6520,11 +6520,11 @@ title = "Deskew"
 area = "I"
 tier = "P1"
 milestone = "M10"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["ocr.recognize"]
+tools = ["ocr_recognize"]
+evidence = ["crates/ocr/src/prep.rs::finds_the_slope_of_the_lines", "crates/ocr/src/prep.rs::turning_levels_the_lines_and_maps_boxes_back"]
+notes = "Recognition straightens pages skewed up to ±10° (projection profile) before reading and maps word boxes back; lines are ordered on the straightened page. The page image itself is not changed yet (Acrobat's option deskews the image)."
 
 [[feature]]
 id = "ocr.despeckle"
@@ -6532,11 +6532,11 @@ title = "Despeckle"
 area = "I"
 tier = "P1"
 milestone = "M10"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["ocr.recognize"]
+tools = ["ocr_recognize"]
+evidence = ["crates/ocr/src/prep.rs::speckles_are_measured_and_filtered"]
+notes = "Recognition removes salt-and-pepper speckles when the page is speckled (isolated pixels only, so small print survives). The page image itself is not changed yet."
 
 [[feature]]
 id = "ocr.background-removal"
@@ -6544,11 +6544,11 @@ title = "Background removal"
 area = "I"
 tier = "P1"
 milestone = "M10"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["ocr.recognize"]
+tools = ["ocr_recognize"]
+evidence = ["crates/ocr/src/prep.rs::flattening_evens_out_shadows_and_stretches_faint_ink", "crates/ocr/src/prep.rs::show_through_is_removed_but_real_text_and_a_grey_caption_stay"]
+notes = "Recognition flattens uneven lighting, tinted paper and shadows and removes show-through from the back of the sheet before reading. The page image itself is not changed yet."
 
 [[feature]]
 id = "ocr.descreen"
@@ -6616,11 +6616,11 @@ title = "Correct recognized text (low-confidence suspects)"
 area = "I"
 tier = "P2"
 milestone = "M10"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["ocr.recognize"]
+tools = ["ocr_recognize"]
+evidence = ["crates/ocr/src/lib.rs::detects_the_script_and_reports_confidence", "crates/automation/tests/automation.rs::ocr_tools_make_a_scan_searchable"]
+notes = "Every word carries a confidence; ocr_recognize reports each page's mean confidence and how many words fall below 0.8 (Acrobat's suspects). Missing: a UI to review and correct them."
 
 [[feature]]
 id = "ocr.adaptive-compression"
