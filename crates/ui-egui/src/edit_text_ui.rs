@@ -833,6 +833,7 @@ pub(crate) fn page_input(
         draw_handles(&hit_box);
     }
     ui.ctx().set_cursor_icon(if on_edge { hit_box.resize_cursor() } else { egui::CursorIcon::Text });
+    let scan_line = || block.scanned.then(|| line_at(xf, info, page, block, lines, p)).flatten();
     if resp.double_clicked()
         && let Some((line, index, text, q)) = word
     {
@@ -841,6 +842,13 @@ pub(crate) fn page_input(
         if let Some(source) = lines.get(line) {
             open_part(page, hit, source, EditTarget::Word { line, word: index }, text, q, view);
         }
+    } else if resp.double_clicked()
+        && let Some(line) = scan_line()
+        && let Some(source) = lines.get(line)
+    {
+        // Its words can't be told apart: the double click edits the line.
+        view.image_selection = None;
+        open_part(page, hit, source, EditTarget::Line(line), source.text.clone(), line_quad(source), view);
     } else if resp.clicked() {
         view.image_selection = None;
         if block.scanned {
@@ -876,7 +884,12 @@ fn word_at(
     p: Pos2,
 ) -> Option<(usize, usize, String, UserQuad)> {
     let line = line_at(xf, info, page, b, lines, p)?;
-    let words = pdfcraft_engine::word_boxes(lines.get(line)?);
+    let source = lines.get(line)?;
+    let words = pdfcraft_engine::word_boxes(source);
+    // A line drawn in one piece (some OCR layers) can't be repainted a word at a time.
+    if words.len() != source.text.split_whitespace().count() {
+        return None;
+    }
     let screen: Vec<Quad> = words.iter().map(|w| Quad::from_user(xf, info, page, &w.quad)).collect();
     // On the word, or else the nearest one along the line (the gap between two words).
     let index = screen.iter().position(|q| q.expand(1.0).contains(p)).or_else(|| {
@@ -1484,11 +1497,11 @@ pub(crate) fn scan_prompt(ctx: &egui::Context, view: &mut DocView, info: &DocInf
                 ui.label(tl!("This page is a scan. Recognize its text to edit it."));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let recognize = ui.add_enabled(available, egui::Button::new(tl!("Recognize text"))).on_disabled_hover_text(tl!(
+                    let recognize = ui.add_enabled_ui(available, |ui| crate::widgets::pill_button(ui, tl!("Recognize text"), true)).inner;
+                    go = recognize.on_disabled_hover_text(tl!(
                         "Text recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them."
-                    ));
-                    go = recognize.clicked();
-                    close = ui.button(tl!("Not now")).clicked();
+                    )).clicked();
+                    close = crate::widgets::pill_button(ui, tl!("Not now"), false).clicked();
                 });
             });
         });

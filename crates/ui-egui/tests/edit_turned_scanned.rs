@@ -48,7 +48,7 @@ fn text_page(content: &str) -> Vec<u8> {
 
 /// A 400 × 200 page that is a grey-scale picture (1 px per point, paper with dark blocks where
 /// the words are) with recognised words drawn invisibly over it, as Scan & OCR writes them:
-/// "Hello scanned world" and "Second line".
+/// "Hello scanned world" (a piece per word) and "Second line" (drawn in one piece).
 fn scanned_page() -> Vec<u8> {
     let (w, h) = (400usize, 200usize);
     let mut px = vec![0xF2u8; w * h];
@@ -70,7 +70,7 @@ fn scanned_page() -> Vec<u8> {
         }
     }
     let text = "q 400 0 0 200 0 0 cm /Im1 Do Q BT 3 Tr /F1 20 Tf 40 120 Td (Hello) Tj 80 0 Td (scanned) Tj 110 0 Td (world) Tj ET \
-                BT 3 Tr /F1 20 Tf 40 60 Td (Second) Tj 100 0 Td (line) Tj ET";
+                BT 3 Tr /F1 20 Tf 40 60 Td (Second line) Tj ET";
     pdf(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 400 200] >>".to_vec(),
@@ -270,6 +270,19 @@ fn a_word_of_a_scan_is_edited_on_its_own() {
 }
 
 #[test]
+fn double_clicking_a_scanned_line_drawn_in_one_piece_edits_the_line() {
+    let mut h = open(scanned_page(), false);
+    let all = lines(&h);
+    let second = all.iter().position(|l| l.text == "Second line").unwrap();
+    assert_eq!(pdfcraft_engine::word_boxes(&all[second]).len(), 1, "its words can't be told apart");
+    let at = screen(&h, along(&all[second], 0.8, 0.5));
+    double_click(&mut h, at);
+    h.run_steps(2);
+    let ed = h.state().views[0].line_editor.clone().expect("the line opens");
+    assert_eq!((ed.text.as_str(), format!("{:?}", ed.target)), ("Second line", format!("Line({second})")));
+}
+
+#[test]
 fn dragging_along_a_scanned_line_picks_that_line() {
     let mut h = open(scanned_page(), false);
     let all = lines(&h);
@@ -378,12 +391,11 @@ fn corpus_screenshots() {
     // A searchable scan: one word of its invisible text layer.
     let mut h = open(file("reportlab/invisible-ocr-text-over-image.pdf"), false);
     let line = find(&h, "The visible glyphs are pixels in an image;");
-    let words = pdfcraft_engine::word_boxes(&line);
-    let q = words[2].quad;
-    let mid = screen(&h, [(q[0][0] + q[2][0]) / 2.0, (q[0][1] + q[2][1]) / 2.0]);
+    // This layer draws each line in one piece: a double click edits the line.
+    let mid = screen(&h, along(&line, 0.3, 0.5));
     double_click(&mut h, mid);
     h.run_steps(2);
-    h.state_mut().views[0].line_editor.as_mut().unwrap().text = "letters".into();
+    h.state_mut().views[0].line_editor.as_mut().unwrap().text = "The visible letters are pixels in an image;".into();
     h.run_steps(2);
     shot(&mut h, "editui-corpus-scanned-word.png");
     // A picture-only scan: the prompt, then (with the OCR models) the recognised paragraph.
