@@ -24,6 +24,12 @@ const MAX_DEPTH: usize = 4;
 const MAX_FACES: u32 = 64;
 /// Points one glyph may have.
 const MAX_POINTS: usize = 20_000;
+/// Faces one mixed-script face may fall back to.
+const MAX_FALLBACKS: usize = 8;
+/// Font bytes kept in memory for reuse (the CJK faces are 13 to 19 MB each).
+const MAX_CACHED_BYTES: usize = 160 << 20;
+/// Longest text [`faces_for_runs`] splits into script runs.
+const MAX_RUN_CHARS: usize = 4096;
 
 /// Where a face comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,11 +54,19 @@ pub struct Face {
     exact: bool,
     pub family: String,
     pub source: Source,
+    /// Faces that draw what this one has no glyph for ([`Face::with_fallbacks`]): the other scripts of
+    /// a mixed-script text. Flat: these have none of their own.
+    fallbacks: Vec<Face>,
 }
 
 impl std::fmt::Debug for Face {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Face").field("family", &self.family).field("source", &self.source).field("index", &self.index).finish()
+        f.debug_struct("Face")
+            .field("family", &self.family)
+            .field("source", &self.source)
+            .field("index", &self.index)
+            .field("fallbacks", &self.fallbacks.len())
+            .finish()
     }
 }
 
@@ -74,11 +88,67 @@ impl Face {
         font.axes().location(self.axes.iter().copied())
     }
 
-    /// Whether the face has a glyph for every one of `chars`.
+    /// Whether the face (or one of its fallbacks) has a glyph for every one of `chars`.
     pub fn covers(&self, chars: impl IntoIterator<Item = char>) -> bool {
-        let Some(font) = self.font() else { return false };
-        let map = font.charmap();
-        chars.into_iter().all(|c| c.is_whitespace() || map.map(c).is_some())
+        let own = self.font();
+        let others: Vec<FontRef> = self.fallbacks.iter().filter_map(Face::font).collect();
+        if own.is_none() && others.is_empty() {
+            return false;
+        }
+        let maps: Vec<_> = own.iter().chain(others.iter()).map(|f| f.charmap()).collect();
+        chars.into_iter().all(|c| c.is_whitespace() || maps.iter().any(|m| m.map(c).is_some()))
+    }
+
+    /// Whether `other` is the same font file, face, variation and shear as this one.
+    fn same_font(&self, other: &Face) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes) && self.index == other.index && self.axes == other.axes && self.skew == other.skew
+    }
+
+    /// Whether this face itself (not a fallback) has a glyph for `c`.
+    fn has_glyph(&self, c: char) -> bool {
+        self.font().is_some_and(|f| f.charmap().map(c).is_some())
+    }
+
+    /// The face that draws `c`: this one, else the first fallback that has it. A character of a
+    /// script that has faces of its own ([`Script`]) goes to the first fallback that has it before
+    /// this face (a Latin face may carry a few glyphs of other scripts, in another design).
+    fn owner(&self, c: char) -> &Face {
+        if self.fallbacks.is_empty() {
+            return self;
+        }
+        let fallback = || self.fallbacks.iter().find(|f| f.has_glyph(c));
+        if Script::of(c).is_some()
+            && let Some(f) = fallback()
+        {
+            return f;
+        }
+        if self.has_glyph(c) { self } else { fallback().unwrap_or(self) }
+    }
+
+    /// Whether `c` is drawn by this face itself, not by one of its fallbacks.
+    pub fn is_primary(&self, c: char) -> bool {
+        std::ptr::eq(self.owner(c), self)
+    }
+
+    /// This face with `more` behind it: a character it has no glyph for is drawn (and measured) by
+    /// the first of `more` that has one, so one face can show a text of several scripts. Metrics
+    /// questions ([`Face::is_metric_compatible`]) stay with this face. A face already present is not
+    /// added twice, and faces beyond [`MAX_FALLBACKS`] are ignored.
+    pub fn with_fallbacks(mut self, more: impl IntoIterator<Item = Face>) -> Face {
+        for f in more {
+            if self.fallbacks.len() >= MAX_FALLBACKS {
+                break;
+            }
+            if self.same_font(&f) || self.fallbacks.iter().any(|o| o.same_font(&f)) {
+                continue;
+            }
+            self.family = format!("{}, {}", self.family, f.family);
+            if f.source == Source::LookAlike {
+                self.source = Source::LookAlike;
+            }
+            self.fallbacks.push(Face { fallbacks: Vec::new(), ..f });
+        }
+        self
     }
 
     /// The outline of `c`, or `None` if the face has no glyph for it (or it is too complex).
@@ -88,6 +158,10 @@ impl Face {
 
     /// The advance of `c` in em, if the face has a glyph for it.
     pub fn advance(&self, c: char) -> Option<f64> {
+        let owner = self.owner(c);
+        if !std::ptr::eq(owner, self) {
+            return owner.advance(c);
+        }
         let font = self.font()?;
         let loc = self.location(&font);
         let loc = LocationRef::from(&loc);
@@ -108,6 +182,10 @@ impl Face {
     /// always the target. A metric-compatible face, or a target that is not a positive finite
     /// number, gives the plain glyph.
     pub fn glyph_fitted(&self, c: char, target_advance_em: f64) -> Option<GlyphPath> {
+        let owner = self.owner(c);
+        if !std::ptr::eq(owner, self) {
+            return owner.glyph_fitted(c, target_advance_em);
+        }
         if self.exact || !target_advance_em.is_finite() || target_advance_em <= 0.0 || target_advance_em > 8.0 {
             return self.glyph(c);
         }
@@ -125,6 +203,10 @@ impl Face {
 
     /// The outline with x scaled by `sx` and moved by `dx` (1000-unit em), advance unscaled.
     fn glyph_xf(&self, c: char, sx: f64, dx: f64) -> Option<GlyphPath> {
+        let owner = self.owner(c);
+        if !std::ptr::eq(owner, self) {
+            return owner.glyph_xf(c, sx, dx);
+        }
         let font = self.font()?;
         let loc = self.location(&font);
         let loc = LocationRef::from(&loc);
@@ -458,7 +540,8 @@ fn load(path: &Path) -> Option<Arc<Vec<u8>>> {
         return None;
     }
     let bytes = Arc::new(std::fs::read(path).ok()?);
-    if cache.len() >= 16 {
+    // Oldest first out: at most 16 files and MAX_CACHED_BYTES in all.
+    while !cache.is_empty() && (cache.len() >= 16 || cache.iter().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > MAX_CACHED_BYTES) {
         cache.remove(0);
     }
     cache.push((path.to_path_buf(), bytes.clone()));
@@ -478,7 +561,16 @@ fn installed_face(base_font: &str, bold: bool, italic: bool) -> Option<Face> {
     })?;
     let bytes = load(&entry.path)?;
     FontRef::from_index(&bytes, entry.index).ok()?;
-    Some(Face { bytes, index: entry.index, axes: Vec::new(), skew: 0.0, exact: true, family: entry.family_name.clone(), source: Source::Installed })
+    Some(Face {
+        bytes,
+        index: entry.index,
+        axes: Vec::new(),
+        skew: 0.0,
+        exact: true,
+        family: entry.family_name.clone(),
+        source: Source::Installed,
+        fallbacks: Vec::new(),
+    })
 }
 
 /// How a look-alike family is stored in the models folder.
@@ -492,6 +584,8 @@ enum Kind {
     VarPair,
     /// `<stem>.ttf`, variable in `wght`; italic is sheared.
     VarUpright,
+    /// `<stem>-light|regular|semibold|bold.ttf`, one file per weight; italic is sheared.
+    Weights,
 }
 
 /// An open font that stands in for others: file stem (`lookalike-<stem>…`), family name, storage.
@@ -537,6 +631,22 @@ const ALIKES: &[Alike] = &[
     alike("lookalike-nanumgothic", "Nanum Gothic", Kind::Static2),
     alike("lookalike-bizudpgothic", "BIZ UDPGothic", Kind::Static2),
     alike("lookalike-lxgwwenkai", "LXGW WenKai TC", Kind::Static2),
+    alike("lookalike-lxgwwenkaigb", "LXGW WenKai", Kind::Static2),
+    alike("lookalike-selawik", "Selawik", Kind::Weights),
+    alike("lookalike-dejavusans", "DejaVu Sans", Kind::Static4),
+    alike("lookalike-dejavusansmono", "DejaVu Sans Mono", Kind::Static4),
+    alike("lookalike-dejavuserif", "DejaVu Serif", Kind::Static4),
+    alike("lookalike-sansbengali", "Noto Sans Bengali", Kind::VarUpright),
+    alike("lookalike-sansgujarati", "Noto Sans Gujarati", Kind::VarUpright),
+    alike("lookalike-sansgurmukhi", "Noto Sans Gurmukhi", Kind::VarUpright),
+    alike("lookalike-sanstelugu", "Noto Sans Telugu", Kind::VarUpright),
+    alike("lookalike-sanskannada", "Noto Sans Kannada", Kind::VarUpright),
+    alike("lookalike-sansmalayalam", "Noto Sans Malayalam", Kind::VarUpright),
+    alike("lookalike-sanssinhala", "Noto Sans Sinhala", Kind::VarUpright),
+    alike("lookalike-sanskhmer", "Noto Sans Khmer", Kind::VarUpright),
+    alike("lookalike-sanslao", "Noto Sans Lao", Kind::VarUpright),
+    alike("lookalike-sansmyanmar", "Noto Sans Myanmar", Kind::VarUpright),
+    alike("lookalike-sansethiopic", "Noto Sans Ethiopic", Kind::VarUpright),
 ];
 
 /// Which look-alike stands in for which `/BaseFont` family: (folded family, with `*` after it for a
@@ -557,7 +667,8 @@ const NAMES: &[(&str, &str, bool)] = &[
     ("menlo*", "lookalike-cousine", false),
     ("monaco*", "lookalike-cousine", false),
     ("andalemono*", "lookalike-cousine", false),
-    ("dejavusansmono*", "lookalike-cousine", false),
+    ("dejavusansmono*", "lookalike-dejavusansmono", true),
+    ("bitstreamverasansmono*", "lookalike-dejavusansmono", true),
     ("sourcecodepro*", "lookalike-cousine", false),
     ("firamono*", "lookalike-cousine", false),
     ("robotomono*", "lookalike-cousine", false),
@@ -598,11 +709,21 @@ const NAMES: &[(&str, &str, bool)] = &[
     ("gelasio", "lookalike-gelasio", true),
     ("georgia*", "lookalike-gelasio", false),
     // Humanist and grotesque sans.
-    ("verdana*", "lookalike-notosans", false),
-    ("tahoma*", "lookalike-notosans", false),
+    // Verdana and Tahoma are wider than most sans faces; DejaVu Sans (from Bitstream Vera, which
+    // Verdana inspired) is the closest open one. No metric source for them is at hand, so they are
+    // not taken as exact: glyphs are fitted to the widths the PDF itself gives.
+    ("verdana*", "lookalike-dejavusans", false),
+    ("tahoma*", "lookalike-dejavusans", false),
+    ("segoeuisymbol*", "lookalike-notosans", false),
+    ("segoeuiemoji*", "lookalike-notosans", false),
+    ("segoeuihistoric*", "lookalike-notosans", false),
+    ("segoeui*", "lookalike-selawik", true),
     ("segoe*", "lookalike-notosans", false),
     ("notosans*", "lookalike-notosans", true),
-    ("dejavusans*", "lookalike-notosans", false),
+    ("dejavusanscondensed*", "lookalike-dejavusans", false),
+    ("dejavusansextralight*", "lookalike-dejavusans", false),
+    ("dejavusans*", "lookalike-dejavusans", true),
+    ("bitstreamverasans*", "lookalike-dejavusans", true),
     ("lucidasans*", "lookalike-notosans", false),
     ("lucidagrande*", "lookalike-notosans", false),
     ("geneva*", "lookalike-notosans", false),
@@ -648,7 +769,9 @@ const NAMES: &[(&str, &str, bool)] = &[
     ("librecaslon*", "lookalike-librecaslon", true),
     ("notoserif*", "lookalike-notoserif", true),
     ("sourceserif*", "lookalike-notoserif", false),
-    ("dejavuserif*", "lookalike-notoserif", false),
+    ("dejavuserifcondensed*", "lookalike-dejavuserif", false),
+    ("dejavuserif*", "lookalike-dejavuserif", true),
+    ("bitstreamveraserif*", "lookalike-dejavuserif", true),
     ("droidserif*", "lookalike-notoserif", false),
     ("centuryschoolbook*", "lookalike-notoserif", false),
     ("newcenturyschlbk*", "lookalike-notoserif", false),
@@ -727,6 +850,17 @@ pub enum Script {
     Hangul,
     Kana,
     Han,
+    Bengali,
+    Gurmukhi,
+    Gujarati,
+    Telugu,
+    Kannada,
+    Malayalam,
+    Sinhala,
+    Khmer,
+    Lao,
+    Myanmar,
+    Ethiopic,
 }
 
 impl Script {
@@ -739,8 +873,30 @@ impl Script {
             Script::Hebrew
         } else if any(&[(0x0900, 0x097F), (0xA8E0, 0xA8FF)]) {
             Script::Devanagari
+        } else if any(&[(0x0980, 0x09FF)]) {
+            Script::Bengali
+        } else if any(&[(0x0A00, 0x0A7F)]) {
+            Script::Gurmukhi
+        } else if any(&[(0x0A80, 0x0AFF)]) {
+            Script::Gujarati
         } else if any(&[(0x0B80, 0x0BFF)]) {
             Script::Tamil
+        } else if any(&[(0x0C00, 0x0C7F)]) {
+            Script::Telugu
+        } else if any(&[(0x0C80, 0x0CFF)]) {
+            Script::Kannada
+        } else if any(&[(0x0D00, 0x0D7F)]) {
+            Script::Malayalam
+        } else if any(&[(0x0D80, 0x0DFF), (0x111E0, 0x111FF)]) {
+            Script::Sinhala
+        } else if any(&[(0x1780, 0x17FF), (0x19E0, 0x19FF)]) {
+            Script::Khmer
+        } else if any(&[(0x0E80, 0x0EFF)]) {
+            Script::Lao
+        } else if any(&[(0x1000, 0x109F), (0xA9E0, 0xA9FF), (0xAA60, 0xAA7F)]) {
+            Script::Myanmar
+        } else if any(&[(0x1200, 0x139F), (0x2D80, 0x2DDF), (0xAB00, 0xAB2F)]) {
+            Script::Ethiopic
         } else if any(&[(0x0E00, 0x0E7F)]) {
             Script::Thai
         } else if any(&[(0x0530, 0x058F), (0xFB13, 0xFB17)]) {
@@ -767,9 +923,27 @@ impl Script {
         })
     }
 
-    /// The look-alikes that carry this script, best first.
-    fn stems(self) -> &'static [&'static str] {
+    /// The look-alikes that carry this script, best first. `text` is the text being drawn: Han
+    /// characters are drawn in the face of the language they look like (see [`han_variant`]).
+    fn stems(self, text: &str) -> &'static [&'static str] {
         match self {
+            Script::Han => match han_variant(text) {
+                HanVariant::Simplified => &["lookalike-lxgwwenkaigb", "lookalike-bizudpgothic", "lookalike-lxgwwenkai"],
+                HanVariant::Traditional => &["lookalike-lxgwwenkai", "lookalike-bizudpgothic", "lookalike-lxgwwenkaigb"],
+                HanVariant::Japanese => &["lookalike-bizudpgothic", "lookalike-lxgwwenkai", "lookalike-lxgwwenkaigb"],
+                HanVariant::Unknown => &["lookalike-bizudpgothic", "lookalike-lxgwwenkaigb", "lookalike-lxgwwenkai"],
+            },
+            Script::Bengali => &["lookalike-sansbengali"],
+            Script::Gurmukhi => &["lookalike-sansgurmukhi"],
+            Script::Gujarati => &["lookalike-sansgujarati"],
+            Script::Telugu => &["lookalike-sanstelugu"],
+            Script::Kannada => &["lookalike-sanskannada"],
+            Script::Malayalam => &["lookalike-sansmalayalam"],
+            Script::Sinhala => &["lookalike-sanssinhala"],
+            Script::Khmer => &["lookalike-sanskhmer"],
+            Script::Lao => &["lookalike-sanslao"],
+            Script::Myanmar => &["lookalike-sansmyanmar"],
+            Script::Ethiopic => &["lookalike-sansethiopic"],
             Script::Arabic => &["lookalike-naskharabic"],
             Script::Hebrew => &["lookalike-sanshebrew"],
             Script::Devanagari => &["lookalike-sansdevanagari"],
@@ -779,8 +953,45 @@ impl Script {
             Script::Georgian => &["lookalike-sansgeorgian"],
             Script::Hangul => &["lookalike-nanumgothic"],
             Script::Kana => &["lookalike-bizudpgothic"],
-            Script::Han => &["lookalike-bizudpgothic", "lookalike-lxgwwenkai"],
         }
+    }
+}
+
+/// Which Chinese or Japanese form a text's Han characters look like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HanVariant {
+    /// Characters used only in Simplified Chinese, and none used only in Traditional.
+    Simplified,
+    /// The reverse.
+    Traditional,
+    /// Kana or Hangul in the text: the kanji are Japanese (or Korean hanja).
+    Japanese,
+    /// Nothing tells: the characters are shared by all of them.
+    Unknown,
+}
+
+/// Common characters that Japanese does not use in this form but Simplified Chinese does.
+const SIMPLIFIED_ONLY: &str = "们这个为说话对来时长门问间动书见观员气马鸟鱼贝车风飞龙发农产华经开关专东买卖乐亲儿协单让认设该读调谁请谈贵赛转软输还进过运远选邮钱钟铁错键阅队阳阴难际须题颜额饭饮馆驾验鲜鸡齐齿龄";
+/// The Traditional counterparts that Japanese does not use in this form.
+const TRADITIONAL_ONLY: &str = "們說對來觀氣發產經關專賣樂兒寫單讓轉閱顏驗雞黃齊齒齡";
+
+fn han_variant(text: &str) -> HanVariant {
+    let mut simplified = false;
+    let mut traditional = false;
+    for c in text.chars() {
+        match Script::of(c) {
+            Some(Script::Kana | Script::Hangul) => return HanVariant::Japanese,
+            Some(Script::Han) => {
+                simplified |= SIMPLIFIED_ONLY.contains(c);
+                traditional |= TRADITIONAL_ONLY.contains(c);
+            }
+            _ => {}
+        }
+    }
+    match (simplified, traditional) {
+        (true, false) => HanVariant::Simplified,
+        (false, true) => HanVariant::Traditional,
+        _ => HanVariant::Unknown,
     }
 }
 
@@ -823,7 +1034,7 @@ struct Want {
     weight: f32,
 }
 
-fn open_alike(a: &Alike, want: Want, exact: bool) -> Option<Face> {
+fn open_alike(a: &Alike, want: Want, mut exact: bool) -> Option<Face> {
     let Want { bold, italic, weight } = want;
     let stem = a.stem;
     let axes = || vec![("wght", weight)];
@@ -840,10 +1051,23 @@ fn open_alike(a: &Alike, want: Want, exact: bool) -> Option<Face> {
         Kind::Static2 => (format!("{stem}-{}.ttf", if bold { "bold" } else { "regular" }), Vec::new(), if italic { SLANT } else { 0.0 }),
         Kind::VarPair => (format!("{stem}{}.ttf", if italic { "-italic" } else { "" }), axes(), 0.0),
         Kind::VarUpright => (format!("{stem}.ttf"), axes(), if italic { SLANT } else { 0.0 }),
+        Kind::Weights => {
+            let style = match weight {
+                w if w < 350.0 => "light",
+                w if w <= 550.0 => "regular",
+                w if w <= 650.0 => "semibold",
+                _ => "bold",
+            };
+            // A semibold file stands in for another maker's semibold with other advances, and a
+            // sheared italic is not the original's italic: neither is metric-compatible.
+            let skew = if italic { SLANT } else { 0.0 };
+            exact = exact && style != "semibold" && skew == 0.0;
+            (format!("{stem}-{style}.ttf"), Vec::new(), skew)
+        }
     };
     let bytes = look_alike_dirs().iter().map(|d| d.join(&file)).find(|p| p.is_file()).and_then(|p| load(&p))?;
     FontRef::from_index(&bytes, 0).ok()?;
-    Some(Face { bytes, index: 0, axes, skew, exact, family: a.family.to_string(), source: Source::LookAlike })
+    Some(Face { bytes, index: 0, axes, skew, exact, family: a.family.to_string(), source: Source::LookAlike, fallbacks: Vec::new() })
 }
 
 /// The look-alikes to try for a font and a text, best first, with whether each has the font's
@@ -863,7 +1087,7 @@ fn plan(base_font: &str, flags: u32, text: &str) -> Vec<(&'static Alike, bool)> 
         push(a.stem, exact);
     }
     for script in scripts_of(text) {
-        for stem in script.stems() {
+        for stem in script.stems(text) {
             push(stem, false);
         }
     }
@@ -874,15 +1098,45 @@ fn plan(base_font: &str, flags: u32, text: &str) -> Vec<(&'static Alike, bool)> 
     out
 }
 
+/// The weight a style word in the name gives ("Light", "Semibold"), if any: in the part after the
+/// family (`Font-Light`), or at the very end of a name without one (`SegoeUILight`).
+fn weight_from_name(base_font: &str) -> Option<f64> {
+    let name = untagged(base_font);
+    let style = match name.split_once(['-', ',']) {
+        Some((_, style)) => fold(style),
+        None => return weight_word(&fold(name), true),
+    };
+    weight_word(&style, false)
+}
+
+fn weight_word(style: &str, at_end: bool) -> Option<f64> {
+    const WORDS: [(&str, f64); 9] = [
+        ("extralight", 200.0),
+        ("ultralight", 200.0),
+        ("semilight", 350.0),
+        ("semibold", 600.0),
+        ("demibold", 600.0),
+        ("thin", 100.0),
+        ("light", 300.0),
+        ("medium", 500.0),
+        ("demi", 600.0),
+    ];
+    WORDS.iter().find(|(w, _)| if at_end { style.ends_with(w) } else { style.contains(w) }).map(|(_, v)| *v)
+}
+
 /// The font's style, from its name and descriptor: bold from `Bold`/`Black`… in the name, a weight of
 /// 600 or more or the ForceBold flag; italic from the name, a non-zero italic angle or the Italic flag.
+/// A weight word in the name (`Light`, `Semibold`) sets the weight when the descriptor gives none.
 fn want_from_descriptor(base_font: &str, weight: f64, italic_angle: f64, flags: u32) -> Want {
     let (name_bold, name_italic) = crate::pdf::style_from_name(base_font);
     let weight = if weight.is_finite() { weight } else { 0.0 };
+    let name_weight = weight_from_name(base_font).filter(|_| weight <= 0.0 || weight == 400.0);
+    let weight = name_weight.unwrap_or(weight);
     let bold = name_bold || weight >= 600.0 || flags & 262_144 != 0;
     let italic = name_italic || (italic_angle.is_finite() && italic_angle.abs() > 0.1) || flags & 64 != 0;
     let w = if bold {
-        weight.max(700.0)
+        // "Semibold" is a heavier regular, not the bold of the family.
+        if name_weight == Some(600.0) { 600.0 } else { weight.max(700.0) }
     } else if weight > 0.0 {
         weight
     } else {
@@ -929,7 +1183,7 @@ impl Face {
     pub fn from_file(path: &Path, family: &str, source: Source) -> Option<Face> {
         let bytes = load(path)?;
         FontRef::from_index(&bytes, 0).ok()?;
-        Some(Face { bytes, index: 0, axes: Vec::new(), skew: 0.0, exact: true, family: family.to_string(), source })
+        Some(Face { bytes, index: 0, axes: Vec::new(), skew: 0.0, exact: true, family: family.to_string(), source, fallbacks: Vec::new() })
     }
 }
 
@@ -990,6 +1244,95 @@ pub fn face_for_descriptor(base_font: &str, weight: f64, italic_angle: f64, flag
     choose(base_font, want_from_descriptor(base_font, weight, italic_angle, flags), flags, text)
 }
 
+/// A piece of a text that one face draws.
+pub type FaceRun = (std::ops::Range<usize>, Face);
+
+/// The text cut into stretches of one script: (byte range, script, or `None` for text that needs
+/// no face of its own: Latin, Greek, Cyrillic). Spaces, digits, punctuation and marks go with the
+/// stretch before them (a text that starts with them starts with a stretch of its own).
+fn script_stretches(text: &str) -> Vec<(std::ops::Range<usize>, Option<Script>)> {
+    let mut out: Vec<(std::ops::Range<usize>, Option<Script>)> = Vec::new();
+    for (at, c) in text.char_indices() {
+        let end = at + c.len_utf8();
+        let script = Script::of(c);
+        let neutral = script.is_none() && !c.is_alphabetic();
+        match out.last_mut() {
+            Some((range, current)) if neutral || *current == script => range.end = end,
+            _ => out.push((at..end, script)),
+        }
+    }
+    out
+}
+
+/// A face for each stretch of `text` that is in one script (`Hello مرحبا 你好 नमस्ते`): the ranges are
+/// byte ranges of `text`, in order, and cover all of it except characters no face has (those are
+/// left out). Arguments as for [`face_for_descriptor`], which picks each stretch's face on its
+/// own, so Latin stays in the face that stands in for the document's font, Arabic gets an Arabic
+/// face, and so on. Neighbouring stretches that get the same face are joined (Han beside kana,
+/// Latin beside Cyrillic), so a text in one script is one run, the single face
+/// [`face_for_descriptor`] gives. A text of more than 4096 characters is not cut.
+pub fn faces_for_runs(base_font: &str, weight: f64, italic_angle: f64, flags: u32, text: &str) -> Vec<FaceRun> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let pick = |t: &str| face_for_descriptor(base_font, weight, italic_angle, flags, t);
+    if text.chars().count() > MAX_RUN_CHARS {
+        return pick(text).map(|face| vec![(0..text.len(), face)]).unwrap_or_default();
+    }
+    let mut runs: Vec<FaceRun> = Vec::new();
+    let mut push = |range: std::ops::Range<usize>, face: Face| match runs.last_mut() {
+        Some((last, prev)) if last.end == range.start && prev.same_font(&face) => last.end = range.end,
+        _ => runs.push((range, face)),
+    };
+    // The face each script got, to reuse for its later stretches without searching again.
+    let mut chosen: Vec<(Option<Script>, Face)> = Vec::new();
+    for (range, script) in script_stretches(text) {
+        let Some(piece) = text.get(range.clone()) else { continue };
+        let known = chosen.iter().find(|(s, f)| *s == script && f.covers(piece.chars())).map(|(_, f)| f.clone());
+        if let Some(face) = known.or_else(|| pick(piece)) {
+            if !chosen.iter().any(|(s, f)| *s == script && f.same_font(&face)) {
+                chosen.push((script, face.clone()));
+            }
+            push(range, face);
+            continue;
+        }
+        // No face shows the whole stretch: character by character, keeping what can be shown.
+        let mut current: Option<Face> = None;
+        for (at, c) in piece.char_indices() {
+            let from = range.start + at;
+            let to = from + c.len_utf8();
+            if current.as_ref().is_none_or(|f| !f.covers([c])) {
+                current = text.get(from..to).and_then(pick);
+            }
+            if let Some(face) = &current {
+                push(from..to, face.clone());
+            }
+        }
+    }
+    runs
+}
+
+/// One face that shows all of `text`, even when it mixes scripts: [`face_for_descriptor`]'s, else
+/// the face of the stretch that holds the text's first Latin letter or digit (else its first
+/// stretch) with the other stretches' faces behind it ([`Face::with_fallbacks`]). `None` when some
+/// character has no face at all, as for [`face_for_descriptor`].
+pub fn face_for_runs(base_font: &str, weight: f64, italic_angle: f64, flags: u32, text: &str) -> Option<Face> {
+    let runs = faces_for_runs(base_font, weight, italic_angle, flags, text);
+    let [(first, _), ..] = runs.as_slice() else { return None };
+    if runs.len() == 1 && first.len() == text.len() {
+        return runs.into_iter().next().map(|(_, f)| f);
+    }
+    let main = runs.iter().position(|(r, _)| text.get(r.clone()).is_some_and(|t| t.chars().any(|c| c.is_ascii_alphanumeric()))).unwrap_or(0);
+    let mut faces: Vec<Face> = runs.into_iter().map(|(_, f)| f).collect();
+    if main >= faces.len() {
+        return None;
+    }
+    // `main` is in range (checked above), so `remove` cannot panic.
+    let primary = faces.remove(main);
+    let face = primary.with_fallbacks(faces);
+    face.covers(text.chars()).then_some(face)
+}
+
 /// Draws glyphs of a look-alike with the advances the original font gave its characters, so a line
 /// keeps its length: a character the original defines a width for takes that width, the others the
 /// look-alike's own advance times the typical ratio between the two fonts (the median over the
@@ -1018,7 +1361,9 @@ impl<'a> Fitter<'a> {
     /// The advance `c` is drawn with, in em, or `None` if the face has no glyph for it.
     pub fn advance(&self, c: char) -> Option<f64> {
         let own = self.face.advance(c)?;
-        Some(if self.face.exact { own } else { self.widths.get(&c).copied().unwrap_or(own * self.ratio) })
+        // The ratio between the original and the primary face says nothing about another script's face.
+        let ratio = if self.face.is_primary(c) { self.ratio } else { 1.0 };
+        Some(if self.face.exact { own } else { self.widths.get(&c).copied().unwrap_or(own * ratio) })
     }
 
     /// The outline of `c` fitted to [`Fitter::advance`].
@@ -1096,6 +1441,7 @@ mod tests {
             exact: true,
             family: inter.family_name.clone(),
             source: Source::Installed,
+            fallbacks: Vec::new(),
         };
         assert!(face.covers("Hello, ŁÓDŹ".chars()));
         assert!(!face.covers("\u{4e2d}".chars()));
@@ -1136,11 +1482,16 @@ mod tests {
             ("TimesNewRomanPS-BoldItalicMT", "Tinos"),
             ("Times-Roman", "Tinos"),
             ("CourierNewPSMT", "Cousine"),
-            ("Verdana", "Noto Sans"),
-            ("Verdana-Bold", "Noto Sans"),
-            ("Tahoma", "Noto Sans"),
-            ("SegoeUI", "Noto Sans"),
-            ("SegoeUI-Semibold", "Noto Sans"),
+            ("Verdana", "DejaVu Sans"),
+            ("Verdana-Bold", "DejaVu Sans"),
+            ("Tahoma", "DejaVu Sans"),
+            ("Tahoma-Bold", "DejaVu Sans"),
+            ("SegoeUI", "Selawik"),
+            ("SegoeUI-Semibold", "Selawik"),
+            ("ABCDEF+SegoeUI-Light", "Selawik"),
+            ("SegoeUISemibold", "Selawik"),
+            ("SegoeUISymbol", "Noto Sans"),
+            ("SegoeScript-Bold", "Noto Sans"),
             ("TrebuchetMS", "Fira Sans"),
             ("CenturyGothic", "Jost"),
             ("Futura-Medium", "Jost"),
@@ -1168,8 +1519,16 @@ mod tests {
             ("Lato-Regular", "Lato"),
             ("NotoSans-Regular", "Noto Sans"),
             ("NotoSerif", "Noto Serif"),
-            ("DejaVuSans", "Noto Sans"),
-            ("DejaVuSansMono", "Cousine"),
+            ("DejaVuSans", "DejaVu Sans"),
+            ("DejaVuSans-BoldOblique", "DejaVu Sans"),
+            ("DejaVuSansCondensed-Bold", "DejaVu Sans"),
+            ("DejaVuSansMono", "DejaVu Sans Mono"),
+            ("DejaVuSansMono-Bold", "DejaVu Sans Mono"),
+            ("DejaVuSerif-Italic", "DejaVu Serif"),
+            ("DejaVuSerifCondensed", "DejaVu Serif"),
+            ("BitstreamVeraSans-Roman", "DejaVu Sans"),
+            ("BitstreamVeraSansMono-Bold", "DejaVu Sans Mono"),
+            ("BitstreamVeraSerif-Roman", "DejaVu Serif"),
             ("LiberationSerif", "Tinos"),
             ("NimbusSanL-Regu", "Arimo"),
             ("ComicSansMS", "Comic Neue"),
@@ -1187,6 +1546,15 @@ mod tests {
             assert_eq!(exact(b), Some(true), "{b}");
         }
         for b in ["Verdana", "Tahoma", "Garamond", "ArialNarrow", "Consolas"] {
+            assert_eq!(exact(b), Some(false), "{b}");
+        }
+        // Selawik has Segoe UI's advances; DejaVu is Bitstream Vera plus glyphs, with Vera's advances.
+        for b in
+            ["SegoeUI", "SegoeUI-Bold", "DejaVuSans-Bold", "DejaVuSansMono", "DejaVuSerif", "BitstreamVeraSans-Roman", "BitstreamVeraSansMono-Roman"]
+        {
+            assert_eq!(exact(b), Some(true), "{b}");
+        }
+        for b in ["SegoeUISymbol", "SegoeScript", "DejaVuSansCondensed", "DejaVuSerifCondensed-Bold", "DejaVuSansExtraLight"] {
             assert_eq!(exact(b), Some(false), "{b}");
         }
     }
@@ -1228,7 +1596,7 @@ mod tests {
         assert_eq!(order("Mystery", 32 | 2, "abc"), ["Noto Serif", "Noto Sans"]);
         assert_eq!(order("Mystery", 32, "abc"), ["Noto Sans", "Noto Serif"]);
         assert_eq!(order("Mystery", 32 | 1, "abc"), ["Cousine", "Noto Sans", "Noto Serif"]);
-        assert_eq!(order("Verdana", 32, "abc"), ["Noto Sans", "Noto Serif"]);
+        assert_eq!(order("Verdana", 32, "abc"), ["DejaVu Sans", "Noto Sans", "Noto Serif"]);
         assert_eq!(order("Garamond", 34, "abc"), ["EB Garamond", "Noto Serif", "Noto Sans"]);
         // Never a repeat, and the exact flag follows the name table only.
         let calibri = plan("Calibri", 32, "x");
@@ -1247,7 +1615,27 @@ mod tests {
         assert_eq!(order("Mystery", 32, "გამარჯობა")[0], "Noto Sans Georgian");
         assert_eq!(order("Mystery", 32, "안녕")[0], "Nanum Gothic");
         assert_eq!(order("Mystery", 32, "こんにちは")[0], "BIZ UDPGothic");
-        assert_eq!(order("Mystery", 32, "你好")[..2], ["BIZ UDPGothic", "LXGW WenKai TC"]);
+        assert_eq!(order("Mystery", 32, "你好")[..3], ["BIZ UDPGothic", "LXGW WenKai", "LXGW WenKai TC"]);
+        // Characters only Simplified Chinese uses, or only Traditional uses, put their face first.
+        assert_eq!(order("Mystery", 32, "这是简体")[..2], ["LXGW WenKai", "BIZ UDPGothic"]);
+        assert_eq!(order("Mystery", 32, "們說")[..2], ["LXGW WenKai TC", "BIZ UDPGothic"]);
+        // Kana make the kanji Japanese, whatever else is in the text.
+        assert_eq!(order("Mystery", 32, "这はひらがな")[..2], ["BIZ UDPGothic", "LXGW WenKai TC"]);
+        for (text, family) in [
+            ("বাংলা", "Noto Sans Bengali"),
+            ("ગુજરાતી", "Noto Sans Gujarati"),
+            ("ਪੰਜਾਬੀ", "Noto Sans Gurmukhi"),
+            ("తెలుగు", "Noto Sans Telugu"),
+            ("ಕನ್ನಡ", "Noto Sans Kannada"),
+            ("മലയാളം", "Noto Sans Malayalam"),
+            ("සිංහල", "Noto Sans Sinhala"),
+            ("ខ្មែរ", "Noto Sans Khmer"),
+            ("ລາວ", "Noto Sans Lao"),
+            ("မြန်မာ", "Noto Sans Myanmar"),
+            ("አማርኛ", "Noto Sans Ethiopic"),
+        ] {
+            assert_eq!(order("Mystery", 32, text)[0], family, "{text}");
+        }
         // Mixed text tries each script's face in order of appearance.
         assert_eq!(order("Mystery", 32, "abc שלום مرحبا")[..2], ["Noto Sans Hebrew", "Noto Naskh Arabic"]);
         assert_eq!(scripts_of("Hello, Привет, Ωmega"), []);
@@ -1365,6 +1753,311 @@ mod tests {
         assert!((slanted.advance - plain.advance).abs() < 1e-9);
     }
 
+    // ---- weights and styles named in the font's name ----
+
+    #[test]
+    fn a_weight_word_in_the_name_sets_the_weight_when_the_descriptor_does_not() {
+        for (name, want) in [
+            ("Roboto-Light", Some(300.0)),
+            ("ABCDEF+SegoeUI-Light", Some(300.0)),
+            ("SegoeUILight", Some(300.0)),
+            ("SegoeUI-Semilight", Some(350.0)),
+            ("SegoeUI-Semibold", Some(600.0)),
+            ("SegoeUISemibold", Some(600.0)),
+            ("Futura-Medium", Some(500.0)),
+            ("DejaVuSans-ExtraLight", Some(200.0)),
+            ("Foo-Thin", Some(100.0)),
+            ("Foo-DemiBold", Some(600.0)),
+            // A family name that happens to contain a weight word is not a weight.
+            ("Lightning", None),
+            ("Thinking-Regular", None),
+            ("Mediumish", None),
+            ("Arial-BoldMT", None),
+            ("Calibri", None),
+        ] {
+            assert_eq!(weight_from_name(name), want, "{name}");
+        }
+        let w = |b: &str, weight: f64| want_from_descriptor(b, weight, 0.0, 32);
+        assert_eq!(w("SegoeUI-Light", 0.0), Want { bold: false, italic: false, weight: 300.0 });
+        assert_eq!(w("SegoeUI-Light", 400.0), Want { bold: false, italic: false, weight: 300.0 });
+        // Semibold is bold for the families that have only regular and bold, but keeps its weight.
+        assert_eq!(w("SegoeUI-Semibold", 0.0), Want { bold: true, italic: false, weight: 600.0 });
+        // A descriptor that says something other than regular wins.
+        assert_eq!(w("SegoeUI-Light", 700.0), Want { bold: true, italic: false, weight: 700.0 });
+        assert_eq!(w("Foo-Bold", 0.0).weight, 700.0);
+    }
+
+    // ---- script runs (no font files needed) ----
+
+    #[test]
+    fn a_text_is_cut_into_stretches_of_one_script() {
+        let text = "Hello مرحبا 你好 नमस्ते";
+        let cut: Vec<(&str, Option<Script>)> = script_stretches(text).into_iter().map(|(r, s)| (&text[r], s)).collect();
+        assert_eq!(cut, [("Hello ", None), ("مرحبا ", Some(Script::Arabic)), ("你好 ", Some(Script::Han)), ("नमस्ते", Some(Script::Devanagari))]);
+        // Digits, punctuation and marks stay with the stretch they follow; Latin after another script starts its own.
+        let text = "abc, 123 مرحبا 45. xyz";
+        let cut: Vec<&str> = script_stretches(text).into_iter().map(|(r, _)| &text[r]).collect();
+        assert_eq!(cut, ["abc, 123 ", "مرحبا 45. ", "xyz"]);
+        // Greek and Cyrillic are Latin-like: no face of their own.
+        assert_eq!(script_stretches("Привет Ωmega").len(), 1);
+        assert_eq!(script_stretches("  12").len(), 1);
+        assert!(script_stretches("").is_empty());
+        // Ranges tile the text and fall on character boundaries, whatever it holds.
+        let text = "a\u{0301}😀日本\u{200f}ひ한\u{10ffff}";
+        let cut = script_stretches(text);
+        assert_eq!(cut.first().map(|(r, _)| r.start), Some(0));
+        assert_eq!(cut.last().map(|(r, _)| r.end), Some(text.len()));
+        assert!(cut.windows(2).all(|w| w[0].0.end == w[1].0.start));
+        assert!(cut.iter().all(|(r, _)| text.get(r.clone()).is_some()));
+    }
+
+    #[test]
+    fn han_characters_follow_the_language_they_look_like() {
+        assert_eq!(han_variant("这是简体字"), HanVariant::Simplified);
+        assert_eq!(han_variant("們說繁體"), HanVariant::Traditional);
+        assert_eq!(han_variant("这是ひらがな"), HanVariant::Japanese);
+        assert_eq!(han_variant("한국어 这"), HanVariant::Japanese);
+        assert_eq!(han_variant("你好"), HanVariant::Unknown);
+        assert_eq!(han_variant("这們"), HanVariant::Unknown, "both at once tells nothing");
+        assert_eq!(han_variant("Hello"), HanVariant::Unknown);
+        // The two lists share no character and every character in them is Han.
+        assert!(SIMPLIFIED_ONLY.chars().all(|c| Script::of(c) == Some(Script::Han) && !TRADITIONAL_ONLY.contains(c)));
+        assert!(TRADITIONAL_ONLY.chars().all(|c| Script::of(c) == Some(Script::Han)));
+    }
+
+    #[test]
+    fn the_new_scripts_are_told_apart() {
+        for (c, s) in [
+            ('ব', Script::Bengali),
+            ('ਪ', Script::Gurmukhi),
+            ('ગ', Script::Gujarati),
+            ('త', Script::Telugu),
+            ('ಕ', Script::Kannada),
+            ('മ', Script::Malayalam),
+            ('ස', Script::Sinhala),
+            ('ខ', Script::Khmer),
+            ('ລ', Script::Lao),
+            ('မ', Script::Myanmar),
+            ('አ', Script::Ethiopic),
+            ('த', Script::Tamil),
+            ('ก', Script::Thai),
+            ('ह', Script::Devanagari),
+        ] {
+            assert_eq!(Script::of(c), Some(s), "{c}");
+        }
+        // Neighbouring blocks stay apart: Myanmar ends where Georgian begins.
+        assert_eq!(Script::of('\u{109F}'), Some(Script::Myanmar));
+        assert_eq!(Script::of('\u{10A0}'), Some(Script::Georgian));
+        assert_eq!(Script::of('a'), None);
+    }
+
+    #[test]
+    fn runs_of_a_text_one_face_shows_are_that_one_run() {
+        // The override face covers it all: one run for the whole text.
+        let inter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/Inter-Regular.ttf");
+        override_on_this_thread(Some(Face::from_file(&inter, "Inter", Source::Installed).unwrap()));
+        let runs = faces_for_runs("Mystery", 400.0, 0.0, 32, "Héllo, wörld");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, 0.."Héllo, wörld".len());
+        assert!(faces_for_runs("Mystery", 400.0, 0.0, 32, "").is_empty());
+        // What the face lacks is left out of the runs: the Han stretch gets none, and the text has no single face.
+        let text = "Hello 你好 world";
+        let runs = faces_for_runs("Mystery", 400.0, 0.0, 32, text);
+        assert_eq!(runs.iter().map(|(r, _)| &text[r.clone()]).collect::<Vec<_>>(), ["Hello ", " world"]);
+        assert!(face_for_runs("Mystery", 400.0, 0.0, 32, text).is_none());
+        // Nothing at all: no runs.
+        override_on_this_thread(None);
+        assert!(faces_for_runs("Mystery", 400.0, 0.0, 32, text).is_empty());
+        assert!(face_for_runs("Mystery", 400.0, 0.0, 32, text).is_none());
+    }
+
+    #[test]
+    fn a_face_with_fallbacks_draws_each_character_with_the_face_that_has_it() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let inter = Face::from_file(&dir.join("Inter-Regular.ttf"), "Inter", Source::Installed).unwrap().as_look_alike();
+        let Some(mono) = Face::from_file(&dir.join("JetBrainsMono-Regular.ttf"), "JetBrains Mono", Source::LookAlike) else {
+            eprintln!("skipped: the bundled JetBrains Mono is missing");
+            return;
+        };
+        // Two faces that overlap on Latin and differ elsewhere: the box-drawing block is only in the mono one.
+        let boxed = '\u{2500}';
+        assert!(!inter.covers([boxed]) && mono.covers([boxed]));
+        let both = inter.clone().with_fallbacks([mono.clone(), mono.clone(), inter.clone()]);
+        assert_eq!(both.family, "Inter, JetBrains Mono", "a repeated face is added once");
+        assert!(both.covers("Hello \u{2500}".chars()) && !both.covers("日".chars()));
+        // 'H' comes from the primary face, the box from the fallback; advances follow the owner.
+        assert_eq!(both.glyph('H'), inter.glyph('H'));
+        assert_eq!(both.glyph(boxed), mono.glyph(boxed));
+        assert_eq!(both.advance(boxed), mono.advance(boxed));
+        assert!(both.is_primary('H') && !both.is_primary(boxed));
+        assert!(both.glyph('日').is_none());
+        // Fitting: a character of the primary face follows the original's widths, the fallback's keeps its own.
+        let own = |c: char| both.advance(c).unwrap();
+        let samples: Vec<(char, f64)> = "abcdefghi ".chars().map(|c| (c, own(c) * 1.12)).collect();
+        let fitter = Fitter::new(&both, &samples);
+        assert!((fitter.advance('z').unwrap() - own('z') * 1.12).abs() < 1e-3);
+        assert!((fitter.advance(boxed).unwrap() - own(boxed)).abs() < 1e-9);
+        assert!((fitter.glyph(boxed).unwrap().advance - own(boxed)).abs() < 1e-9);
+        assert!(!both.is_metric_compatible(), "that stays the primary face's");
+        // The cap on fallbacks holds (faces that differ only by their shear count as different).
+        let many = inter.clone().with_fallbacks((0..20).map(|i| {
+            let mut f = mono.clone();
+            f.skew = f64::from(i) * 0.01;
+            f
+        }));
+        assert_eq!(many.fallbacks.len(), MAX_FALLBACKS);
+    }
+
+    // ---- script runs with the fetched fonts ----
+
+    /// The models folder, if the look-alike fonts are fetched into it.
+    fn fetched_dir() -> Option<PathBuf> {
+        let dir = look_alike_dirs().into_iter().find(|d| d.join("lookalike-notosans.ttf").is_file() && d.join("lookalike-naskharabic.ttf").is_file());
+        if dir.is_none() {
+            eprintln!("skipped: the look-alike fonts are not fetched (cargo xtask models, or set PDFCRAFT_MODELS)");
+        }
+        dir
+    }
+
+    #[test]
+    fn mixed_script_text_gets_a_face_for_each_script() {
+        if fetched_dir().is_none() {
+            return;
+        }
+        let text = "Hello مرحبا 你好 नमस्ते";
+        let runs = faces_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, text);
+        let families: Vec<&str> = runs.iter().map(|(_, f)| f.family.as_str()).collect();
+        assert_eq!(families, ["Noto Sans", "Noto Naskh Arabic", "BIZ UDPGothic", "Noto Sans Devanagari"], "{runs:?}");
+        // The ranges tile the text, and each face shows its own piece.
+        let mut at = 0;
+        for (range, face) in &runs {
+            assert_eq!(range.start, at);
+            at = range.end;
+            let piece = text.get(range.clone()).unwrap();
+            assert!(face.covers(piece.chars()), "{} lacks glyphs for {piece:?}", face.family);
+        }
+        assert_eq!(at, text.len());
+        assert_eq!(&text[runs[1].0.clone()], "مرحبا ");
+        // One face for the whole text: the Latin run's face, with the others behind it.
+        let one = face_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, text).expect("every character has a face");
+        assert!(one.covers(text.chars()));
+        assert_eq!(one.family, "Noto Sans, Noto Naskh Arabic, BIZ UDPGothic, Noto Sans Devanagari");
+        for c in text.chars().filter(|c| !c.is_whitespace()) {
+            let g = one.glyph(c).unwrap_or_else(|| panic!("no outline for {c}"));
+            assert!(!g.ops.is_empty() && g.advance >= 0.0, "{c}");
+        }
+        let primary: Vec<bool> = ['H', 'م', '你', 'न'].iter().map(|c| one.is_primary(*c)).collect();
+        assert_eq!(primary, [true, false, false, false]);
+        // The outlines are the script faces' own.
+        assert_eq!(one.glyph('م').unwrap(), runs[1].1.glyph('م').unwrap());
+        assert_eq!(one.glyph('你').unwrap(), runs[2].1.glyph('你').unwrap());
+    }
+
+    #[test]
+    fn a_text_in_one_script_keeps_the_single_face_of_the_old_path() {
+        if fetched_dir().is_none() {
+            return;
+        }
+        for (text, family) in
+            [("Hello, world", "Noto Sans"), ("مرحبا بالعالم", "Noto Naskh Arabic"), ("你好世界", "BIZ UDPGothic"), ("ਪੰਜਾਬੀ", "Noto Sans Gurmukhi")]
+        {
+            let runs = faces_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, text);
+            assert_eq!(runs.len(), 1, "{text}");
+            assert_eq!(runs[0].0, 0..text.len());
+            assert_eq!(runs[0].1.family, family, "{text}");
+            let single = face_for_descriptor("ABCDEF+Mystery", 400.0, 0.0, 32, text).unwrap();
+            assert_eq!(single.family, family);
+            assert_eq!(face_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, text).unwrap().family, family);
+        }
+        // Japanese stays in one face: kanji and kana are not split.
+        let runs = faces_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, "漢字とひらがな, カタカナ");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].1.family, "BIZ UDPGothic");
+    }
+
+    #[test]
+    fn characters_no_face_has_are_left_out_of_the_runs() {
+        if fetched_dir().is_none() {
+            return;
+        }
+        let text = "ab\u{e000}cd";
+        let runs = faces_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, text);
+        assert_eq!(runs.iter().map(|(r, _)| &text[r.clone()]).collect::<Vec<_>>(), ["ab", "cd"]);
+        assert!(face_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, text).is_none());
+        // A very long text is not cut (and does not take forever): it just gets no mixed face.
+        let long: String = "a".repeat(MAX_RUN_CHARS) + "مرحبا你好";
+        assert!(faces_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, &long).is_empty());
+    }
+
+    #[test]
+    fn simplified_only_characters_get_the_simplified_face() {
+        if fetched_dir().is_none() {
+            return;
+        }
+        let pick = |text: &str| face_for_descriptor("ABCDEF+Mystery", 400.0, 0.0, 32, text).map(|f| f.family);
+        // Characters only Simplified Chinese uses: the Japanese face lacks them, the Simplified one has them.
+        assert_eq!(pick("们这个为说话").as_deref(), Some("LXGW WenKai"));
+        assert_eq!(pick("请进过运远选").as_deref(), Some("LXGW WenKai"));
+        // Traditional ones go to the Traditional face.
+        assert_eq!(pick("們說對來觀氣").as_deref(), Some("LXGW WenKai TC"));
+        // Shared characters keep the Japanese sans face.
+        assert_eq!(pick("你好").as_deref(), Some("BIZ UDPGothic"));
+        // Simplified text with a Latin word: the Latin run keeps the document's face.
+        let text = "Hello 简体汉字";
+        let runs = faces_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, text);
+        assert_eq!(runs.iter().map(|(_, f)| f.family.as_str()).collect::<Vec<_>>(), ["Noto Sans", "LXGW WenKai"]);
+        // Bold and the Simplified face: a bold file exists.
+        let bold = face_for_descriptor("ABCDEF+Mystery-Bold", 700.0, 0.0, 32, "简体汉字").unwrap();
+        assert_eq!(bold.family, "LXGW WenKai");
+        let regular = face_for_descriptor("ABCDEF+Mystery", 400.0, 0.0, 32, "简体汉字").unwrap();
+        assert!(bold.glyph('简').unwrap().ops != regular.glyph('简').unwrap().ops);
+    }
+
+    #[test]
+    fn selawik_follows_the_weight_and_is_exact_only_where_it_matches_segoe_ui() {
+        let Some(_) = look_alike_dirs().into_iter().find(|d| d.join("lookalike-selawik-regular.ttf").is_file()) else {
+            eprintln!("skipped: the look-alike fonts are not fetched");
+            return;
+        };
+        let a = alike_by_stem("lookalike-selawik").unwrap();
+        let open = |weight: f32, italic: bool| open_alike(a, Want { bold: weight >= 650.0, italic, weight }, true).unwrap();
+        let outlines: Vec<_> = [300.0, 400.0, 600.0, 700.0].iter().map(|w| open(*w, false).glyph('a').unwrap().ops).collect();
+        for i in 0..outlines.len() {
+            for j in i + 1..outlines.len() {
+                assert!(outlines[i] != outlines[j], "weights {i} and {j} draw the same 'a'");
+            }
+        }
+        // Semilight (350) is closer to regular; 551 to 650 is semibold; 651 and up is bold.
+        assert_eq!(open(350.0, false).glyph('a'), open(400.0, false).glyph('a'));
+        assert_eq!(open(349.0, false).glyph('a'), open(300.0, false).glyph('a'));
+        assert_eq!(open(650.0, false).glyph('a'), open(600.0, false).glyph('a'));
+        assert_eq!(open(651.0, false).glyph('a'), open(700.0, false).glyph('a'));
+        assert!(open(400.0, false).is_metric_compatible() && open(300.0, false).is_metric_compatible() && open(700.0, false).is_metric_compatible());
+        assert!(!open(600.0, false).is_metric_compatible(), "no Segoe UI Semibold advances to rely on");
+        assert!(!open(400.0, true).is_metric_compatible(), "a sheared italic is not Segoe UI Italic");
+        let slanted = open(400.0, true).glyph('l').unwrap();
+        assert!(slanted.bbox[2] > open(400.0, false).glyph('l').unwrap().bbox[2] + 100.0);
+    }
+
+    #[test]
+    fn dejavu_covers_what_the_name_table_sends_to_it() {
+        let Some(_) = look_alike_dirs().into_iter().find(|d| d.join("lookalike-dejavusans-regular.ttf").is_file()) else {
+            eprintln!("skipped: the look-alike fonts are not fetched");
+            return;
+        };
+        for base in ["Verdana", "Tahoma-Bold", "DejaVuSansMono", "BitstreamVeraSerif-Roman"] {
+            let (a, exact) = alike_for_name(base).unwrap();
+            let face = open_alike(a, Want { bold: base.contains("Bold"), italic: false, weight: 400.0 }, exact).unwrap();
+            assert!(face.covers("Hello, Привет, Ωmega, éüñ".chars()), "{base} {}", face.family);
+        }
+        // Real italic and bold files, not sheared or synthesised.
+        let a = alike_by_stem("lookalike-dejavusans").unwrap();
+        let italic = open_alike(a, Want { bold: false, italic: true, weight: 400.0 }, true).unwrap();
+        assert!(italic.is_metric_compatible(), "DejaVu has an oblique file");
+        let upright = open_alike(a, Want { bold: false, italic: false, weight: 400.0 }, true).unwrap();
+        assert!(italic.glyph('l').unwrap().bbox[2] > upright.glyph('l').unwrap().bbox[2]);
+    }
+
     // ---- the fetched look-alike files ----
 
     /// The `file = "lookalike-…"` names of ATTRIBUTION.toml.
@@ -1385,6 +2078,7 @@ mod tests {
             Kind::Static2 => ["regular", "bold"].iter().map(|x| format!("{s}-{x}.ttf")).collect(),
             Kind::VarPair => vec![format!("{s}.ttf"), format!("{s}-italic.ttf")],
             Kind::VarUpright => vec![format!("{s}.ttf")],
+            Kind::Weights => ["light", "regular", "semibold", "bold"].iter().map(|x| format!("{s}-{x}.ttf")).collect(),
         }
     }
 
@@ -1420,6 +2114,18 @@ mod tests {
             "lookalike-nanumgothic" => "안녕하세요 Hello",
             "lookalike-bizudpgothic" => "こんにちは 漢字 Hello",
             "lookalike-lxgwwenkai" => "你好世界 漢字 Hello",
+            "lookalike-lxgwwenkaigb" => "你好世界 简体汉字 们这个为说话 Hello",
+            "lookalike-sansbengali" => "বাংলা ভাষা",
+            "lookalike-sansgujarati" => "ગુજરાતી ભાષા",
+            "lookalike-sansgurmukhi" => "ਪੰਜਾਬੀ ਭਾਸ਼ਾ",
+            "lookalike-sanstelugu" => "తెలుగు భాష",
+            "lookalike-sanskannada" => "ಕನ್ನಡ ಭಾಷೆ",
+            "lookalike-sansmalayalam" => "മലയാളം ഭാഷ",
+            "lookalike-sanssinhala" => "සිංහල භාෂාව",
+            "lookalike-sanskhmer" => "ភាសាខ្មែរ",
+            "lookalike-sanslao" => "ພາສາລາວ",
+            "lookalike-sansmyanmar" => "မြန်မာဘာသာ",
+            "lookalike-sansethiopic" => "አማርኛ ቋንቋ",
             "lookalike-notosans" | "lookalike-notoserif" | "lookalike-opensans" => "Hello, Привет, Ωmega, Zażółć, éüñ, Việt 0123",
             _ => "The quick brown fox jumps over the lazy dog, éüñ 0123456789",
         }
@@ -1481,7 +2187,7 @@ mod tests {
         assert_eq!(pick("ABCDEF+Mystery", 32 | 2, "Hello é").as_deref(), Some("Noto Serif"));
         assert_eq!(pick("ABCDEF+Mystery", 32, "Hello é").as_deref(), Some("Noto Sans"));
         assert_eq!(pick("ABCDEF+Mystery", 32 | 1, "Hello é").as_deref(), Some("Cousine"));
-        assert_eq!(pick("Verdana", 32, "Hello é").as_deref(), Some("Noto Sans"));
+        assert_eq!(pick("Verdana", 32, "Hello é").as_deref(), Some("DejaVu Sans"));
         // Carlito has Greek and Cyrillic too.
         assert_eq!(pick("Calibri", 32, "Привет Ωmega").as_deref(), Some("Carlito"));
         assert_eq!(pick("Mystery", 32, "مرحبا").as_deref(), Some("Noto Naskh Arabic"));

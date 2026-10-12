@@ -1502,10 +1502,8 @@ pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) ->
         None => {
             let own_cap = fonts_res.get(target.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).and_then(|d| cap_height(doc, &d));
             let mut fallback_size = size;
-            let face = match &font {
-                Some(m) => pdfcraft_fonts::faces::face_for_descriptor(&target.base_font, m.weight, m.italic_angle, m.flags, &fallback_for),
-                None => pdfcraft_fonts::faces::face_covering(&target.base_font, target.bold, target.italic, &fallback_for),
-            };
+            // One face for a text in one script; a face per script, combined, for a mixed one.
+            let face = crate::fallback::face_for(&target.base_font, font.as_ref(), target.bold, target.italic, &fallback_for);
             let fallback_width: Measure;
             let (fallback_name, encode): (String, Encoder) = if let Some(face) = face {
                 // The document's own typeface (installed) or its look-alike draws what's missing.
