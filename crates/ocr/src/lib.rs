@@ -16,6 +16,7 @@
 
 mod det;
 mod image;
+mod prep;
 mod rec;
 
 use std::collections::HashMap;
@@ -29,6 +30,13 @@ pub use pdfcraft_fonts::helvetica_width;
 pub const DETECTION_MODEL: &str = "ppocr-det.onnx";
 pub const RECOGNITION_MODEL: &str = "ppocr-rec.onnx";
 pub const RECOGNITION_DICT: &str = "ppocr-rec.yml";
+/// The larger models of the accurate setting ([`Options::accurate`]), either or both installed.
+pub const ACCURATE_DETECTION_MODEL: &str = "ppocr-det-medium.onnx";
+pub const ACCURATE_RECOGNITION_MODEL: &str = "ppocr-rec-medium.onnx";
+pub const ACCURATE_RECOGNITION_DICT: &str = "ppocr-rec-medium.yml";
+
+/// The language code that has recognition tell the script from the page itself.
+pub const AUTO: &str = "auto";
 
 /// The writing systems the recognition models read, one model each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -87,9 +95,11 @@ impl Script {
 }
 
 /// The document languages recognition reads (ISO 639-1, or BCP 47 where a script or region
-/// matters), with their English names: English (the default) first, then alphabetically.
+/// matters), with their English names: English (the default) first, then [`AUTO`], then
+/// alphabetically.
 pub const LANGUAGES: &[(&str, &str)] = &[
     ("en", "English"),
+    (AUTO, "Detect automatically"),
     ("af", "Afrikaans"),
     ("sq", "Albanian"),
     ("ar", "Arabic"),
@@ -157,9 +167,12 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("cy", "Welsh"),
 ];
 
-/// The model that reads `language` (a code from [`LANGUAGES`]).
+/// The model that reads `language` (a code from [`LANGUAGES`]). [`AUTO`] needs only the main model
+/// installed (it tries the packs that are), so it maps to [`Script::Main`] here; recognition
+/// picks the script from the page.
 pub fn script(language: &str) -> Option<Script> {
     Some(match language {
+        AUTO => Script::Main,
         "ko" => Script::Korean,
         "ru" | "uk" | "be" => Script::EastSlavic,
         "bg" | "sr" | "mk" | "kk" | "ky" | "mn" | "tg" => Script::Cyrillic,
@@ -172,6 +185,12 @@ pub fn script(language: &str) -> Option<Script> {
         l if LANGUAGES.iter().any(|x| x.0 == l) => Script::Main,
         _ => return None,
     })
+}
+
+/// The language code that stands for `script`'s model: the first language it reads (English for
+/// the main model).
+pub fn language_for(script: Script) -> &'static str {
+    LANGUAGES.iter().find(|(c, _)| *c != AUTO && self::script(c) == Some(script)).map_or("en", |l| l.0)
 }
 
 /// The English name of `language`.
@@ -188,6 +207,9 @@ pub enum OcrError {
     /// A script pack that isn't installed.
     #[error("the text recognition model for {0} is not installed (reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds it)")]
     NoLanguageModel(String),
+    /// The accurate setting without its models.
+    #[error("the accurate text recognition models are not installed (reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them)")]
+    NoAccurateModels,
     #[error("text recognition doesn't read {0:?}")]
     UnknownLanguage(String),
     #[error("loading {0}: {1}")]
@@ -219,6 +241,14 @@ impl Models {
         let onnx = self.dir.join(format!("{}.onnx", script.stem()));
         let yml = self.dir.join(format!("{}.yml", script.stem()));
         (onnx.is_file() && yml.is_file()).then_some((onnx, yml))
+    }
+
+    /// The accurate setting's models that are installed: detection, and recognition with its
+    /// character list.
+    pub fn accurate(&self) -> (Option<PathBuf>, Option<(PathBuf, PathBuf)>) {
+        let det = self.dir.join(ACCURATE_DETECTION_MODEL);
+        let (onnx, yml) = (self.dir.join(ACCURATE_RECOGNITION_MODEL), self.dir.join(ACCURATE_RECOGNITION_DICT));
+        (det.is_file().then_some(det), (onnx.is_file() && yml.is_file()).then_some((onnx, yml)))
     }
 
     /// The languages whose recognition model is installed.
@@ -256,12 +286,17 @@ impl Models {
     }
 }
 
-/// A recognised word: its text and its box in image pixels `[left, top, right, bottom]`.
+/// A recognised word: its text, its box in image pixels `[left, top, right, bottom]`, and how sure
+/// the model was of it (the mean probability of its characters, 0 to 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Word {
     pub text: String,
     pub rect: [f32; 4],
+    pub confidence: f32,
 }
+
+/// Words read with less confidence than this are worth a second look (Acrobat's "suspects").
+pub const LOW_CONFIDENCE: f32 = 0.8;
 
 /// A recognised line of words, in reading order.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -338,30 +373,143 @@ fn reading_order(mut lines: Vec<Line>, rtl: bool) -> Vec<Line> {
         .collect()
 }
 
-/// A loaded recogniser. Loading takes a moment; keep one and reuse it. Script packs load the
-/// first time a document in their language is read.
+/// How a scan is cleaned up before it is read. Each step looks at the page first and leaves it
+/// alone when it isn't needed, so a clean page reads the same with or without them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preprocess {
+    /// Even out uneven lighting, shadows, yellowed or tinted paper.
+    pub flatten: bool,
+    /// Remove what shows through from the back of the sheet.
+    pub remove_bleed: bool,
+    /// Remove salt-and-pepper speckles, when the page is speckled.
+    pub despeckle: bool,
+    /// Straighten a crooked page before reading it.
+    pub deskew: bool,
+    /// Look for lines in small print at twice the size.
+    pub upscale: bool,
+}
+
+impl Default for Preprocess {
+    fn default() -> Self {
+        Preprocess { flatten: true, remove_bleed: true, despeckle: true, deskew: true, upscale: true }
+    }
+}
+
+impl Preprocess {
+    /// Every step off: the page is read exactly as given.
+    pub const NONE: Preprocess = Preprocess { flatten: false, remove_bleed: false, despeckle: false, deskew: false, upscale: false };
+}
+
+/// How recognition reads a page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    /// A code from [`LANGUAGES`], or [`AUTO`].
+    pub language: String,
+    pub preprocess: Preprocess,
+    /// For languages read by a script pack: let the main model re-read the lines with digits or
+    /// Latin words in them (and lines the pack is unsure of), and keep the better reading.
+    pub second_opinion: bool,
+    /// Read with the larger, slower models ([`Models::accurate`]); an error when they aren't
+    /// installed.
+    pub accurate: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { language: "en".into(), preprocess: Preprocess::default(), second_opinion: true, accurate: false }
+    }
+}
+
+impl Options {
+    pub fn language(language: &str) -> Options {
+        Options { language: language.into(), ..Default::default() }
+    }
+}
+
+/// What recognition found on a page.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Page {
+    /// In reading order.
+    pub lines: Vec<Line>,
+    /// The model that read it (for [`AUTO`], the one detected).
+    pub script: Option<Script>,
+    /// How crooked the page was, in degrees (lines running down to the right are positive).
+    pub skew: f32,
+}
+
+impl Page {
+    pub fn words(&self) -> impl Iterator<Item = &Word> {
+        self.lines.iter().flat_map(|l| &l.words)
+    }
+
+    /// The mean confidence of its words (0 when there are none).
+    pub fn confidence(&self) -> f32 {
+        let (n, sum) = self.words().fold((0usize, 0f32), |(n, s), w| (n + 1, s + w.confidence));
+        if n == 0 { 0.0 } else { sum / n as f32 }
+    }
+
+    /// How many words were read with less than [`LOW_CONFIDENCE`].
+    pub fn low_confidence_words(&self) -> usize {
+        self.words().filter(|w| w.confidence < LOW_CONFIDENCE).count()
+    }
+}
+
+/// A loaded recogniser. Loading takes a moment; keep one and reuse it. Script packs and the
+/// accurate models load the first time they are needed.
 pub struct Ocr {
     models: Models,
     detector: det::Detector,
     main: Arc<rec::Recognizer>,
     packs: Mutex<HashMap<Script, Arc<rec::Recognizer>>>,
+    accurate: Mutex<Option<Arc<Accurate>>>,
+}
+
+/// The larger models, those of them that are installed.
+struct Accurate {
+    detector: Option<det::Detector>,
+    main: Option<Arc<rec::Recognizer>>,
 }
 
 fn load_model(p: &Path) -> Result<rten::Model, OcrError> {
     rten::Model::load_file(p).map_err(|e| OcrError::Load(p.display().to_string(), e.to_string()))
 }
 
-fn load_recognizer(onnx: &Path, yml: &Path, script: Script) -> Result<rec::Recognizer, OcrError> {
+fn load_recognizer(onnx: &Path, yml: &Path) -> Result<rec::Recognizer, OcrError> {
     let text = std::fs::read_to_string(yml).map_err(|e| OcrError::Load(yml.display().to_string(), e.to_string()))?;
     let dict = rec::parse_dict(&text).map_err(|e| OcrError::Load(yml.display().to_string(), e))?;
-    Ok(rec::Recognizer::new(load_model(onnx)?, dict, script.rtl()))
+    Ok(rec::Recognizer::new(load_model(onnx)?, dict))
 }
+
+/// The median height of line boxes (0 for none).
+fn median_height(boxes: &[rten_imageproc::RotatedRect]) -> f32 {
+    let mut h: Vec<f32> = boxes.iter().map(|b| b.width().min(b.height())).filter(|h| h.is_finite()).collect();
+    h.sort_by(f32::total_cmp);
+    h.get(h.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// Lines whose boxes are shorter than this (pixels) are looked for again at twice the size.
+const SMALL_PRINT: f32 = 16.0;
+/// Lines [`AUTO`] reads with every model to tell which script a page is in.
+const AUTO_SAMPLE: usize = 10;
+/// The script packs [`AUTO`] tries, in order: on a tie the earlier wins, so Russian, Ukrainian
+/// and Belarusian come before the other Cyrillic alphabets.
+const AUTO_ORDER: [Script; 9] = [
+    Script::EastSlavic,
+    Script::Cyrillic,
+    Script::Korean,
+    Script::Arabic,
+    Script::Devanagari,
+    Script::Thai,
+    Script::Tamil,
+    Script::Telugu,
+    Script::Greek,
+];
 
 impl Ocr {
     pub fn load(models: &Models) -> Result<Ocr, OcrError> {
         let detector = det::Detector::new(load_model(&models.detection)?);
-        let main = load_recognizer(&models.recognition, &models.dir.join(RECOGNITION_DICT), Script::Main)?;
-        Ok(Ocr { models: models.clone(), detector, main: Arc::new(main), packs: Mutex::new(HashMap::new()) })
+        let main = load_recognizer(&models.recognition, &models.dir.join(RECOGNITION_DICT))?;
+        Ok(Ocr { models: models.clone(), detector, main: Arc::new(main), packs: Mutex::new(HashMap::new()), accurate: Mutex::new(None) })
     }
 
     /// Load the models found by [`Models::find`].
@@ -383,9 +531,25 @@ impl Ocr {
         }
         let name = LANGUAGES.iter().find(|(c, _)| self::script(c) == Some(script)).map_or("this language", |l| l.1);
         let (onnx, yml) = self.models.recognizer(script).ok_or_else(|| OcrError::NoLanguageModel(name.to_string()))?;
-        let r = Arc::new(load_recognizer(&onnx, &yml, script)?);
+        let r = Arc::new(load_recognizer(&onnx, &yml)?);
         packs.insert(script, r.clone());
         Ok(r)
+    }
+
+    fn accurate(&self) -> Result<Arc<Accurate>, OcrError> {
+        let mut slot = self.accurate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = slot.as_ref() {
+            return Ok(a.clone());
+        }
+        let (det, rec) = self.models.accurate();
+        if det.is_none() && rec.is_none() {
+            return Err(OcrError::NoAccurateModels);
+        }
+        let detector = det.map(|p| load_model(&p).map(det::Detector::new)).transpose()?;
+        let main = rec.map(|(onnx, yml)| load_recognizer(&onnx, &yml).map(Arc::new)).transpose()?;
+        let a = Arc::new(Accurate { detector, main });
+        *slot = Some(a.clone());
+        Ok(a)
     }
 
     /// Recognise the text in an RGBA (or RGB, or grey) image, `width` × `height` pixels, as
@@ -394,16 +558,141 @@ impl Ocr {
         self.recognize_language(pixels, width, height, "en")
     }
 
-    /// Recognise the text in an image whose text is in `language` (a code from [`LANGUAGES`]).
+    /// Recognise the text in an image whose text is in `language` (a code from [`LANGUAGES`], or
+    /// [`AUTO`]), with the default [`Options`].
     pub fn recognize_language(&self, pixels: &[u8], width: u32, height: u32, language: &str) -> Result<Vec<Line>, OcrError> {
-        let script = script(language).ok_or_else(|| OcrError::UnknownLanguage(language.into()))?;
-        let recognizer = self.recognizer(script)?;
-        let img = image::Rgb::new(pixels, width, height).ok_or(OcrError::EmptyImage)?;
-        let boxes = self.detector.detect(&img).map_err(OcrError::Recognize)?;
-        let read = recognizer.recognize(&img, &boxes).map_err(OcrError::Recognize)?;
-        let lines = read.into_iter().flatten().map(|words| Line { words }).collect();
-        Ok(reading_order(lines, script.rtl()))
+        Ok(self.recognize_page(pixels, width, height, &Options::language(language))?.lines)
     }
+
+    /// Recognise the text in an image as `options` say.
+    pub fn recognize_page(&self, pixels: &[u8], width: u32, height: u32, options: &Options) -> Result<Page, OcrError> {
+        let auto = options.language == AUTO;
+        let chosen = if auto { None } else { Some(script(&options.language).ok_or_else(|| OcrError::UnknownLanguage(options.language.clone()))?) };
+        let accurate = if options.accurate { Some(self.accurate()?) } else { None };
+        let detector = accurate.as_ref().and_then(|a| a.detector.as_ref()).unwrap_or(&self.detector);
+        let main = accurate.as_ref().and_then(|a| a.main.clone()).unwrap_or_else(|| self.main.clone());
+        let original = image::Rgb::new(pixels, width, height).ok_or(OcrError::EmptyImage)?;
+        let (img, rotation, skew) = cleaned(&original, &options.preprocess);
+        let img = img.as_ref().unwrap_or(&original);
+        let mut boxes = detector.detect(img, 1.0).map_err(OcrError::Recognize)?;
+        if options.preprocess.upscale && !boxes.is_empty() && median_height(&boxes) < SMALL_PRINT {
+            boxes = detector.detect(img, 2.0).map_err(OcrError::Recognize)?;
+        }
+        let crops: Vec<rec::Crop> = boxes.iter().map(rec::Crop::new).collect();
+        let script = match chosen {
+            Some(s) => s,
+            None => self.detect_script(img, &crops, &main)?,
+        };
+        let recognizer = if script == Script::Main { main.clone() } else { self.recognizer(script)? };
+        let mut reads: Vec<rec::Settled> = recognizer.read(img, &crops).map_err(OcrError::Recognize)?.into_iter().map(rec::Settled::Script).collect();
+        if script != Script::Main && options.second_opinion {
+            // The parts of lines worth a second look, each read by the main model on its own
+            // (a whole line of another script makes it read nothing at all).
+            let mut parts: Vec<(usize, (f32, f32))> = Vec::new();
+            for (i, r) in reads.iter().enumerate() {
+                if let rec::Settled::Script(l) = r {
+                    parts.extend(rec::second_look(l).into_iter().map(|span| (i, span)));
+                }
+            }
+            let sub: Vec<rec::Crop> = parts.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
+            let seconds = main.read(img, &sub).map_err(OcrError::Recognize)?;
+            let mut by_line: HashMap<usize, Vec<rec::Part>> = HashMap::new();
+            for ((i, span), read) in parts.into_iter().zip(seconds) {
+                by_line.entry(i).or_default().push((span, read));
+            }
+            for (i, line_parts) in by_line {
+                if let Some(slot) = reads.get_mut(i) {
+                    let settled = match &*slot {
+                        rec::Settled::Script(first) => rec::settle(first, &rec::join_parts(&line_parts)),
+                        other => other.clone(),
+                    };
+                    *slot = settled;
+                }
+            }
+        }
+        let lines = reads
+            .iter()
+            .zip(&crops)
+            .filter_map(|(r, crop)| {
+                let (line, rtl) = match r {
+                    rec::Settled::Script(l) => (l, script.rtl()),
+                    rec::Settled::Main(l) => (l, false),
+                };
+                rec::kept(line).then(|| Line { words: rec::words(&line.glyphs, crop, rtl) })
+            })
+            .collect();
+        // Ordered on the straightened page, then placed back on the original.
+        let mut lines = reading_order(lines, script.rtl());
+        if let Some(rot) = rotation {
+            for w in lines.iter_mut().flat_map(|l| &mut l.words) {
+                w.rect = rot.source_rect(w.rect);
+            }
+        }
+        Ok(Page { lines, script: Some(script), skew })
+    }
+
+    /// The script of a page, from a sample of its lines read with the main model and every
+    /// installed script pack: the reading with the highest mean confidence wins. A pack that reads
+    /// the lines mostly as Latin letters stands down (the main model reads Latin best).
+    fn detect_script(&self, img: &image::Rgb, crops: &[rec::Crop], main: &Arc<rec::Recognizer>) -> Result<Script, OcrError> {
+        let mut order: Vec<usize> = (0..crops.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(crops.get(i).map_or(0, |c| c.width)));
+        let sample: Vec<rec::Crop> = order.iter().take(AUTO_SAMPLE).filter_map(|&i| crops.get(i).copied()).collect();
+        if sample.is_empty() {
+            return Ok(Script::Main);
+        }
+        let score = |r: &rec::Recognizer| -> Result<(f32, f32), OcrError> {
+            let lines = r.read(img, &sample).map_err(OcrError::Recognize)?;
+            let glyphs: Vec<&rec::Glyph> = lines.iter().flat_map(|l| &l.glyphs).filter(|g| !g.text.trim().is_empty()).collect();
+            if glyphs.is_empty() {
+                return Ok((0.0, 0.0));
+            }
+            let conf = glyphs.iter().map(|g| g.prob).sum::<f32>() / glyphs.len() as f32;
+            let ascii = glyphs.iter().filter(|g| g.text.is_ascii()).count() as f32 / glyphs.len() as f32;
+            Ok((conf, ascii))
+        };
+        let (mut best, mut best_conf) = (Script::Main, score(main)?.0);
+        for s in AUTO_ORDER.into_iter().filter(|s| self.models.recognizer(*s).is_some()) {
+            let (conf, ascii) = score(&*self.recognizer(s)?)?;
+            // Main wins ties: a pack must be clearly surer.
+            if ascii < 0.5 && conf > best_conf + 0.02 {
+                (best, best_conf) = (s, conf);
+            }
+        }
+        Ok(best)
+    }
+}
+
+/// The page cleaned up as `p` says: a grey copy (or `None` when no step applies or the page is
+/// too large to copy), the turn applied to straighten it, and its skew in degrees.
+fn cleaned(img: &image::Rgb, p: &Preprocess) -> (Option<image::Rgb>, Option<prep::Rotation>, f32) {
+    if *p == Preprocess::NONE {
+        return (None, None, 0.0);
+    }
+    let Some(mut g) = prep::Grey::from_rgb(img) else { return (None, None, 0.0) };
+    if p.flatten {
+        prep::flatten(&mut g);
+    }
+    // Speckles first: they would pass for the page's darkest ink.
+    if p.despeckle && prep::noise_level(&g) > prep::SPECKLED {
+        prep::despeckle(&mut g);
+    }
+    if p.remove_bleed {
+        prep::remove_faint(&mut g);
+    }
+    let mut rotation = None;
+    let mut skew = 0.0;
+    if p.deskew {
+        skew = prep::skew_angle(&g);
+        if skew != 0.0
+            && let Some((turned, rot)) = prep::rotate(&g, skew)
+        {
+            g = turned;
+            rotation = Some(rot);
+        }
+    }
+    let (w, h) = (g.w, g.h);
+    (image::Rgb::grey(g.px, w, h), rotation, skew)
 }
 
 /// A word placed on a page, in PDF user space: the bottom-left corner of its box, and the
@@ -621,7 +910,7 @@ mod tests {
     fn places_words_through_the_mapping() {
         // 2 pixels per point, page 612 × 792, y flipped.
         let to_user = |x: f32, y: f32| [x as f64 / 2.0, 792.0 - y as f64 / 2.0];
-        let w = PlacedWord::place(&Word { text: "Hello".into(), rect: [100.0, 200.0, 300.0, 240.0] }, to_user);
+        let w = PlacedWord::place(&Word { text: "Hello".into(), rect: [100.0, 200.0, 300.0, 240.0], confidence: 1.0 }, to_user);
         assert_eq!(w.origin, [50.0, 672.0]);
         assert_eq!(w.across, [100.0, 0.0]);
         assert_eq!(w.up, [0.0, 20.0]);
@@ -699,7 +988,7 @@ mod tests {
     fn rotated_pages_keep_the_reading_direction() {
         // A page turned 90°: image x runs up the page.
         let to_user = |x: f32, y: f32| [y as f64, x as f64];
-        let w = PlacedWord::place(&Word { text: "Up".into(), rect: [0.0, 0.0, 50.0, 10.0] }, to_user);
+        let w = PlacedWord::place(&Word { text: "Up".into(), rect: [0.0, 0.0, 50.0, 10.0], confidence: 1.0 }, to_user);
         assert_eq!(w.across, [0.0, 50.0]);
         assert_eq!(w.up, [-10.0, 0.0]);
     }
@@ -714,7 +1003,18 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), LANGUAGES.len());
         assert_eq!(LANGUAGES[0].0, "en", "the default comes first");
-        assert!(LANGUAGES[1..].windows(2).all(|w| w[0].1 < w[1].1), "then alphabetical by name");
+        assert_eq!(LANGUAGES[1].0, AUTO, "then automatic detection");
+        assert!(LANGUAGES[2..].windows(2).all(|w| w[0].1 < w[1].1), "then alphabetical by name");
+        assert_eq!(script(AUTO), Some(Script::Main));
+        for s in Script::ALL {
+            assert_eq!(script(language_for(s)), Some(s), "{s:?}");
+        }
+        assert_eq!(language_for(Script::Main), "en");
+        assert_eq!(language_for(Script::Arabic), "ar");
+        // Automatic detection tries every pack.
+        for s in Script::ALL.into_iter().filter(|s| *s != Script::Main) {
+            assert!(AUTO_ORDER.contains(&s), "{s:?}");
+        }
         assert_eq!(script("en"), Some(Script::Main));
         assert_eq!(script("ja"), Some(Script::Main));
         assert_eq!(script("uk"), Some(Script::EastSlavic));
@@ -728,7 +1028,7 @@ mod tests {
     }
 
     fn line(words: &[(&str, [f32; 4])]) -> Line {
-        Line { words: words.iter().map(|(t, r)| Word { text: (*t).into(), rect: *r }).collect() }
+        Line { words: words.iter().map(|(t, r)| Word { text: (*t).into(), rect: *r, confidence: 1.0 }).collect() }
     }
 
     #[test]
@@ -750,7 +1050,7 @@ mod tests {
                     .map(|i| {
                         let x = x0 + i as f32 * 300.0;
                         let y = y0 + x * 0.1;
-                        Word { text: format!("w{y0}-{i}"), rect: [x, y, x + 250.0, y + 30.0] }
+                        Word { text: format!("w{y0}-{i}"), rect: [x, y, x + 250.0, y + 30.0], confidence: 1.0 }
                     })
                     .collect(),
             }
@@ -822,6 +1122,39 @@ mod tests {
         assert!(text.find("HELL").is_some_and(|h| text.find("WOR").is_some_and(|w| h < w)), "{text:?}");
         let word = lines.iter().flat_map(|l| &l.words).find(|w| w.text.contains("HELL")).unwrap();
         assert!(word.rect[0] >= 10.0 && word.rect[0] < 60.0, "{word:?}");
+    }
+
+    /// Automatic detection picks the main model for Latin text, and every word carries a
+    /// confidence; a crooked copy reads the same.
+    #[test]
+    fn detects_the_script_and_reports_confidence() {
+        let Some(ocr) = installed() else { return };
+        let (w, h, px) = test_image::hello();
+        let page = ocr.recognize_page(&px, w, h, &Options::language(AUTO)).unwrap();
+        assert_eq!(page.script, Some(Script::Main));
+        let text = page.lines.iter().map(Line::text).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("HELL"), "{text:?}");
+        assert!(page.confidence() > 0.5 && page.confidence() <= 1.0, "{}", page.confidence());
+        assert!(page.words().all(|w| (0.0..=1.0).contains(&w.confidence)));
+        assert!(page.low_confidence_words() <= page.words().count());
+        // Accurate models that aren't installed are an error, not a silent fallback.
+        if ocr.models().accurate() == (None, None) {
+            let r = ocr.recognize_page(&px, w, h, &Options { accurate: true, ..Options::default() });
+            assert!(matches!(r, Err(OcrError::NoAccurateModels)), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn odd_image_shapes_never_panic() {
+        let Some(ocr) = installed() else { return };
+        for (w, h) in [(1u32, 1u32), (1, 3000), (3000, 1), (2, 2), (64, 7)] {
+            let px = vec![0u8; (w * h) as usize];
+            for language in ["en", AUTO, "ar"] {
+                let _ = ocr.recognize_page(&px, w, h, &Options::language(language));
+            }
+            let noisy: Vec<u8> = (0..w * h * 3).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+            let _ = ocr.recognize_page(&noisy, w, h, &Options::language("en"));
+        }
     }
 
     #[test]

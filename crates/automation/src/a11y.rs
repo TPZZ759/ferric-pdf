@@ -156,6 +156,16 @@ impl Automation {
         if let Some(s) = a.opt_bool("skip_text_pages")? {
             settings.skip_text_pages = s;
         }
+        if let Some(accurate) = a.opt_bool("accurate")? {
+            // The accurate models that aren't installed fail here, not once per page.
+            if accurate
+                && let Some(m) = pdfcraft_engine::ocr::Models::find()
+                && m.accurate() == (None, None)
+            {
+                return Err(failed(pdfcraft_engine::ocr::OcrError::NoAccurateModels.to_string()));
+            }
+            settings.accurate = accurate;
+        }
         Ok(settings)
     }
 
@@ -199,7 +209,19 @@ impl Automation {
             .iter()
             .map(|p| match &p.skipped {
                 Some(why) => json!({ "page": p.page + 1, "skipped": why }),
-                None => json!({ "page": p.page + 1, "words": p.words.len(), "text": p.text() }),
+                None => {
+                    let mut v = json!({
+                        "page": p.page + 1,
+                        "words": p.words.len(),
+                        "text": p.text(),
+                        "confidence": (f64::from(p.confidence) * 1000.0).round() / 1000.0,
+                        "low_confidence_words": p.low_confidence_words,
+                    });
+                    if let Some(s) = p.script {
+                        v["language"] = json!(pdfcraft_engine::ocr::language_for(s));
+                    }
+                    v
+                }
             })
             .collect();
         Ok(json!({ "words": found.iter().map(|p| p.words.len()).sum::<usize>(), "pages": list }))
@@ -210,7 +232,8 @@ impl Automation {
         let dirs: Vec<String> = ocr::Models::search_dirs().iter().map(|d| d.to_string_lossy().into_owned()).collect();
         let installed = ocr::Models::find().map(|m| m.languages()).unwrap_or_default();
         let langs: Vec<Value> = ocr::LANGUAGES.iter().map(|(c, n)| json!({ "code": c, "name": n, "installed": installed.contains(c) })).collect();
-        Ok(json!({ "available": ocr::available(), "search_dirs": dirs, "languages": langs }))
+        let accurate = ocr::Models::find().is_some_and(|m| m.accurate() != (None, None));
+        Ok(json!({ "available": ocr::available(), "accurate_available": accurate, "search_dirs": dirs, "languages": langs }))
     }
 }
 

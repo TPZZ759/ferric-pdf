@@ -2955,9 +2955,22 @@ fn ocr_tools_make_a_scan_searchable() {
     ok(&mut a, "doc_export_images", json!({ "doc": text, "folder": "scan", "dpi": 150, "pages": [1] }));
     let png = std::fs::read_dir(dir.join("scan")).unwrap().next().unwrap().unwrap().path();
     let scan = ok(&mut a, "doc_create", json!({ "from": "images", "paths": [png.to_string_lossy()] }))["doc"].as_u64().unwrap();
-    let r = ok(&mut a, "ocr_recognize", json!({ "doc": scan }));
+    // Automatic language detection is offered and needs only the main model.
+    let auto_lang = status["languages"].as_array().unwrap().iter().find(|l| l["code"] == "auto").cloned().unwrap();
+    assert_eq!(auto_lang["installed"], true, "{auto_lang}");
+    assert!(status["accurate_available"].is_boolean(), "{status}");
+    if status["accurate_available"] != true {
+        let r = a.call("ocr_recognize", &json!({ "doc": scan, "accurate": true }));
+        assert!(matches!(&r, Err(ToolError::Failed(m)) if m.contains("accurate")), "{r:?}");
+    }
+    let r = ok(&mut a, "ocr_recognize", json!({ "doc": scan, "language": "auto" }));
     assert!(r["pages"][0]["text"].as_str().unwrap().to_lowercase().contains("searchable"), "{r}");
     assert!(r["words"].as_u64().unwrap() >= 4);
+    // Each page reports how sure recognition was, and the language it was read as.
+    let confidence = r["pages"][0]["confidence"].as_f64().unwrap();
+    assert!(confidence > 0.8 && confidence <= 1.0, "{r}");
+    assert!(r["pages"][0]["low_confidence_words"].as_u64().is_some(), "{r}");
+    assert_eq!(r["pages"][0]["language"], "en", "{r}");
     let again = ok(&mut a, "ocr_recognize", json!({ "doc": scan, "pages": [1] }));
     assert!(again["pages"][0]["skipped"].is_string(), "{again}");
     assert!(matches!(a.call("ocr_recognize", &json!({ "doc": scan, "language": "xx" })), Err(ToolError::InvalidArgs(_))));

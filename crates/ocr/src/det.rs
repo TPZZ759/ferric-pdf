@@ -53,8 +53,11 @@ impl Detector {
     }
 
     /// The text lines in `img`, as boxes in its pixels with their up axis pointing up the image.
-    pub fn detect(&self, img: &Rgb) -> Result<Vec<RotatedRect>, String> {
-        let (w, h) = input_size(img.width(), img.height());
+    /// `scale` enlarges the image the model sees (small print reads better at 2), within the
+    /// model's size limits.
+    pub fn detect(&self, img: &Rgb, scale: f32) -> Result<Vec<RotatedRect>, String> {
+        let k = if scale.is_finite() { scale.clamp(0.25, 4.0) } else { 1.0 };
+        let (w, h) = input_size((img.width() as f32 * k) as usize, (img.height() as f32 * k) as usize);
         let mut data = vec![0f32; 3usize.saturating_mul(w).saturating_mul(h)];
         let (sx, sy) = (img.width() as f32 / w as f32, img.height() as f32 / h as f32);
         let plane = w * h;
