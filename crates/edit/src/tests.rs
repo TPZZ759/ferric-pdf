@@ -2259,3 +2259,121 @@ fn horizontal_east_asian_text_is_not_mistaken_for_vertical() {
     let lines = text::text_lines(&doc, 0).unwrap();
     assert_eq!((lines.len(), lines[0].vertical, lines[0].text.as_str()), (1, false, "日本語文"));
 }
+
+// ---- edit fidelity: unchanged words keep their operators -------------------------------------------
+
+/// A paragraph of three Helvetica lines with kerning, character and word spacing, and a line
+/// whose middle run is a subscript (rise).
+const STYLED_PARAGRAPH: &str = "BT /F1 12 Tf 0.5 Tc 1.5 Tw 14 TL 72 700 Td [(The) -40 ( quick br) 20 (own)] TJ T* [(fox ju) -30 (mps)] TJ T* (over the dog) Tj ET \
+BT /F1 12 Tf 72 600 Td (Water is H) Tj -3 Ts (2) Tj 0 Ts (O and more) Tj ET";
+
+#[test]
+fn an_unchanged_paragraph_or_line_changes_nothing() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    let before = streams(&doc, 0);
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    let lines = text::text_lines(&doc, 0).unwrap();
+    for (i, b) in blocks.iter().enumerate() {
+        assert_eq!(text::replace_block(&mut doc, 0, i, &b.text).unwrap().substituted, None);
+    }
+    for (i, l) in lines.iter().enumerate() {
+        assert_eq!(text::replace_line(&mut doc, 0, i, &l.text).unwrap().substituted, None);
+    }
+    assert_eq!(streams(&doc, 0), before, "identity edits must leave the content as it was");
+}
+
+#[test]
+fn retyping_a_word_patches_only_its_run_and_keeps_kerning_and_spacing() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, "The quick brown fox jumps over the dog");
+    text::replace_block(&mut doc, 0, 0, "The quick brown fox jumps over the god").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    // The other lines, their kerning and the spacing operators are as they were.
+    for kept in ["0.5 Tc 1.5 Tw 14 TL 72 700 Td [(The) -40 ( quick br) 20 (own)] TJ T* [(fox ju) -30 (mps)] TJ T*", "(Water is H) Tj -3 Ts (2) Tj"] {
+        assert!(s.contains(kept), "{kept:?} missing from {s}");
+    }
+    assert!(!s.contains("over the dog"), "{s}");
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, "The quick brown fox jumps over the god");
+    assert_eq!(blocks[0].lines.len(), 3);
+}
+
+#[test]
+fn retyping_inside_a_kerned_run_keeps_the_kerning_of_the_words_around_it() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    // "quick" sits in a TJ with kerning on both sides.
+    text::replace_line(&mut doc, 0, 0, "The kciuq brown").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("(The) -40 ( kciuq br) 20 (own)"), "{s}");
+    assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "The kciuq brown");
+}
+
+#[test]
+fn a_word_typed_after_a_subscript_keeps_the_runs_rise() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let i = lines.iter().position(|l| l.text == "Water is H2O and more").unwrap();
+    text::replace_line(&mut doc, 0, i, "Water is H2O and less").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("(Water is H) Tj -3 Ts (2) Tj 0 Ts"), "{s}");
+    assert!(s.contains("(O and less) Tj"), "{s}");
+}
+
+#[test]
+fn a_word_too_long_for_its_line_is_rewrapped_instead_of_patched() {
+    let mut doc = text_page(STYLED_PARAGRAPH);
+    let long = "The quick brown fox jumps over the extraordinarily longwinded dog";
+    text::replace_block(&mut doc, 0, 0, long).unwrap();
+    let doc = reopen(&doc);
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, long);
+    // Rewrapped to the paragraph's width: no line reaches past it by more than a word.
+    assert!(blocks[0].lines.len() > 3, "{blocks:?}");
+}
+
+#[test]
+fn a_run_that_would_overlap_text_placed_after_it_is_not_patched() {
+    // "world" is placed 40 units after "Hello" starts: a longer first word would run into it.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Hello) Tj 40 0 Td (world) Tj ET");
+    text::replace_line(&mut doc, 0, 0, "Hellooooooo world").unwrap();
+    let doc = reopen(&doc);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].text, "Hellooooooo world");
+    let r = lines[0].rect;
+    assert!(r[2] - r[0] > 80.0, "the line is laid out again: {r:?}");
+}
+
+#[test]
+fn a_rewrapped_paragraph_keeps_its_word_spacing_render_mode_and_stroke() {
+    let mut doc = text_page("BT /F1 12 Tf 2 Tw 1 Tr 0.5 w 1 0 0 RG 14 TL 72 700 Td (one two three) Tj T* (four five six) Tj ET");
+    text::replace_block(&mut doc, 0, 0, "one two three four five six seven eight nine ten eleven twelve").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    for kept in ["2 Tw", "1 Tr", "0.5 w", "1 0 0 RG"] {
+        assert!(s.matches(kept).count() >= 2, "{kept:?} not kept in the rewritten paragraph: {s}");
+    }
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "one two three four five six seven eight nine ten eleven twelve");
+}
+
+#[test]
+fn text_after_a_rewritten_run_on_the_same_line_stays_in_place() {
+    // A run in another font in the middle of a line, rewritten in a new colour: the runs before
+    // and after it keep their places.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Plain then ) Tj /F2 12 Tf (ab) Tj /F1 12 Tf ( after it) Tj 0 -20 Td (Next line) Tj ET");
+    let before = text::text_lines(&doc, 0).unwrap();
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    let ab = blocks.iter().position(|b| b.text == "ab").unwrap();
+    let style = text::BlockStyle { color: Some([1.0, 0.0, 0.0]), ..Default::default() };
+    text::rewrite_block(&mut doc, 0, ab, None, &style).unwrap();
+    let doc = reopen(&doc);
+    let after = text::text_lines(&doc, 0).unwrap();
+    for t in ["Plain then", "after it", "Next line"] {
+        let find = |ls: &[text::TextLine]| ls.iter().find(|l| l.text.trim() == t).map(|l| l.rect).unwrap();
+        let (a, b) = (find(&before), find(&after));
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01), "{t:?} moved: {a:?} → {b:?}");
+    }
+}
