@@ -11,14 +11,25 @@ workspace = true
 [dependencies]
 pdfcraft-annot = { workspace = true }
 pdfcraft-cos = { workspace = true }
+pdfcraft-filters = { workspace = true }
 pdfcraft-content = { workspace = true }
 pdfcraft-fonts = { workspace = true }
 pdfcraft-model = { workspace = true }
 thiserror = { workspace = true }
-# Display order of right-to-left lines in added text; already in the tree via the interface.
+kurbo = { workspace = true }
+# Decoding and re-encoding a scan's JPEG when its text is edited; already in the tree (optimize).
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Decoding a scan's CCITT fax and JBIG2 images; already in the tree (the renderer's hayro).
+hayro-ccitt = { version = "0.3.0", default-features = false }
+hayro-jbig2 = { version = "0.3.0", default-features = false }
+# Display order of right-to-left lines in added text, and reading and writing order in Edit text;
+# already in the tree via the interface.
 unicode-bidi = "0.3"
 # Reading back characters fonts map glyphs to (presentation forms, radicals); already in the tree.
 unicode-normalization = "0.1"
 
 [dev-dependencies]
 hayro-syntax = { workspace = true }
+# CCITT Group 4 test data; already in the tree (through tiff).
+fax = "0.2"
+

@@ -55,8 +55,16 @@ pub struct Metrics {
     /// font name and, when present, `/FontDescriptor` flags/weight/angle.
     pub bold: bool,
     pub italic: bool,
+    /// The descriptor's `/Flags` (0 without one), the weight (`/FontWeight`, else 700 for a bold font
+    /// and 400) and the italic angle (`/ItalicAngle`, else -12 for an italic font and 0): what
+    /// [`crate::faces::face_for_descriptor`] picks a look-alike by.
+    pub flags: u32,
+    pub weight: f64,
+    pub italic_angle: f64,
     /// Bytes per code for writing new text (1 for simple fonts, else the codespace length).
     code_len: usize,
+    /// Valid single-character explicit mappings, preindexed once for large full CJK fonts.
+    explicit_reverse: HashMap<char, u32>,
 }
 
 fn nums(doc: &Document, o: Option<&Object>) -> Vec<f64> {
@@ -67,6 +75,110 @@ fn nums(doc: &Document, o: Option<&Object>) -> Vec<f64> {
 
 fn dict(doc: &Document, o: Option<&Object>) -> Option<Dict> {
     o.and_then(|o| doc.resolve(o).as_dict().cloned())
+}
+
+/// A source PDF's sfnt program for an in-memory editor. Never a bundled font or an export
+/// fallback. Type 1/Type 3 programs cannot be consumed by an sfnt text renderer.
+pub fn embedded_sfnt(doc: &Document, font: &Dict) -> Option<Vec<u8>> {
+    use skrifa::{MetadataProvider as _, raw::TableProvider as _};
+    let descendant = dict(doc, font.get(b"DescendantFonts").and_then(|o| doc.resolve(o).as_array().and_then(|a| a.first()).cloned()).as_ref());
+    let descriptor = dict(doc, descendant.as_ref().unwrap_or(font).get(b"FontDescriptor"))?;
+    for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
+        let Some(object) = descriptor.get(key) else { continue };
+        let object = doc.resolve(object);
+        let Object::Stream(stream) = object.as_ref() else { continue };
+        let Ok(mut bytes) = stream.decoded_within(16 << 20) else { continue };
+        let Ok(face) = skrifa::FontRef::from_index(&bytes, 0) else { continue };
+        if face.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default()).units_per_em == 0 {
+            continue;
+        }
+        if face.charmap().mappings().next().is_some() {
+            return Some(bytes);
+        }
+        // Some PDF generators keep a Mac format-6 code→glyph cmap. egui accepts Unicode
+        // format-4/12 cmaps. Combine the PDF's Unicode meanings with the source glyph IDs;
+        // only this in-memory copy gets a new cmap, never the working PDF or a font asset.
+        let Ok(cmap) = face.cmap() else { continue };
+        let metrics = Metrics::from_dict(doc, font);
+        if metrics.composite {
+            continue;
+        }
+        let mut mappings = std::collections::BTreeMap::new();
+        for code in 0..=255 {
+            let Some(text) = metrics.unicode.text(code) else { continue };
+            let Some(ch) = only_char(&text) else { continue };
+            let Some(glyph) = cmap.map_codepoint(code).or_else(|| cmap.map_codepoint(code + 0xf000)) else { continue };
+            let glyph = glyph.to_u32();
+            if glyph > 0 {
+                mappings.entry(u32::from(ch)).or_insert(glyph);
+            }
+        }
+        if !mappings.is_empty()
+            && append_editor_cmap(&mut bytes, &mappings).is_some()
+            && skrifa::FontRef::new(&bytes).is_ok_and(|font| font.charmap().mappings().next().is_some())
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Replace an existing cmap directory entry with a bounded Unicode format-12 table.
+/// Checked ranges prevent damaged sfnt offsets from indexing outside the source program.
+fn append_editor_cmap(bytes: &mut Vec<u8>, mappings: &std::collections::BTreeMap<u32, u32>) -> Option<()> {
+    if mappings.len() > 65536 {
+        return None;
+    }
+    let count = u16::from_be_bytes(bytes.get(4..6)?.try_into().ok()?) as usize;
+    if count > 256 {
+        return None;
+    }
+    let mut entry = None;
+    let mut head = None;
+    for i in 0..count {
+        let at = 12 + i * 16;
+        let record = bytes.get(at..at + 16)?;
+        if record.get(..4)? == b"cmap" {
+            entry = Some(at);
+        }
+        if record.get(..4)? == b"head" {
+            head = Some(u32::from_be_bytes(record.get(8..12)?.try_into().ok()?) as usize);
+        }
+    }
+    let entry = entry?;
+    let mut cmap = Vec::with_capacity(28 + mappings.len() * 12);
+    cmap.extend_from_slice(&[0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12, 0, 12, 0, 0]);
+    cmap.extend_from_slice(&(16_u32 + u32::try_from(mappings.len()).ok()? * 12).to_be_bytes());
+    cmap.extend_from_slice(&0_u32.to_be_bytes());
+    cmap.extend_from_slice(&u32::try_from(mappings.len()).ok()?.to_be_bytes());
+    for (&ch, &gid) in mappings {
+        cmap.extend_from_slice(&ch.to_be_bytes());
+        cmap.extend_from_slice(&ch.to_be_bytes());
+        cmap.extend_from_slice(&gid.to_be_bytes());
+    }
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(0);
+    }
+    let offset = u32::try_from(bytes.len()).ok()?;
+    let checksum = |data: &[u8]| {
+        data.chunks(4).fold(0_u32, |sum, c| {
+            let mut word = [0; 4];
+            for (a, b) in word.iter_mut().zip(c) {
+                *a = *b;
+            }
+            sum.wrapping_add(u32::from_be_bytes(word))
+        })
+    };
+    bytes.get_mut(entry + 4..entry + 8)?.copy_from_slice(&checksum(&cmap).to_be_bytes());
+    bytes.get_mut(entry + 8..entry + 12)?.copy_from_slice(&offset.to_be_bytes());
+    bytes.get_mut(entry + 12..entry + 16)?.copy_from_slice(&u32::try_from(cmap.len()).ok()?.to_be_bytes());
+    bytes.extend_from_slice(&cmap);
+    if let Some(head) = head {
+        bytes.get_mut(head.checked_add(8)?..head.checked_add(12)?)?.fill(0);
+        let adjustment = 0xb1b0afba_u32.wrapping_sub(checksum(bytes));
+        bytes.get_mut(head + 8..head + 12)?.copy_from_slice(&adjustment.to_be_bytes());
+    }
+    Some(())
 }
 
 fn descriptor_flags(doc: &Document, descriptor: &Dict) -> u32 {
@@ -324,7 +436,7 @@ fn be(b: &[u8]) -> u32 {
     b.iter().fold(0u32, |a, x| (a << 8) | u32::from(*x))
 }
 
-fn style_from_name(name: &str) -> (bool, bool) {
+pub(crate) fn style_from_name(name: &str) -> (bool, bool) {
     let name = name.to_ascii_lowercase();
     let name = name.split_once('+').map_or(name.as_str(), |(_, n)| n);
     (
@@ -417,7 +529,11 @@ impl Metrics {
             subset: false,
             bold: false,
             italic: false,
+            flags: 0,
+            weight: 400.0,
+            italic_angle: 0.0,
             code_len: 1,
+            explicit_reverse: (32..127u8).map(|c| (char::from(c), u32::from(c))).collect(),
         }
     }
 
@@ -437,6 +553,14 @@ impl Metrics {
         let (bold, italic) = style_from_name(&base);
         m.bold |= bold;
         m.italic |= italic;
+        if m.weight <= 0.0 {
+            m.weight = if m.bold { 700.0 } else { 400.0 };
+        } else if m.bold && m.weight < 600.0 {
+            m.weight = 700.0;
+        }
+        if m.italic && m.italic_angle.abs() <= 0.1 {
+            m.italic_angle = -12.0;
+        }
         m.base_font = base;
         m.code_len = match &m.codes {
             Codes::One => 1,
@@ -444,6 +568,15 @@ impl Metrics {
             Codes::Ranges(r) => r.last().map_or(2, |x| x.0),
         };
         m.unicode = unicode_map(doc, font, m.composite);
+        let mut reverse = HashMap::new();
+        for (&code, text) in m.unicode.explicit.iter().map(|(c, (_, t))| (c, t)).chain(m.unicode.encoding.iter()) {
+            if let Some(ch) = only_char(text)
+                && m.shows(code, ch)
+            {
+                keep(&mut reverse, ch, code);
+            }
+        }
+        m.explicit_reverse = reverse;
         m
     }
 
@@ -531,8 +664,14 @@ impl Metrics {
             let flags = descriptor_flags(doc, &d);
             let angle = d.get(b"ItalicAngle").and_then(|v| doc.resolve(v).as_f64()).unwrap_or(0.0);
             let weight = d.get(b"FontWeight").and_then(|v| doc.resolve(v).as_f64()).unwrap_or(0.0);
+            // Without `/FontWeight`, a heavy vertical stem (`/StemV`) says bold: regular text faces sit
+            // near 80-100, bold ones from about 130.
+            let stem_v = d.get(b"StemV").and_then(|v| doc.resolve(v).as_f64()).unwrap_or(0.0);
             m.italic |= flags & 64 != 0 || angle.abs() > 0.1;
-            m.bold |= flags & 262_144 != 0 || weight >= 600.0;
+            m.bold |= flags & 262_144 != 0 || weight >= 600.0 || weight <= 0.0 && stem_v >= 130.0;
+            m.flags = flags;
+            m.italic_angle = if angle.is_finite() { angle } else { 0.0 };
+            m.weight = if weight.is_finite() { weight.max(0.0) } else { 0.0 };
             // Type 3 descriptors may omit these metrics; the glyph-space FontBBox still applies.
             let ascent = d.get(b"Ascent").and_then(|v| doc.resolve(v).as_f64());
             let descent = d.get(b"Descent").and_then(|v| doc.resolve(v).as_f64());
@@ -598,6 +737,37 @@ impl Metrics {
         }
     }
 
+    /// The advance of `code` in em when the font itself defines one: a positive `/Widths` or `/W`
+    /// entry. Codes past the table, or with width 0, are undefined.
+    fn defined_width(&self, code: u32) -> Option<f64> {
+        let w = if self.composite {
+            let cid = self.cid(code);
+            self.cid_widths.get(&cid).copied().or_else(|| self.cid_ranges.iter().find(|(a, b, _)| cid >= *a && cid <= *b).map(|r| r.2))?
+        } else {
+            *code.checked_sub(self.first).and_then(|i| self.widths.get(i as usize))?
+        };
+        (w.is_finite() && w > 0.0).then_some(w * self.scale)
+    }
+
+    /// The characters this font maps from a code with a defined width, with that advance in em
+    /// (at most 4096). What a look-alike's advances are fitted to ([`crate::faces::Fitter`]).
+    pub fn advance_samples(&self) -> Vec<(char, f64)> {
+        let mut out: Vec<(char, f64)> = Vec::new();
+        let codes =
+            self.unicode.encoding.iter().map(|(c, t)| (*c, t.as_str())).chain(self.unicode.explicit.iter().map(|(c, (_, t))| (*c, t.as_str())));
+        for (code, text) in codes {
+            if out.len() >= 4096 {
+                break;
+            }
+            if let (Some(c), Some(w)) = (only_char(text), self.defined_width(code))
+                && !out.iter().any(|(o, _)| *o == c)
+            {
+                out.push((c, w));
+            }
+        }
+        out
+    }
+
     /// Word spacing applies to the single-byte code 32 (§9.3.3).
     pub fn is_space(&self, code: u32, len: usize) -> bool {
         code == 32 && len == 1
@@ -643,20 +813,9 @@ impl Metrics {
         // checked one by one; each range is asked for the wanted characters it can show.
         let wanted: HashSet<char> = text.chars().collect();
         let mut reverse: HashMap<char, u32> = HashMap::new();
-        for (&code, (_, t)) in &self.unicode.explicit {
-            if let Some(c) = only_char(t)
-                && wanted.contains(&c)
-                && self.shows(code, c)
-            {
-                keep(&mut reverse, c, code);
-            }
-        }
-        for (&code, t) in &self.unicode.encoding {
-            if let Some(c) = only_char(t)
-                && wanted.contains(&c)
-                && self.shows(code, c)
-            {
-                keep(&mut reverse, c, code);
+        for &ch in &wanted {
+            if let Some(&code) = self.explicit_reverse.get(&ch) {
+                keep(&mut reverse, ch, code);
             }
         }
         for range in &self.unicode.ranges {
@@ -966,6 +1125,61 @@ mod tests {
         }
         let _ = doc;
         d
+    }
+
+    #[test]
+    fn embedded_editor_fonts_are_validated_without_installing_or_exporting() {
+        use pdfcraft_cos::Stream;
+        let mut doc = Document::new_empty();
+        let bytes = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+        let program = doc.add(Object::Stream(Stream::flate(Dict::new(), bytes)));
+        let mut descriptor = Dict::new();
+        descriptor.set(b"FontFile2".to_vec(), Object::Ref(program));
+        let simple = font(&mut doc, vec![("FontDescriptor", Object::Dict(descriptor.clone()))]);
+        assert_eq!(embedded_sfnt(&doc, &simple).unwrap(), bytes);
+        let composite = font(&mut doc, vec![("DescendantFonts", Object::Array(vec![Object::Dict(simple.clone())]))]);
+        assert_eq!(embedded_sfnt(&doc, &composite).unwrap(), bytes);
+        let broken = doc.add(Object::Stream(Stream::flate(Dict::new(), b"broken font")));
+        descriptor.set(b"FontFile2".to_vec(), Object::Ref(broken));
+        let broken = font(&mut doc, vec![("FontDescriptor", Object::Dict(descriptor))]);
+        assert!(embedded_sfnt(&doc, &broken).is_none());
+        assert!(embedded_sfnt(&doc, &Dict::new()).is_none());
+    }
+
+    #[test]
+    fn mac_subset_cmap_uses_pdf_unicode_without_changing_source_program() {
+        use skrifa::{MetadataProvider as _, raw::TableProvider as _};
+        let original = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+        let face = skrifa::FontRef::new(original).unwrap();
+        let expected = face.charmap().map('Ω').unwrap();
+        let mut subset = original.to_vec();
+        let count = u16::from_be_bytes(subset[4..6].try_into().unwrap()) as usize;
+        let entry = (0..count).map(|i| 12 + i * 16).find(|i| &subset[*i..*i + 4] == b"cmap").unwrap();
+        let mut cmap = vec![0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 12];
+        cmap.extend_from_slice(&[0, 6, 0, 12, 0, 0, 0, 65, 0, 1]);
+        cmap.extend_from_slice(&u16::try_from(expected.to_u32()).unwrap().to_be_bytes());
+        let offset = subset.len() as u32;
+        subset[entry + 8..entry + 12].copy_from_slice(&offset.to_be_bytes());
+        subset[entry + 12..entry + 16].copy_from_slice(&(cmap.len() as u32).to_be_bytes());
+        subset.extend_from_slice(&cmap);
+        let face = skrifa::FontRef::new(&subset).unwrap();
+        assert!(!face.charmap().has_map(), "egui cannot directly use Mac format 6");
+        assert_eq!(face.cmap().unwrap().map_codepoint(65_u32), Some(expected));
+        let mut doc = Document::new_empty();
+        let program = doc.add(Object::Stream(Stream::flate(Dict::new(), &subset)));
+        let mut descriptor = Dict::new();
+        descriptor.set(b"FontFile2".to_vec(), Object::Ref(program));
+        let unicode = doc.add(Object::Stream(Stream::flate(Dict::new(), b"1 beginbfchar <41> <03A9> endbfchar")));
+        let source = font(&mut doc, vec![("FontDescriptor", Object::Dict(descriptor)), ("ToUnicode", Object::Ref(unicode))]);
+        let editor = embedded_sfnt(&doc, &source).unwrap();
+        let face = skrifa::FontRef::new(&editor).unwrap();
+        assert_eq!(face.charmap().map('Ω'), Some(expected), "Unicode selects the original glyph");
+        let Object::Stream(source) = doc.resolve(&Object::Ref(program)).as_ref().clone() else {
+            panic!("source stream");
+        };
+        assert_eq!(source.decoded().unwrap(), subset, "only an in-memory editor copy is adapted");
+        let mut broken = vec![0; 16];
+        assert!(append_editor_cmap(&mut broken, &std::collections::BTreeMap::from([(65, 1)])).is_none());
     }
 
     fn metrics_with_flags(flags: Option<Object>) -> Metrics {

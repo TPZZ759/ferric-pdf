@@ -118,6 +118,7 @@ pub struct Bundled {
 #[serde(deny_unknown_fields)]
 pub struct Fetched {
     pub file: String,
+    /// The file's URL, or, with `member`, the URL of the `.zip` / `.tar.gz` that holds it.
     pub url: String,
     pub title: String,
     pub author: String,
@@ -127,7 +128,14 @@ pub struct Fetched {
     pub licence_sha256: String,
     pub kind: String,
     pub usage: String,
+    /// SHA-256 of the file itself (of the extracted member, for an archive entry).
     pub sha256: String,
+    /// For an archive entry: SHA-256 of the whole archive at `url`, checked before it is opened.
+    #[serde(default)]
+    pub archive_sha256: Option<String>,
+    /// For an archive entry: the path of the file inside the archive (`archive_sha256` goes with it).
+    #[serde(default)]
+    pub member: Option<String>,
 }
 
 pub fn root() -> PathBuf {
@@ -285,6 +293,21 @@ pub fn check(root: &Path, m: &Manifest, repo_files: &[String], lock: &BTreeSet<(
         if f.sha256.len() != 64 || f.licence_sha256.len() != 64 {
             problems.push(format!("{}: sha256 and licence_sha256 must be 64 hex digits", f.file));
         }
+        match (&f.archive_sha256, &f.member) {
+            (None, None) => {}
+            (Some(hash), Some(member)) => {
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    problems.push(format!("{}: archive_sha256 must be 64 hex digits", f.file));
+                }
+                if !crate::archive::member_name_ok(member) {
+                    problems.push(format!("{}: member `{member}` must be a plain relative path inside the archive", f.file));
+                }
+                if let Err(e) = crate::archive::format_of(&f.url) {
+                    problems.push(format!("{}: {e}", f.file));
+                }
+            }
+            _ => problems.push(format!("{}: archive_sha256 and member go together", f.file)),
+        }
         if !f.url.starts_with("https://") || !f.licence_url.starts_with("https://") {
             problems.push(format!("{}: URLs must be https", f.file));
         }
@@ -303,12 +326,15 @@ pub fn check(root: &Path, m: &Manifest, repo_files: &[String], lock: &BTreeSet<(
 
 /// Download (if needed) and verify every `[[fetched]]` entry of `kind` into `dir`, with its licence
 /// text. Returns the paths of the fetched files. Uses `curl`, present on macOS, Windows 10+ and Linux.
+/// An entry with `archive_sha256` and `member` is cut out of its archive, which is downloaded once
+/// for consecutive entries and verified before it is opened.
 pub fn fetch_all(m: &Manifest, dir: &Path, kind: &str) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(dir)?;
     let mut out = Vec::new();
+    let mut archive: Option<(String, Vec<u8>)> = None;
     for f in m.fetched.iter().filter(|f| f.kind == kind) {
         let path = dir.join(&f.file);
-        fetch_verified(&f.url, &path, &f.sha256)?;
+        fetch_entry(f, &path, &mut archive)?;
         let licence = dir.join(format!("{}.LICENCE.txt", f.file));
         fetch_verified(&f.licence_url, &licence, &f.licence_sha256)?;
         out.push(path);
@@ -316,16 +342,59 @@ pub fn fetch_all(m: &Manifest, dir: &Path, kind: &str) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// One entry's file: a plain download, or a member of an archive (`archive` holds the last one
+/// downloaded). Whatever lands at `path` has the entry's SHA-256.
+fn fetch_entry(f: &Fetched, path: &Path, archive: &mut Option<(String, Vec<u8>)>) -> Result<()> {
+    let (Some(archive_sha256), Some(member)) = (&f.archive_sha256, &f.member) else {
+        return fetch_verified(&f.url, path, &f.sha256);
+    };
+    if std::fs::read(path).is_ok_and(|b| sha256_hex(&b) == f.sha256) {
+        return Ok(());
+    }
+    if archive.as_ref().is_none_or(|(url, _)| *url != f.url) {
+        *archive = None;
+        let tmp = path.with_extension("part");
+        download(&f.url, &tmp, Some(crate::archive::MAX_ARCHIVE))?;
+        let bytes = std::fs::read(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        *archive = Some((f.url.clone(), bytes.with_context(|| format!("reading the download of {}", f.url))?));
+    }
+    let Some((_, bytes)) = archive.as_ref() else { bail!("{}: archive missing after download", f.url) };
+    let member_bytes = crate::archive::verified_member(&f.url, bytes, archive_sha256, member, &f.sha256)?;
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, member_bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// `curl` `url` into `tmp`, refusing more than `max_bytes` if given.
+fn download(url: &str, tmp: &Path, max_bytes: Option<u64>) -> Result<()> {
+    println!("assets: fetching {url}");
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sSfL", "--retry", "3"]);
+    if let Some(max) = max_bytes {
+        cmd.arg("--max-filesize").arg(max.to_string());
+    }
+    let status = cmd.arg("-o").arg(tmp).arg(url).status().context("running curl")?;
+    if !status.success() {
+        let _ = std::fs::remove_file(tmp);
+        bail!("download failed: {url}");
+    }
+    if let Some(max) = max_bytes
+        && std::fs::metadata(tmp).is_ok_and(|m| m.len() > max)
+    {
+        let _ = std::fs::remove_file(tmp);
+        bail!("{url}: larger than {} MB; refusing it", max >> 20);
+    }
+    Ok(())
+}
+
 fn fetch_verified(url: &str, path: &Path, sha256: &str) -> Result<()> {
     if std::fs::read(path).is_ok_and(|b| sha256_hex(&b) == sha256) {
         return Ok(());
     }
-    println!("assets: fetching {url}");
     let tmp = path.with_extension("part");
-    let status = Command::new("curl").args(["-sSfL", "--retry", "3", "-o"]).arg(&tmp).arg(url).status().context("running curl")?;
-    if !status.success() {
-        bail!("download failed: {url}");
-    }
+    download(url, &tmp, None)?;
     let bytes = std::fs::read(&tmp)?;
     if sha256_hex(&bytes) != sha256 {
         let _ = std::fs::remove_file(&tmp);
@@ -512,6 +581,82 @@ mod tests {
         let m = load(&root).unwrap();
         let problems = check(&root, &m, &repo_files(&root).unwrap(), &cargo_lock_versions(&root).unwrap());
         assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    fn fetched(file: &str, url: &str, sha256: &str, archive: Option<(&str, &str)>) -> Fetched {
+        Fetched {
+            file: file.into(),
+            url: url.into(),
+            title: "t".into(),
+            author: "a".into(),
+            source: "https://example.org/s".into(),
+            licence: "OFL-1.1".into(),
+            licence_url: "https://example.org/OFL.txt".into(),
+            licence_sha256: "0".repeat(64),
+            kind: "edit-font".into(),
+            usage: "u".into(),
+            sha256: sha256.into(),
+            archive_sha256: archive.map(|(h, _)| h.into()),
+            member: archive.map(|(_, m)| m.into()),
+        }
+    }
+
+    #[test]
+    fn archive_entries_need_both_hashes_a_safe_member_and_a_known_format() {
+        let ok_hash = "a".repeat(64);
+        let check_one = |f: Fetched| check(&root(), &Manifest { fetched: vec![f], ..Default::default() }, &[], &lock(&[]));
+        let h = "b".repeat(64);
+        assert!(check_one(fetched("x.ttf", "https://example.org/r.zip", &h, Some((&ok_hash, "fonts/x.ttf")))).is_empty());
+        assert!(check_one(fetched("x.ttf", "https://example.org/r.tar.gz", &h, Some((&ok_hash, "x.ttf")))).is_empty());
+        assert!(check_one(fetched("x.ttf", "https://example.org/x.ttf", &h, None)).is_empty());
+        for (url, archive) in [
+            ("https://example.org/r.zip", Some(("short", "x.ttf"))),
+            ("https://example.org/r.zip", Some((&*"z".repeat(64), "x.ttf"))),
+            ("https://example.org/r.zip", Some((&*ok_hash, "../x.ttf"))),
+            ("https://example.org/r.zip", Some((&*ok_hash, ""))),
+            ("https://example.org/r.tar.xz", Some((&*ok_hash, "x.ttf"))),
+            ("http://example.org/r.zip", Some((&*ok_hash, "x.ttf"))),
+        ] {
+            assert_eq!(check_one(fetched("x.ttf", url, &h, archive)).len(), 1, "{url} {archive:?}");
+        }
+        // Half an archive spec is a mistake, not a plain download.
+        let mut half = fetched("x.ttf", "https://example.org/r.zip", &h, None);
+        half.member = Some("x.ttf".into());
+        assert!(check_one(half).iter().any(|p| p.contains("go together")));
+    }
+
+    #[test]
+    fn an_archive_member_lands_in_the_models_folder_only_when_both_hashes_match() {
+        use std::io::Write as _;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file("pkg/a.ttf", zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(b"font a").unwrap();
+        w.start_file("pkg/b.ttf", zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(b"font b").unwrap();
+        let zip = w.finish().unwrap().into_inner();
+        let url = "https://example.org/release.zip";
+        let dir = std::env::temp_dir().join(format!("pdfcraft-xtask-archive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ah = sha256_hex(&zip);
+        // The archive is already downloaded (the cache), so nothing touches the network.
+        let mut cache = Some((url.to_string(), zip.clone()));
+        let a = fetched("a.ttf", url, &sha256_hex(b"font a"), Some((&ah, "pkg/a.ttf")));
+        fetch_entry(&a, &dir.join("a.ttf"), &mut cache).unwrap();
+        assert_eq!(std::fs::read(dir.join("a.ttf")).unwrap(), b"font a");
+        let b = fetched("b.ttf", url, &sha256_hex(b"font b"), Some((&ah, "pkg/b.ttf")));
+        fetch_entry(&b, &dir.join("b.ttf"), &mut cache).unwrap();
+        assert_eq!(std::fs::read(dir.join("b.ttf")).unwrap(), b"font b");
+        // A wrong member hash writes nothing; a wrong archive hash writes nothing.
+        let bad_member = fetched("c.ttf", url, &"0".repeat(64), Some((&ah, "pkg/a.ttf")));
+        assert!(fetch_entry(&bad_member, &dir.join("c.ttf"), &mut cache).is_err());
+        let bad_archive = fetched("d.ttf", url, &sha256_hex(b"font a"), Some((&"0".repeat(64), "pkg/a.ttf")));
+        assert!(fetch_entry(&bad_archive, &dir.join("d.ttf"), &mut cache).is_err());
+        assert!(!dir.join("c.ttf").exists() && !dir.join("d.ttf").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| e.path().extension().is_none_or(|x| x != "part")));
+        // A file that is already right is kept without opening any archive.
+        let kept = fetched("a.ttf", "https://example.org/other.zip", &sha256_hex(b"font a"), Some((&"1".repeat(64), "pkg/zzz.ttf")));
+        fetch_entry(&kept, &dir.join("a.ttf"), &mut None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

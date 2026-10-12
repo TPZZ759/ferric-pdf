@@ -160,7 +160,7 @@ pub fn layout_pages(doc: &Document, dpi: f32) -> Vec<pdfcraft_export::LayoutPage
                     return None;
                 }
                 let bytes = encode_jpeg(shot.width, shot.height, &shot.rgba, 85).ok()?;
-                Some(pdfcraft_export::Image { ext: "jpg", bytes, rect: [0.0, 0.0, w, h] })
+                Some(pdfcraft_export::Image { ext: "jpg", bytes, rect: [0.0, 0.0, w, h], size: [w, h], rotation: 0.0 })
             });
             let boxes = match cos.filter(|_| info.rotation == 0) {
                 Some(cos) => pdfcraft_edit::text::reading_paragraphs(cos, i)
