@@ -106,7 +106,10 @@ fn op_units(oi: usize, op: &Op, run: &Run, out: &mut Vec<Unit>) -> Option<()> {
                 for (code, len) in m.codes(&s.bytes) {
                     let bytes = s.bytes.get(at..at.checked_add(len)?)?.to_vec();
                     at += len;
-                    let t = m.text_of(code)?.into_owned();
+                    // A code without a meaning shows a glyph but reads as nothing (as in text_lines).
+                    // Characters that stand in for others (ligatures, presentation forms) read as
+                    // what they stand for, as text_lines reads them.
+                    let t = m.text_of(code).map(|t| crate::bidi::normalize(&t)).unwrap_or_default();
                     text.push_str(&t);
                     let adv = run.advance(&bytes);
                     out.push(Unit { op: oi, kind: Kind::Glyph(bytes), text: t, adv });
@@ -235,16 +238,16 @@ fn diff(a: &[(bool, &str)], b: &[(bool, &str)]) -> Vec<Step> {
 }
 
 /// Patch `line` (one of `text_lines`) to read `new`. `ops` are the page's operators (its streams
-/// parsed joined) and `shown` what `interpret` read from them.
-pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]) -> Option<Patch> {
-    if line.rtl || line.vertical || !line.decodable || crate::bidi::logical_rtl(new) {
-        return None;
+/// parsed joined) and `shown` what `interpret` read from them. `Err` says why it can't be patched.
+pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]) -> Result<Patch, &'static str> {
+    if line.rtl || line.vertical || crate::bidi::logical_rtl(new) {
+        return Err("right-to-left or vertical text");
     }
     let by_op: HashMap<usize, &Shown> = shown.iter().map(|s| (s.op, s)).collect();
-    let units = line_units(line, ops, &by_op)?;
+    let units = line_units(line, ops, &by_op).ok_or("the line's operators can't be read")?;
     let old: String = units.iter().map(|u| u.text.as_str()).collect();
-    if crate::bidi::normalize(&old) != line.text || old != line.text {
-        return None;
+    if old != line.text {
+        return Err("the line's text doesn't round-trip");
     }
     let old_tokens = unit_tokens(&units);
     let new_tokens = text_tokens(new);
@@ -252,29 +255,38 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     let b: Vec<(bool, &str)> = new_tokens.iter().map(|t| (t.0, t.1.as_str())).collect();
     let steps = diff(&a, &b);
     if steps.iter().all(|s| matches!(s, Step::Keep(_))) {
-        return Some(Patch::Same);
+        return Ok(Patch::Same);
     }
     // The units the line will show, in order.
     let mut seq: Vec<Unit> = Vec::new();
+    let mut deleted: Vec<Range<usize>> = Vec::new();
     for step in &steps {
         match *step {
             Step::Keep(i) => seq.extend(old_tokens.get(i).map(|t| t.0.clone()).into_iter().flatten().filter_map(|u| units.get(u).cloned())),
             Step::Delete(i) => {
+                let range = old_tokens.get(i).ok_or("bad edit script")?.0.clone();
+                let token = units.get(range.clone()).unwrap_or_default();
                 // A gap between operators is where the second one was placed: it can't be removed.
-                let range = old_tokens.get(i)?.0.clone();
-                if units.get(range)?.iter().any(|u| matches!(u.kind, Kind::Join)) {
-                    return None;
+                if token.iter().any(|u| matches!(u.kind, Kind::Join)) {
+                    return Err("a gap between two runs would go");
                 }
+                // Adjustments that read as nothing (a TJ that starts by moving the text) position
+                // what follows: they stay.
+                if token.iter().all(Unit::is_kern) {
+                    seq.extend(token.iter().cloned());
+                    continue;
+                }
+                deleted.push(range);
             }
             Step::Insert(j) => {
-                let text = new_tokens.get(j)?.1.clone();
+                let text = new_tokens.get(j).ok_or("bad edit script")?.1.clone();
                 seq.push(Unit { op: usize::MAX, kind: Kind::New, text, adv: 0.0 });
             }
         }
     }
     // New text goes in the run it is typed after (after a gap between operators, the run that
     // starts there); at the very start, the first run.
-    let mut host = *line.ops.first()?;
+    let mut host = *line.ops.first().ok_or("an empty line")?;
     for u in &mut seq {
         if matches!(u.kind, Kind::New) {
             u.op = host;
@@ -288,6 +300,11 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     let mut gaps: Vec<f64> = units.iter().filter(|u| matches!(u.kind, Kind::Number(_)) && u.text == " ").filter_map(number).collect();
     gaps.sort_by(f64::total_cmp);
     let gap = gaps.get(gaps.len() / 2).copied();
+    // Letters typed in are tracked like the words they replace (else like the line's words): the
+    // average TJ adjustment between two glyphs of a word. Pair kerning can't be known without the
+    // font program, but tracking (an adjustment between every pair) is common and kept this way.
+    let word_ranges: Vec<Range<usize>> = old_tokens.iter().filter(|t| !t.1).map(|t| t.0.clone()).collect();
+    let tracking = average_tracking(&units, &deleted).or_else(|| average_tracking(&units, &word_ranges)).unwrap_or(0.0);
     // Encode the new text in its run's font.
     let mut encoded: Vec<Unit> = Vec::with_capacity(seq.len());
     for u in seq {
@@ -295,8 +312,8 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
             encoded.push(u);
             continue;
         }
-        let run = Run { shown: by_op.get(&u.op)? };
-        let (_, m) = run.shown.state.font.as_ref()?;
+        let run = Run { shown: by_op.get(&u.op).ok_or("a run without its state")? };
+        let (_, m) = run.shown.state.font.as_ref().ok_or("a run without a font")?;
         if u.text.chars().all(char::is_whitespace) {
             let as_glyph = (glyph_spaces || gap.is_none()).then(|| own_encode(m, " ")).flatten();
             match as_glyph {
@@ -312,12 +329,16 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
                 }
             }
         } else {
-            let bytes = own_encode(m, &u.text)?;
+            let bytes = own_encode(m, &u.text).ok_or("the run's font lacks a glyph")?;
             // One unit per code, so advances add up per run.
             let mut at = 0usize;
-            for (_, len) in m.codes(&bytes) {
-                let g = bytes.get(at..at + len)?.to_vec();
+            for (i, (_, len)) in m.codes(&bytes).into_iter().enumerate() {
+                let g = bytes.get(at..at + len).ok_or("bad encoding")?.to_vec();
                 at += len;
+                if i > 0 && tracking.abs() >= 0.5 {
+                    let n = pdfcraft_content::num(tracking);
+                    encoded.push(Unit { op: u.op, kind: Kind::Number(n), text: String::new(), adv: run.number_advance(tracking) });
+                }
                 let adv = run.advance(&g);
                 encoded.push(Unit { op: u.op, kind: Kind::Glyph(g), text: String::new(), adv });
             }
@@ -339,13 +360,42 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
         if same_units(&before, &now) {
             continue;
         }
-        edits.insert(oi, rebuild(ops.get(oi)?, &now));
+        edits.insert(oi, rebuild(ops.get(oi).ok_or("an operator went missing")?, &now));
     }
     if !per_op.is_empty() {
-        return None;
+        return Err("text went to a run outside the line");
     }
-    let right = if line.upright() { Some(fits(line, ops, &by_op, &advances)?) } else { None };
-    Some(Patch::Ops { edits, right })
+    let right = if line.upright() { Some(fits(line, ops, &by_op, &advances).ok_or("a run would grow into text placed after it")?) } else { None };
+    Ok(Patch::Ops { edits, right })
+}
+
+/// The average TJ adjustment between two neighbouring glyphs inside `ranges` of `units`, when most
+/// neighbours have one (tracking, not pair kerning); `None` otherwise.
+fn average_tracking(units: &[Unit], ranges: &[Range<usize>]) -> Option<f64> {
+    let (mut sum, mut pairs, mut adjusted) = (0.0, 0usize, 0usize);
+    for r in ranges {
+        let word = units.get(r.clone()).unwrap_or_default();
+        let mut last_glyph: Option<usize> = None;
+        let mut between = 0.0;
+        for u in word {
+            match &u.kind {
+                Kind::Glyph(_) => {
+                    if last_glyph.is_some_and(|op| op == u.op) {
+                        sum += between;
+                        pairs += 1;
+                        if between != 0.0 {
+                            adjusted += 1;
+                        }
+                    }
+                    last_glyph = Some(u.op);
+                    between = 0.0;
+                }
+                Kind::Number(n) => between += n.as_f64().unwrap_or(0.0),
+                _ => last_glyph = None,
+            }
+        }
+    }
+    (pairs > 0 && adjusted * 2 >= pairs).then(|| sum / pairs as f64)
 }
 
 fn number(u: &Unit) -> Option<f64> {
@@ -440,6 +490,34 @@ fn fits(line: &TextLine, ops: &[Op], by_op: &HashMap<usize, &Shown>, advances: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `FIDELITY_PDF=file FIDELITY_PAGE=n cargo test -p pdfcraft-edit explain -- --ignored --nocapture`
+    /// says, for each line of a page, whether retyping a word of it is patched and why not.
+    #[test]
+    #[ignore = "diagnostic for real files"]
+    fn explain_patches_from_env() {
+        let Ok(path) = std::env::var("FIDELITY_PDF") else { return };
+        let page: usize = std::env::var("FIDELITY_PAGE").ok().and_then(|p| p.parse().ok()).unwrap_or(1) - 1;
+        let doc = pdfcraft_cos::Document::open(std::sync::Arc::new(std::fs::read(path).unwrap())).unwrap();
+        let lines = super::super::text_lines(&doc, page).unwrap();
+        let p = super::super::page_dict(&doc, page).unwrap();
+        let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+        let fonts = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+        let streams = super::super::content_streams(&doc, &p.dict);
+        let pieces = pdfcraft_content::Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
+        let ops = pieces.parse().ops;
+        let shown = super::super::interpret(&doc, &ops, &fonts, &mut HashMap::new(), &mut super::super::Carry::new(), None);
+        for (i, l) in lines.iter().enumerate() {
+            let words: Vec<String> =
+                l.text.split(' ').map(|w| if w.chars().count() >= 3 { w.chars().rev().collect() } else { w.to_string() }).collect();
+            let r = match patch_line(l, &words.join(" "), &ops, &shown) {
+                Ok(Patch::Same) => "same".to_string(),
+                Ok(Patch::Ops { edits, right }) => format!("patched {} ops, right {right:?} (was {})", edits.len(), l.rect[2]),
+                Err(e) => format!("REFUSED: {e}"),
+            };
+            println!("{:>3} {:?} [{}] {r}", i + 1, l.text.chars().take(50).collect::<String>(), l.base_font);
+        }
+    }
 
     fn toks(s: &str) -> Vec<(bool, String)> {
         text_tokens(s)

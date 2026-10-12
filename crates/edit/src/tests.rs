@@ -2377,3 +2377,44 @@ fn text_after_a_rewritten_run_on_the_same_line_stays_in_place() {
         assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01), "{t:?} moved: {a:?} → {b:?}");
     }
 }
+
+#[test]
+fn a_rewrapped_paragraph_that_starts_mid_line_keeps_its_left_edge() {
+    // Justified text: the paragraph's first line starts after a run in another font, its next
+    // lines at the margin, all ending at the same right edge.
+    let (one, two) = ("which are checks that verify", "that the control flow and types are");
+    let start = 72.0 + pdfcraft_fonts::helvetica_width(two, 12.0) - pdfcraft_fonts::helvetica_width(one, 12.0);
+    let content = format!(
+        "BT /F2 12 Tf 72 700 Td (ab) Tj ET BT /F1 12 Tf {start:.3} 700 Td ({one}) Tj ET BT /F1 12 Tf 72 686 Td ({two}) Tj 0 -14 Td (identical.) Tj ET"
+    );
+    let mut doc = text_page(&content);
+    let blocks = text::text_blocks(&doc, 0).unwrap();
+    let i = blocks.iter().position(|b| b.text.starts_with("which")).unwrap();
+    assert_eq!(blocks[i].lines.len(), 3, "{blocks:?}");
+    let right = blocks[i].rect[2];
+    text::replace_block(&mut doc, 0, i, "which are checks that verify that the control flow and the types are all identical to those seen.").unwrap();
+    let doc = reopen(&doc);
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let body: Vec<&text::TextLine> = lines.iter().filter(|l| l.base_font == "Helvetica").collect();
+    assert!((body[0].rect[0] - start).abs() < 0.5, "the first line keeps its start: {:?}", body[0].rect);
+    for l in &body[1..] {
+        assert!((l.rect[0] - 72.0).abs() < 0.5, "the other lines start at the margin: {:?}", l.rect);
+    }
+    for l in &body {
+        assert!(l.rect[2] <= right + 1.0, "no line runs past the paragraph: {:?} > {right}", l.rect);
+    }
+}
+
+#[test]
+fn letters_typed_into_tracked_text_are_tracked_like_the_word_they_replace() {
+    // Every pair of letters is set 30/1000 em apart (tracking, as some writers draw text).
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td [(T) -30 (h) -30 (e) ( ) (w) -30 (o) -30 (r) -30 (d)] TJ ET");
+    assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "The word");
+    let width = |d: &Document| text::text_lines(d, 0).unwrap()[0].rect[2];
+    let before = width(&doc);
+    text::replace_line(&mut doc, 0, 0, "The drow").unwrap();
+    let doc = reopen(&doc);
+    let s = streams(&doc, 0).join("\n");
+    assert!(s.contains("(T) -30 (h) -30 (e) ( d) -30 (r) -30 (o) -30 (w)") || s.contains("-30 (r) -30 (o) -30 (w)"), "{s}");
+    assert!((width(&doc) - before).abs() < 0.01, "the reversed word keeps the line's width");
+}
