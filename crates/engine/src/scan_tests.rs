@@ -584,7 +584,7 @@ fn scan_corpus_report() {
     let mut serif = [[0usize; 2]; 3];
     let mut italic = [[0usize; 2]; 2];
     let mut bold = [[0usize; 2]; 2];
-    let mut pasted: Vec<(String, f64, f64, f64, u128, u128)> = Vec::new();
+    let mut pasted: Vec<(String, f64, f64, f64, u128, u128, bool)> = Vec::new();
     for name in &names {
         let Some((dpi, truth)) = read_truth(&truth_dir.join(format!("{name}.tsv"))) else { continue };
         let cached = out.join("ocr").join(format!("{name}.pdf"));
@@ -641,6 +641,7 @@ fn scan_corpus_report() {
             let wi = words.len() / 2;
             let Some(w) = words.get(wi).filter(|w| w.chars().count() >= 4 && w.chars().all(char::is_alphabetic)) else { continue };
             let new = reversed_word(w);
+            let auto_raster = pdfcraft_edit::scan_look(&doc, 0, i).is_ok_and(|l| l.scan_matched);
             // Word boxes along the line by their share of its characters.
             let total: usize = words.iter().map(|w| w.chars().count() + 1).sum();
             let span = l.rect[2] - l.rect[0];
@@ -694,7 +695,7 @@ fn scan_corpus_report() {
                 "PASTED {name} line {i} {w:?}->{new:?}: vector {pv:.3} (sharp {:.2}/{:.2} dens {:.2}/{:.2} grain {:.3}/{:.3}) | raster {pr:.3} (sharp {:.2}/{:.2} dens {:.2}/{:.2} grain {:.3}/{:.3})",
                 ev.sharp, nv.sharp, ev.density, nv.density, ev.grain, nv.grain, er.sharp, nr.sharp, er.density, nr.density, er.grain, nr.grain
             );
-            pasted.push((format!("{name}#{i}"), *pv, *pr, dpi, *tv, *tr));
+            pasted.push((format!("{name}#{i}"), *pv, *pr, dpi, *tv, *tr, auto_raster));
             // Crop: the line, padded; original, vector and raster stacked.
             let [x0, y0, x1, y1] = to_px_box(l.rect, k, page_h, 6.0);
             let (x1, y1) = (x1.min(w0 - 1), y1.min(h0 - 1));
@@ -724,9 +725,20 @@ fn scan_corpus_report() {
     if !pasted.is_empty() {
         let n = pasted.len() as f64;
         let (mv, mr) = (pasted.iter().map(|p| p.1).sum::<f64>() / n, pasted.iter().map(|p| p.2).sum::<f64>() / n);
-        eprintln!("PASTED-ON mean over {} edits: vector {mv:.3}, raster {mr:.3}", pasted.len());
+        let ma = pasted.iter().map(|p| if p.6 { p.2 } else { p.1 }).sum::<f64>() / n;
+        let picked = pasted.iter().filter(|p| p.6).count();
+        eprintln!("PASTED-ON mean over {} edits: vector {mv:.3}, raster {mr:.3}, auto {ma:.3} (raster chosen for {picked})", pasted.len());
         for p in &pasted {
-            eprintln!("PASTED  {:<48} dpi {:>4} vector {:.3} raster {:.3} ({} ms / {} ms)", p.0, p.3, p.1, p.2, p.4, p.5);
+            eprintln!(
+                "PASTED  {:<48} dpi {:>4} vector {:.3} raster {:.3} auto={} ({} ms / {} ms)",
+                p.0,
+                p.3,
+                p.1,
+                p.2,
+                if p.6 { "raster" } else { "vector" },
+                p.4,
+                p.5
+            );
         }
     }
 }

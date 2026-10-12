@@ -30,6 +30,7 @@
 mod ink;
 mod layer;
 mod look;
+mod placed;
 mod raster;
 
 use pdfcraft_content::{Matrix, Pieces};
@@ -38,7 +39,6 @@ use pdfcraft_fonts::faces::{Face, GlyphPath};
 
 use crate::EditError;
 use crate::added::{Align, Family};
-use crate::images::PageImage;
 use crate::text::{BlockStyle, LineEdit, ShownWord, TextLine};
 use layer::LayerWord;
 use look::{Frame, Measure, Rng};
@@ -97,13 +97,13 @@ pub struct ScanLook {
 }
 
 /// Mark the lines that are recognised text over a scan: invisible, with their centre on an
-/// image the page draws.
+/// image the page shows (drawn by the page or by a form it draws).
 pub(crate) fn mark_scanned(doc: &Document, page: usize, lines: &mut [TextLine]) {
     if !lines.iter().any(|l| l.invisible) {
         return;
     }
-    let Ok(images) = crate::images::page_images(doc, page) else { return };
-    let rects: Vec<[f64; 4]> = images.iter().filter(|i| !i.is_form && i.width > 1 && i.height > 1).map(|i| i.rect).collect();
+    let Ok(images) = placed::shown_images(doc, page) else { return };
+    let rects: Vec<[f64; 4]> = images.iter().filter(|i| i.width > 1 && i.height > 1).map(|i| i.rect).collect();
     for l in lines.iter_mut() {
         let c = centre(l.rect);
         l.scanned = l.invisible && !l.vertical && !l.rtl && !l.words.is_empty() && rects.iter().any(|r| inside(r, c));
@@ -145,7 +145,7 @@ fn dot(a: [f64; 2], b: [f64; 2]) -> f64 {
 
 /// The page image under a line, decoded.
 struct Scan {
-    image: PageImage,
+    image: placed::ShownImage,
     dict: Dict,
     raster: Raster,
     /// User space → image unit square.
@@ -153,14 +153,15 @@ struct Scan {
 }
 
 impl Scan {
-    /// The topmost image the page draws under `at` (user space).
+    /// The topmost image the page shows under `at` (user space).
     fn under(doc: &Document, page: usize, at: [f64; 2]) -> Result<Scan, EditError> {
-        let images = crate::images::page_images(doc, page)?;
-        let image =
-            images.into_iter().rev().find(|i| !i.is_form && i.width > 1 && i.height > 1 && i.object.is_some() && inside(&i.rect, at)).ok_or_else(
-                || EditError::Invalid("this text is not over an image the page draws itself (the scan may be inside a form XObject)".into()),
-            )?;
-        let obj = doc.get(image.object.ok_or_else(|| EditError::Invalid("the scan image has no object".into()))?);
+        let images = placed::shown_images(doc, page)?;
+        let image = images
+            .into_iter()
+            .rev()
+            .find(|i| i.width > 1 && i.height > 1 && inside(&i.rect, at))
+            .ok_or_else(|| EditError::Invalid("this text is not over an image the page shows".into()))?;
+        let obj = doc.get(image.object);
         let Object::Stream(s) = &*obj else { return Err(EditError::Invalid("the scan image is not a stream".into())) };
         let raster = Raster::load(doc, s)?;
         let inverse = Matrix(image.matrix).invert().ok_or_else(|| EditError::Invalid("the scan image has no area".into()))?;
@@ -335,10 +336,14 @@ fn dpi(scan: &Scan, ml: &Measured) -> f64 {
     if s > 1e-9 { 72.0 / s } else { 0.0 }
 }
 
+/// What [`look::edge_blur`] reads on perfectly sharp letters sampled by pixels (anti-aliased
+/// edges, read between pixel centres), measured on letters drawn by [`ink`] without blur.
+pub(crate) const SHARP_EDGE: f64 = 0.57;
+
 /// The blur new letters need on top of a pixel's own area (σ, pixels) to look like letters whose
-/// edges read as `total` (a perfectly sharp edge sampled by pixels reads as about 0.31).
-fn extra_blur(total: Option<f64>) -> f64 {
-    total.map_or(0.0, |s| (s * s - 0.0975).max(0.0).sqrt())
+/// edges read as `total`.
+pub(crate) fn extra_blur(total: Option<f64>) -> f64 {
+    total.map_or(0.0, |s| (s * s - SHARP_EDGE * SHARP_EDGE).max(0.0).sqrt())
 }
 
 /// Whether [`ScanInk::Auto`] draws into this scan: below 250 dpi, visibly soft edges, grainy
@@ -863,9 +868,7 @@ fn finish(
     });
     let contents = crate::text::rewritten_contents(doc, &streams, new_data);
     let mut res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-    let mut xo = res.get(b"XObject").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()).unwrap_or_default();
-    xo.set(scan.image.name.clone().into_bytes(), Object::Ref(image));
-    res.set(b"XObject".to_vec(), Object::Dict(xo));
+    placed::put_image(doc, &mut res, &scan.image, image)?;
     let mut fonts = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
     if !layer.fonts.is_empty() {
         let empty = doc.add(Object::Stream(pdfcraft_cos::Stream::flate(Dict::new(), b"")));

@@ -416,3 +416,41 @@ mod tests {
         assert!((row - 4.0).abs() < 0.3, "{row}");
     }
 }
+
+#[cfg(test)]
+mod calibration {
+    use super::*;
+    use crate::scan::look::{Frame, edge_blur};
+    use crate::scan::raster::{Codec, Model};
+
+    /// Stems 4.3 px wide every 11.7 px drawn at `blur`, paper 230 and ink 20: the softness the
+    /// scan's edge reading gives them.
+    pub(crate) fn measured(blur: f64) -> f64 {
+        let (w, h) = (400usize, 60usize);
+        let bar = GlyphPath { ops: b"0 0 m 430 0 l 430 1000 l 0 1000 l h".to_vec(), advance: 1.0, bbox: [0.0, 0.0, 430.0, 1000.0] };
+        let placed: Vec<Placed> =
+            (0..30).map(|i| Placed { glyph: &bar, to_px: Matrix([0.01, 0.0, 0.0, -0.04, 20.0 + i as f64 * 11.7, 50.0]) }).collect();
+        let look = InkLook { blur, stroke: None, origin: [0.0, 50.0], up: [0.0, -1.0], band: (0.0, 0.0) };
+        let g = coverage(&placed, &look, w, h).unwrap();
+        let mut data = vec![230u8; w * h];
+        for gy in 0..g.h {
+            for gx in 0..g.w {
+                let c = g.v[gy * g.w + gx];
+                let (x, y) = (g.x0 as usize + gx, g.y0 as usize + gy);
+                data[y * w + x] = (230.0 - 210.0 * c).round() as u8;
+            }
+        }
+        let r = Raster::for_tests(w, h, 1, 8, data, Model::Gray, Codec::Lossless);
+        let line = Frame::of([10.0, 52.0], [390.0, 52.0], [10.0, 8.0]).unwrap();
+        edge_blur(&r, &line, (0.0, 190.0), (15.0, 30.0), 230.0, 20.0).unwrap()
+    }
+
+    #[test]
+    fn crisp_edges_read_as_the_sharp_baseline() {
+        let crisp = measured(0.0);
+        let soft = measured(1.0);
+        eprintln!("CALIBRATION crisp {crisp:.3} soft(1.0) {soft:.3}");
+        assert!((crisp - crate::scan::SHARP_EDGE).abs() < 0.06, "{crisp}");
+        assert!((crate::scan::extra_blur(Some(soft)) - 1.0).abs() < 0.2, "{soft}");
+    }
+}

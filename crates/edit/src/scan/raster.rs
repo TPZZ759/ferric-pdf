@@ -1,7 +1,9 @@
 //! A page image's samples, for editing the text of a scan: an image XObject decoded to one
 //! byte per sample (its raw values, so writing them back keeps the colour space, the `/Decode`
 //! array and the masks as they were), the colour each pixel shows, and the image encoded again
-//! (a JPEG stays a JPEG, at quality 90; anything else becomes Flate with a PNG predictor).
+//! (a JPEG stays a JPEG, at quality 90; anything else becomes Flate with a PNG predictor; a
+//! JPEG 2000 image becomes a JPEG at quality 90 when it is photographic, else Flate; CMYK and
+//! palette JPEGs become Flate, as no lossy step should touch them twice).
 
 use pdfcraft_cos::{Dict, Document, Object, Stream};
 
@@ -34,6 +36,8 @@ pub(crate) enum Model {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Codec {
     Jpeg,
+    /// JPEG 2000 (`JPXDecode`): decoded here, written back as JPEG or Flate.
+    Jpx,
     /// Flate, LZW, RunLength, ASCII filters, or none: written back as Flate.
     Lossless,
 }
@@ -202,6 +206,10 @@ impl Raster {
         }
         let (w, h) = (w as usize, h as usize);
         let mask = matches!(d.get(b"ImageMask").map(|v| doc.resolve(v)).as_deref(), Some(Object::Bool(true)));
+        let filters = filter_names(doc, d);
+        if matches!(filters.as_slice(), [f] if f.as_slice() == b"JPXDecode") && !mask {
+            return Self::load_jpx(doc, s, w, h);
+        }
         let (model, n) = if mask {
             (Model::Stencil { paint: 0 }, 1)
         } else {
@@ -214,7 +222,6 @@ impl Raster {
         if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
             return Err(unsupported(&format!("{bpc} bits per sample")));
         }
-        let filters = filter_names(doc, d);
         let codec_of = |f: &[u8]| match f {
             b"DCTDecode" | b"DCT" => Some(Codec::Jpeg),
             b"FlateDecode" | b"Fl" | b"LZWDecode" | b"LZW" | b"RunLengthDecode" | b"RL" | b"ASCII85Decode" | b"A85" | b"ASCIIHexDecode" | b"AHx"
@@ -230,7 +237,7 @@ impl Raster {
             && let Some(f) = filters.iter().find(|f| codec_of(f).is_none())
         {
             let what = match f.as_slice() {
-                b"JPXDecode" => "JPEG 2000 images aren't supported yet".to_string(),
+                b"JPXDecode" => "a JPEG 2000 image behind another filter".to_string(),
                 b"JBIG2Decode" | b"CCITTFaxDecode" | b"CCF" => "a bi-level image behind another filter".to_string(),
                 other => format!("filter {} isn't supported", String::from_utf8_lossy(other)),
             };
@@ -247,18 +254,22 @@ impl Raster {
                 if filters.len() != 1 {
                     return Err(unsupported("a JPEG behind another filter"));
                 }
-                if n == 4 {
-                    return Err(unsupported("CMYK JPEG images aren't supported yet"));
-                }
-                decode_jpeg(&s.raw, w, h, n)?
+                if n == 4 { decode_cmyk_jpeg(&s.raw, w, h)? } else { decode_jpeg(&s.raw, w, h, n)? }
             }
-            Codec::Lossless => {
+            Codec::Jpx | Codec::Lossless => {
                 let bytes = (w * n * bpc as usize).div_ceil(8) * h;
                 let raw = s.decoded_within(bytes.saturating_add(1 << 16)).map_err(|e| unsupported(&e.to_string()))?;
                 unpack(&raw, w, h, n, bpc as usize).ok_or_else(|| unsupported("its data is incomplete"))?
             }
         };
         let bpc: u8 = if codec == Codec::Jpeg || bpc == 16 { 8 } else { bpc as u8 };
+        Ok(Self::with_decode(doc, d, w, h, n, bpc, data, model, codec))
+    }
+
+    /// The raster of decoded samples, with `d`'s `/Decode` array (when it fits) giving what each
+    /// raw value stands for.
+    #[allow(clippy::too_many_arguments)]
+    fn with_decode(doc: &Document, d: &Dict, w: usize, h: usize, n: usize, bpc: u8, data: Vec<u8>, model: Model, codec: Codec) -> Raster {
         let max = f32::from(((1u16 << bpc) - 1) as u8);
         // The decode array: per channel, the value raw 0 and raw max stand for.
         let default = if matches!(model, Model::Indexed(_)) { (0.0, max) } else { (0.0, 1.0) };
@@ -281,7 +292,63 @@ impl Raster {
             Model::Stencil { .. } => Model::Stencil { paint: if lut.first().and_then(|l| l.first()).is_some_and(|v| *v > 0.5) { 1 } else { 0 } },
             m => m,
         };
-        Ok(Raster { w, h, n, bpc, data, model, codec, lut })
+        Raster { w, h, n, bpc, data, model, codec, lut }
+    }
+
+    /// Decode a JPEG 2000 image XObject (ISO 32000-2 §7.4.9): its colour space is the
+    /// dictionary's when it has one, else the codestream's; a palette is resolved to colours
+    /// unless the dictionary's colour space is the palette (`/Indexed`).
+    fn load_jpx(doc: &Document, s: &Stream, w: usize, h: usize) -> Result<Raster, EditError> {
+        let d = &s.dict;
+        let given = d.get(b"ColorSpace").map(|cs| model_of(doc, cs, 0)).transpose()?;
+        let indexed = matches!(given, Some((Model::Indexed(_), _)));
+        let settings = hayro_jpeg2000::DecodeSettings { resolve_palette_indices: !indexed, ..Default::default() };
+        let image = hayro_jpeg2000::Image::new(&s.raw, &settings).map_err(|e| unsupported(&format!("its JPEG 2000 data can't be read ({e:?})")))?;
+        if image.width() as usize != w || image.height() as usize != h {
+            return Err(unsupported("its JPEG 2000 data is a different size than the image says"));
+        }
+        let channels = usize::from(image.color_space().num_channels());
+        let alpha = image.has_alpha();
+        let smask_in_data = d.get(b"SMaskInData").map(|v| doc.resolve(v)).and_then(|v| v.as_int()).unwrap_or(0);
+        if alpha && smask_in_data != 0 {
+            return Err(unsupported("a JPEG 2000 image whose transparency is in its own data"));
+        }
+        let own = match image.color_space() {
+            hayro_jpeg2000::ColorSpace::Gray => Some(Model::Gray),
+            hayro_jpeg2000::ColorSpace::RGB => Some(Model::Rgb),
+            hayro_jpeg2000::ColorSpace::CMYK => Some(Model::Cmyk),
+            other => match other.num_channels() {
+                1 => Some(Model::Gray),
+                3 => Some(Model::Rgb),
+                4 => Some(Model::Cmyk),
+                _ => None,
+            },
+        };
+        let (model, n) = match given {
+            Some((m, n)) if n == channels => (m, n),
+            Some(_) => return Err(unsupported("its JPEG 2000 data has a different number of colours than its colour space")),
+            None => (own.ok_or_else(|| unsupported("its JPEG 2000 colour space"))?, channels),
+        };
+        let stride = channels + usize::from(alpha);
+        if (w as u64).saturating_mul(h as u64).saturating_mul(stride as u64) > MAX_BYTES {
+            return Err(unsupported("it is too large"));
+        }
+        let decoded = image.decode().map_err(|e| unsupported(&format!("its JPEG 2000 data can't be read ({e:?})")))?;
+        let data: Vec<u8> = if alpha { decoded.chunks(stride).flat_map(|px| px.iter().take(channels).copied()).collect() } else { decoded };
+        if data.len() != w * h * n {
+            return Err(unsupported("its JPEG 2000 data is incomplete"));
+        }
+        Ok(Self::with_decode(doc, d, w, h, n, 8, data, model, Codec::Jpx))
+    }
+
+    /// Whether the image looks photographic (many lightness levels), so a lossy codec suits it.
+    fn photographic(&self) -> bool {
+        let mut seen = [false; 256];
+        let every = (self.w * self.h / 65_536).max(1);
+        for p in (0..self.w * self.h).step_by(every) {
+            seen[self.lum(p).round().clamp(0.0, 255.0) as usize] = true;
+        }
+        seen.iter().filter(|s| **s).count() >= 64
     }
 
     /// A raster from samples, with the default decode array.
@@ -347,7 +414,22 @@ impl Raster {
             d.remove(k);
         }
         d.set(b"BitsPerComponent".to_vec(), Object::Int(i64::from(self.bpc)));
-        if self.codec == Codec::Jpeg {
+        d.remove(b"SMaskInData");
+        // A JPEG 2000 image may leave its colour space to the codestream; the new data can't.
+        if d.get(b"ColorSpace").is_none() && !matches!(self.model, Model::Stencil { .. }) {
+            let cs = match self.model {
+                Model::Rgb => "DeviceRGB",
+                Model::Cmyk => "DeviceCMYK",
+                _ => "DeviceGray",
+            };
+            d.set(b"ColorSpace".to_vec(), Object::name(cs));
+        }
+        let lossy = match self.codec {
+            Codec::Jpeg => matches!(self.model, Model::Gray | Model::Rgb | Model::Tint),
+            Codec::Jpx => matches!(self.model, Model::Gray | Model::Rgb) && self.photographic(),
+            Codec::Lossless => false,
+        };
+        if lossy && matches!(self.n, 1 | 3) {
             let mut out = Vec::new();
             let ty = if self.n == 1 { image::ExtendedColorType::L8 } else { image::ExtendedColorType::Rgb8 };
             let (w, h) = (
@@ -509,6 +591,21 @@ fn decode_jbig2(doc: &Document, d: &Dict, raw: &[u8], w: usize, h: usize) -> Res
     let mut bits = Jbig2Bits(Bits::new(w, h, 1));
     image.decode(&mut bits).map_err(|e| unsupported(&format!("its JBIG2 data can't be read ({e:?})")))?;
     bits.0.finish().ok_or_else(|| unsupported("its JBIG2 data is incomplete"))
+}
+
+/// Decode a CMYK JPEG to its raw CMYK samples (as stored; `/Decode` says what they mean, as
+/// Adobe's inverted CMYK JPEGs need).
+fn decode_cmyk_jpeg(raw: &[u8], w: usize, h: usize) -> Result<Vec<u8>, EditError> {
+    let options = zune_core::options::DecoderOptions::default()
+        .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::CMYK)
+        .set_max_width(w)
+        .set_max_height(h);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(raw), options);
+    let data = dec.decode().map_err(|e| unsupported(&format!("its JPEG data can't be read ({e:?})")))?;
+    if dec.output_colorspace() != Some(zune_core::colorspace::ColorSpace::CMYK) || data.len() != w * h * 4 {
+        return Err(unsupported("its JPEG data is not CMYK as its colour space says"));
+    }
+    Ok(data)
 }
 
 fn decode_jpeg(raw: &[u8], w: usize, h: usize, n: usize) -> Result<Vec<u8>, EditError> {
