@@ -2431,3 +2431,11 @@ fn a_word_drawn_a_glyph_at_a_time_is_retyped_where_it_started() {
     assert!(s.contains("5 0 Td (x) Tj"), "the glyphs after the word keep their places: {s}");
     assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "cba x");
 }
+
+#[test]
+fn a_font_operator_with_a_stray_operand_is_read_from_its_last_two() {
+    // "/ /F1 24 Tf": the font and size are the last two operands.
+    let doc = text_page("BT / /F1 24 Tf 72 700 Td (Large) Tj ET");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!((lines[0].text.as_str(), lines[0].size, lines[0].base_font.as_str()), ("Large", 24.0, "Helvetica"));
+}

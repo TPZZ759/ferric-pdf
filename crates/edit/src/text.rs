@@ -379,8 +379,11 @@ fn interpret(
             }
             b"w" => ts.line_width = Some(op.clone()),
             b"Tf" => {
-                ts.size = op.num(1).unwrap_or(ts.size);
-                if let Some(name) = op.name(0) {
+                // The last two operands, as lenient readers take them (writers have been seen to
+                // put a stray name before the font's).
+                let n = op.operands.len();
+                ts.size = op.num(n.saturating_sub(1)).unwrap_or(ts.size);
+                if let Some(name) = op.name(n.saturating_sub(2)) {
                     let m = cache.entry(name.to_vec()).or_insert_with(|| {
                         Rc::new(
                             fonts_res
@@ -1647,7 +1650,7 @@ fn one_line_change(lines: &[TextLine], b: &TextBlock, new: &str, crop_right: f64
 
 /// The size of the last `Tf` before operator `at`.
 fn font_size_before(ops: &[Op], at: usize) -> Option<f64> {
-    ops[..at].iter().rev().find(|o| o.is("Tf")).and_then(|o| o.num(1))
+    ops.get(..at)?.iter().rev().find(|o| o.is("Tf")).and_then(|o| o.num(o.operands.len().saturating_sub(1)))
 }
 
 /// The operators of every line drawn in the same area as one of `rects`. Documents sometimes
