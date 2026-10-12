@@ -855,7 +855,6 @@ fn cause(r: &Identity, page: Option<&PageUse>) -> &'static str {
     let f = page.fonts.get(&r.font).copied().unwrap_or_default();
     let checks: [(bool, &'static str); 13] = [
         (f.type3, "type3"),
-        (f.no_unicode, "encoding/no-ToUnicode"),
         (f.render, "render-mode"),
         (f.clip, "clipping"),
         (f.rotated || page.rotated, "rotated"),
@@ -865,6 +864,7 @@ fn cause(r: &Identity, page: Option<&PageUse>) -> &'static str {
         (f.colour, "colour"),
         (f.char_spacing || f.word_spacing, "spacing-Tc/Tw"),
         (f.kerning, "kerning-TJ"),
+        (f.no_unicode, "encoding/no-ToUnicode"),
         (page.streams > 1, "multi-stream"),
         (true, "other"),
     ];
@@ -904,7 +904,15 @@ fn page_uses(path: &Path, pages: &[u64]) -> HashMap<u64, PageUse> {
                 let subtype = font.get(b"Subtype").ok().and_then(|s| s.as_name().ok()).unwrap_or(b"");
                 let e = pu.fonts.entry(base.clone()).or_default();
                 e.type3 |= subtype == b"Type3";
-                e.no_unicode |= !font.has(b"ToUnicode") && !is_standard14(&base);
+                // Without ToUnicode, text is read through the encoding: only Differences (glyph names)
+                // make that a guess.
+                let differences = font
+                    .get(b"Encoding")
+                    .ok()
+                    .and_then(|e| doc.dereference(e).ok())
+                    .and_then(|(_, e)| e.as_dict().ok())
+                    .is_some_and(|e| e.has(b"Differences"));
+                e.no_unicode |= !font.has(b"ToUnicode") && !is_standard14(&base) && (differences || subtype == b"Type3");
                 names.insert(name, base);
             }
         }
