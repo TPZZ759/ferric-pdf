@@ -2354,3 +2354,5 @@ fn horizontal_east_asian_text_is_not_mistaken_for_vertical() {
     let lines = text::text_lines(&doc, 0).unwrap();
     assert_eq!((lines.len(), lines[0].vertical, lines[0].text.as_str()), (1, false, "日本語文"));
 }
+
+mod rotated;

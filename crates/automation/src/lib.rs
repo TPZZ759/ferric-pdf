@@ -69,6 +69,18 @@ impl std::error::Error for ToolError {}
 
 type Result<T> = std::result::Result<T, ToolError>;
 
+/// A text baseline's user-space angle (degrees counter-clockwise) as it is displayed on a page
+/// turned `rotation` degrees clockwise, in (-180, 180], to two decimals.
+fn displayed_angle(angle: f64, rotation: u16) -> f64 {
+    let mut a = (angle - f64::from(rotation)) % 360.0;
+    if a > 180.0 {
+        a -= 360.0;
+    } else if a <= -180.0 {
+        a += 360.0;
+    }
+    (a * 100.0).round() / 100.0 + 0.0
+}
+
 fn failed(e: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(e.to_string())
 }
@@ -336,6 +348,9 @@ impl Automation {
                             "rect": [r(u[0].min(v[0])), r(u[1].min(v[1])), r(u[0].max(v[0])), r(u[1].max(v[1]))],
                             "font": l.base_font,
                             "size": (l.size * 100.0).round() / 100.0,
+                            // The baseline's direction as displayed, degrees counter-clockwise (90 reads upwards);
+                            // `rect` is the bounding box of the (possibly turned) text.
+                            "angle": displayed_angle(l.angle, info.rotation),
                         })
                     })
                     .collect();
@@ -425,6 +440,7 @@ impl Automation {
                             "rect": [r(u[0].min(v[0])), r(u[1].min(v[1])), r(u[0].max(v[0])), r(u[1].max(v[1]))],
                             "font": b.base_font,
                             "size": (b.size * 100.0).round() / 100.0,
+                            "angle": displayed_angle(b.angle, info.rotation),
                         })
                     })
                     .collect();
