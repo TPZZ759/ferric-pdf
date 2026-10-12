@@ -100,8 +100,8 @@ features total).
 |---|---|---|---|
 | Searchable image (invisible text layer) | yes | yes (Tr 3 text fitted to word boxes; invisible Type 3 fonts with ToUnicode for any script) | good |
 | Editable text and images output | yes | no | none |
-| Languages | dozens (Latin with accents, Cyrillic, Greek, CJK, Arabic, Hebrew, Indic) | 66: Latin with accents, Chinese, Japanese, Korean, Cyrillic, Greek, Arabic script, Devanagari, Thai, Tamil, Telugu (PP-OCR models). No Hebrew or Vietnamese | **good** (#744) |
-| Deskew, rotation, despeckle, background and halo removal, descreen | yes | no | none |
+| Languages | dozens (Latin with accents, Cyrillic, Greek, CJK, Arabic, Hebrew, Indic) | 66 plus automatic detection: Latin with accents, Chinese, Japanese, Korean, Cyrillic, Greek, Arabic script (with Western digits), Devanagari, Thai, Tamil, Telugu (PP-OCR models). No Hebrew or Vietnamese | **good** (#744) |
+| Deskew, rotation, despeckle, background and halo removal, descreen | yes | deskew (±10°), despeckle, background flattening, show-through removal; no 90°/180° rotation or descreen | partial |
 | Camera images (edges, perspective, whiteboard, card) | yes | no | none |
 | MRC (adaptive) compression, PDF/A output of scans | yes | no | none |
 
@@ -109,6 +109,7 @@ features total).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-10-13 | minor | OCR: scan clean-up (deskew, despeckle, background, show-through) and automatic language |
 | 2026-10-11 | minor | #773: inferred tables have no invented borders; rotated or overlapping invoice pages use floating shapes and page sections. Full Office layout fidelity remains partial. |
 | 2026-10-11 | minor | Encrypted PDF row: written files open in Acrobat DC (#774, fixed by #836). FDF row: #807, #809 and #819 fixed |
 | 2026-10-10 | major | Created from Acrobat 26.002.21931's `CFBundleDocumentTypes`, Acrobat's public Create/Export documentation, and PdfCraft's code and checklist |

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use pdfcraft_render::{PageInfo, PageRenderer, RenderConfig, RenderRequest, RequestKind};
 
-pub use pdfcraft_ocr::{LANGUAGES, Models, Ocr, OcrError, PlacedWord, Script, language_name, script};
+pub use pdfcraft_ocr::{AUTO, LANGUAGES, LOW_CONFIDENCE, Models, Ocr, OcrError, PlacedWord, Script, language_for, language_name, script};
 
 use crate::{DocId, Edit, EditError, Session};
 
@@ -19,11 +19,15 @@ pub struct OcrSettings {
     /// Resolution pages are rendered at for recognition (Acrobat's "Downsample to" choices).
     pub dpi: f32,
     /// Language code from [`LANGUAGES`]: it picks the recognition model ([`pdfcraft_ocr::script`]).
+    /// [`AUTO`] tells the script from the first page with text and reads the rest of the pages
+    /// with the same model.
     pub language: String,
     /// Leave pages that already have text alone (Acrobat reports "page contains renderable
     /// text" and skips them). When `false`, such pages are read too (a picture on a page that
     /// also has text, #1028) and only the words that aren't already there are added.
     pub skip_text_pages: bool,
+    /// Read with the larger, slower models (when installed: [`Models::accurate`]).
+    pub accurate: bool,
 }
 
 /// A recognised word whose box is at least this much covered by the page's own text is that
@@ -47,7 +51,7 @@ fn covered(word: [f32; 4], text: &[[f32; 4]]) -> f32 {
 
 impl Default for OcrSettings {
     fn default() -> Self {
-        OcrSettings { dpi: 300.0, language: "en".into(), skip_text_pages: true }
+        OcrSettings { dpi: 300.0, language: "en".into(), skip_text_pages: true, accurate: false }
     }
 }
 
@@ -60,6 +64,12 @@ pub struct OcrPage {
     pub already_on_page: usize,
     /// Why the page was not read, if it was skipped.
     pub skipped: Option<String>,
+    /// The mean confidence of its words (0 to 1; 0 when none were read).
+    pub confidence: f32,
+    /// How many words were read with less than [`LOW_CONFIDENCE`]: worth checking.
+    pub low_confidence_words: usize,
+    /// The model that read it (for [`AUTO`], the one detected).
+    pub script: Option<Script>,
 }
 
 impl OcrPage {
@@ -105,12 +115,21 @@ impl OcrJob {
         let mut r = PageRenderer::new(self.bytes.clone(), config);
         let mut out = Vec::new();
         let total = self.pages.len();
+        let mut language = self.settings.language.clone();
         for (done, &page) in self.pages.iter().enumerate() {
             if !progress(done, total) {
                 break;
             }
             let Some(info) = self.infos.get(page) else { continue };
-            let skip = |why: &str| OcrPage { page, words: Vec::new(), already_on_page: 0, skipped: Some(why.into()) };
+            let skip = |why: &str| OcrPage {
+                page,
+                words: Vec::new(),
+                already_on_page: 0,
+                skipped: Some(why.into()),
+                confidence: 0.0,
+                low_confidence_words: 0,
+                script: None,
+            };
             // The boxes of the page's own text (an earlier OCR layer's included), in view space.
             let existing: Vec<[f32; 4]> = r
                 .render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() })
@@ -130,23 +149,38 @@ impl OcrJob {
                 out.push(skip(&e));
                 continue;
             }
-            let lines = match ocr.recognize_language(&shot.rgba, shot.width, shot.height, &self.settings.language) {
-                Ok(l) => l,
+            let options = pdfcraft_ocr::Options { language: language.clone(), accurate: self.settings.accurate, ..Default::default() };
+            let read = match ocr.recognize_page(&shot.rgba, shot.width, shot.height, &options) {
+                Ok(p) => p,
                 Err(e) => {
                     out.push(skip(&e.to_string()));
                     continue;
                 }
             };
+            // Automatic detection settles on the script of the first page with text.
+            if language == AUTO
+                && read.lines.iter().any(|l| !l.words.is_empty())
+                && let Some(s) = read.script
+            {
+                language = language_for(s).to_string();
+            }
             let scale = shot.width as f32 / info.width.max(1e-3);
             let to_user = |x: f32, y: f32| {
                 let [u, v] = info.view_to_user(x / scale, y / scale);
                 [u as f64, v as f64]
             };
             // Words the page's own text already has are not added a second time.
-            let (fresh, already): (Vec<_>, Vec<_>) =
-                lines.iter().flat_map(|l| &l.words).partition(|w| covered(w.rect.map(|v| v / scale), &existing) < ALREADY_ON_PAGE);
+            let (fresh, already): (Vec<_>, Vec<_>) = read.words().partition(|w| covered(w.rect.map(|v| v / scale), &existing) < ALREADY_ON_PAGE);
             let words = fresh.into_iter().map(|w| PlacedWord::place(w, to_user)).collect();
-            out.push(OcrPage { page, words, already_on_page: already.len(), skipped: None });
+            out.push(OcrPage {
+                page,
+                words,
+                already_on_page: already.len(),
+                skipped: None,
+                confidence: read.confidence(),
+                low_confidence_words: read.low_confidence_words(),
+                script: read.script,
+            });
         }
         progress(total, total);
         out
