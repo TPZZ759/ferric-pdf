@@ -1915,6 +1915,16 @@ mod tests {
     }
 
     #[test]
+    fn a_word_drawn_after_its_neighbours_keeps_its_spaces() {
+        // "The fox" drawn first, "green" drawn last between them (an edited scan does this).
+        let mut v = Vec::new();
+        word(&mut v, "The", 10.0, 10.0, 6.0);
+        word(&mut v, "fox", 74.0, 10.0, 6.0);
+        word(&mut v, "green", 36.0, 10.0, 6.0);
+        assert_eq!(layout(v).plain_text(), "The green fox");
+    }
+
+    #[test]
     fn tracked_text_keeps_letters_together() {
         let mut v = Vec::new();
         word(&mut v, "CHAPTER", 10.0, 10.0, 9.0); // 3pt tracking between 6pt-wide letters

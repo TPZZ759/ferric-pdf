@@ -70,6 +70,18 @@ impl std::error::Error for ToolError {}
 
 type Result<T> = std::result::Result<T, ToolError>;
 
+/// A text baseline's user-space angle (degrees counter-clockwise) as it is displayed on a page
+/// turned `rotation` degrees clockwise, in (-180, 180], to two decimals.
+fn displayed_angle(angle: f64, rotation: u16) -> f64 {
+    let mut a = (angle - f64::from(rotation)) % 360.0;
+    if a > 180.0 {
+        a -= 360.0;
+    } else if a <= -180.0 {
+        a += 360.0;
+    }
+    (a * 100.0).round() / 100.0 + 0.0
+}
+
 fn failed(e: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(e.to_string())
 }
@@ -386,6 +398,10 @@ impl Automation {
                             "rect": [r(u[0].min(v[0])), r(u[1].min(v[1])), r(u[0].max(v[0])), r(u[1].max(v[1]))],
                             "font": l.base_font,
                             "size": (l.size * 100.0).round() / 100.0,
+                            // The baseline's direction as displayed, degrees counter-clockwise (90 reads upwards);
+                            // `rect` is the bounding box of the (possibly turned) text.
+                            "angle": displayed_angle(l.angle, info.rotation),
+                            "scanned": l.scanned,
                         })
                     })
                     .collect();
@@ -496,6 +512,8 @@ impl Automation {
                             "rect": [r(u[0].min(v[0])), r(u[1].min(v[1])), r(u[0].max(v[0])), r(u[1].max(v[1]))],
                             "font": b.base_font,
                             "size": (b.size * 100.0).round() / 100.0,
+                            "angle": displayed_angle(b.angle, info.rotation),
+                            "scanned": b.scanned,
                         })
                     })
                     .collect();
@@ -633,11 +651,23 @@ impl Automation {
                     return Err(ToolError::InvalidArgs(format!("line {line} is out of range: page {} has {n} lines", page + 1)));
                 }
                 let text = a.str("text")?.to_owned();
-                let mut out = self.apply(&a, Edit::EditTextLine { page, line: line as usize - 1, text })?;
+                let edit = match a.opt_int("word")? {
+                    Some(word) => {
+                        let words = self.doc(&a)?.text_lines(page).get(line as usize - 1).map_or(0, |l| l.text.split_whitespace().count());
+                        if word < 1 || word as usize > words {
+                            return Err(ToolError::InvalidArgs(format!("word {word} is out of range: line {line} has {words} words")));
+                        }
+                        Edit::EditTextWord { page, line: line as usize - 1, word: word as usize - 1, text }
+                    }
+                    None => Edit::EditTextLine { page, line: line as usize - 1, text },
+                };
+                let scanned = self.doc(&a)?.text_lines(page).get(line as usize - 1).is_some_and(|l| l.scanned);
+                let mut out = self.apply(&a, edit)?;
                 let after = self.doc(&a)?.text_lines(page);
                 if let Some(l) = after.get(line as usize - 1) {
                     out["line"] = json!({ "text": l.text, "font": l.base_font });
                 }
+                out["scanned"] = json!(scanned);
                 out
             }
             "doc_audit_space" => {

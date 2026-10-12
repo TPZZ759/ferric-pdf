@@ -3893,6 +3893,39 @@ fn ocr_recognize_reads_pictures_on_pages_with_text() {
     assert!(matches!(a.call("ocr_recognize", &json!({ "doc": doc, "skip_text_pages": "no" })), Err(ToolError::InvalidArgs(_))));
 }
 
+/// Edit text on a scan: recognised lines are listed as scanned, and text_edit repaints the scan
+/// (a word, then a line), with the new words found by search and the old ones gone; undoable.
+#[test]
+fn text_edit_on_a_scan_repaints_it_and_keeps_search_right() {
+    let dir = workdir("scan-edit");
+    let mut a = auto(&dir);
+    if ok(&mut a, "ocr_status", json!({}))["available"] != true {
+        eprintln!("skipped: OCR models not installed");
+        return;
+    }
+    let text = ok(&mut a, "doc_create", json!({ "from": "text", "text": "Quarterly report for the northern region" }))["doc"].as_u64().unwrap();
+    ok(&mut a, "doc_export_images", json!({ "doc": text, "folder": "scan", "dpi": 200, "pages": [1] }));
+    let png = std::fs::read_dir(dir.join("scan")).unwrap().next().unwrap().unwrap().path();
+    let scan = ok(&mut a, "doc_create", json!({ "from": "images", "paths": [png.to_string_lossy()] }))["doc"].as_u64().unwrap();
+    ok(&mut a, "ocr_recognize", json!({ "doc": scan }));
+    let lines = ok(&mut a, "text_lines", json!({ "doc": scan, "page": 1 }));
+    let line = lines["lines"].as_array().unwrap().iter().find(|l| l["text"].as_str().unwrap().to_lowercase().contains("northern")).unwrap().clone();
+    assert_eq!(line["scanned"], true, "{lines}");
+    let n = line["line"].as_u64().unwrap();
+    let words: Vec<String> = line["text"].as_str().unwrap().split_whitespace().map(str::to_lowercase).collect();
+    let k = words.iter().position(|w| w.contains("northern")).unwrap() + 1;
+    let r = ok(&mut a, "text_edit", json!({ "doc": scan, "page": 1, "line": n, "word": k, "text": "southern" }));
+    assert_eq!(r["scanned"], true, "{r}");
+    assert_eq!(ok(&mut a, "text_find", json!({ "doc": scan, "query": "southern" }))["count"], 1);
+    assert_eq!(ok(&mut a, "text_find", json!({ "doc": scan, "query": "northern" }))["count"], 0);
+    assert!(matches!(a.call("text_edit", &json!({ "doc": scan, "page": 1, "line": n, "word": 99, "text": "x" })), Err(ToolError::InvalidArgs(_))));
+    ok(&mut a, "edit_undo", json!({ "doc": scan }));
+    assert_eq!(ok(&mut a, "text_find", json!({ "doc": scan, "query": "northern" }))["count"], 1);
+    ok(&mut a, "text_edit", json!({ "doc": scan, "page": 1, "line": n, "text": "Annual summary for every region" }));
+    assert_eq!(ok(&mut a, "text_find", json!({ "doc": scan, "query": "annual summary" }))["count"], 1);
+    assert_eq!(ok(&mut a, "text_find", json!({ "doc": scan, "query": "quarterly" }))["count"], 0);
+}
+
 #[test]
 fn ocr_recognize_files_refuses_paths_outside_the_root() {
     let dir = workdir("ocr-files-root");

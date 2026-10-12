@@ -49,13 +49,16 @@ fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
     let mut rows: Vec<Vec<usize>> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let joins = rows.last().and_then(|r| r.last()).and_then(|i| lines.get(*i)).is_some_and(|prev| {
-            let gap = line.rect[0] - prev.rect[2];
+            // Measured in the previous run's own frame (rotated and mirrored text included):
+            // `across` is how far off its baseline the run starts, `gap` how far after its end.
+            let (along, across) = prev.origin.frame.coords(line.origin.frame.origin);
+            let gap = along - prev.origin.frame.u[1];
             // A vertical line is a paragraph of its own.
             !prev.vertical
                 && !line.vertical
                 && (mixed || same_style(prev, line))
                 && same_plane(prev, line)
-                && (prev.origin.baseline - line.origin.baseline).abs() < prev.size.min(line.size) * 0.2
+                && across.abs() < prev.size.min(line.size) * 0.2
                 && gap >= -prev.size.min(line.size) * 0.2
                 && gap < prev.size.max(line.size) * 1.5
                 // Separate same-style text objects that merely touch or overlap, with no space
@@ -81,9 +84,25 @@ fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
             let Some(prev_row) = block.rows.last() else { return false };
             let Some(prev) = prev_row.first().and_then(|i| lines.get(*i)) else { return false };
             let Some(pr) = row_rect(prev_row, lines) else { return false };
-            let gap = prev.origin.baseline - first.origin.baseline;
+            let gap = geometry::line_gap(&prev.origin.frame, &first.origin.frame);
             let tol = prev.size.max(first.size).max(1.0);
-            let aligned = (pr[0] - rect[0]).abs() < tol || ((pr[0] + pr[2] - rect[0] - rect[2]) / 2.0).abs() < tol || (pr[2] - rect[2]).abs() < tol;
+            // Upright rows compare their boxes; turned ones their edges along their own baseline.
+            let aligned = if prev.upright() && first.upright() {
+                (pr[0] - rect[0]).abs() < tol || ((pr[0] + pr[2] - rect[0] - rect[2]) / 2.0).abs() < tol || (pr[2] - rect[2]).abs() < tol
+            } else {
+                geometry::aligned(&prev.origin.frame, &first.origin.frame, tol)
+            };
+            // Recognised lines of a scan: each line has its own size (its box), and a scan's
+            // line spacing wobbles a little.
+            if prev.scanned || first.scanned {
+                return prev.scanned
+                    && first.scanned
+                    && prev.stream == first.stream
+                    && (prev.size - first.size).abs() < prev.size.max(first.size) * 0.25
+                    && (pr[0] - rect[0]).abs() < first.size.max(1.0) * 1.5
+                    && gap > first.size * 0.7
+                    && gap < first.size * 2.2;
+            }
             // Right-to-left lines an edit wrote may start in a fallback font; a vertical line is
             // a paragraph of its own.
             !prev.vertical
@@ -111,6 +130,8 @@ fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
                 rows: Vec::new(),
                 rtl: first.rtl,
                 vertical: first.vertical,
+                angle: first.angle,
+                scanned: first.scanned,
             });
         }
         let Some(block) = blocks.last_mut() else { continue };
@@ -677,8 +698,7 @@ pub(super) fn rewrite_styled_block(
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
     let members: Vec<_> = block.lines.iter().filter_map(|i| lines.get(*i)).collect();
-    let rects: Vec<_> = members.iter().map(|l| l.rect).collect();
-    let mut drop = coincident_ops(lines, &rects);
+    let mut drop = coincident_ops(lines, &members);
     drop.extend(members.iter().flat_map(|l| l.ops.iter().copied()));
     let o = &first.origin;
     let start = first.ops.first().copied().unwrap_or(o.bt_op);

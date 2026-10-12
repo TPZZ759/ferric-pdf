@@ -855,6 +855,7 @@ fn content_page(edit: &Edit) -> Option<usize> {
     match edit {
         Edit::MoveObjects { page, .. }
         | Edit::EditTextLine { page, .. }
+        | Edit::EditTextWord { page, .. }
         | Edit::EditTextBlock { page, .. }
         | Edit::EditPageImage { page, .. }
         | Edit::AddText { page, .. }

@@ -55,6 +55,12 @@ pub struct Metrics {
     /// font name and, when present, `/FontDescriptor` flags/weight/angle.
     pub bold: bool,
     pub italic: bool,
+    /// The descriptor's `/Flags` (0 without one), the weight (`/FontWeight`, else 700 for a bold font
+    /// and 400) and the italic angle (`/ItalicAngle`, else -12 for an italic font and 0): what
+    /// [`crate::faces::face_for_descriptor`] picks a look-alike by.
+    pub flags: u32,
+    pub weight: f64,
+    pub italic_angle: f64,
     /// Bytes per code for writing new text (1 for simple fonts, else the codespace length).
     code_len: usize,
     /// Valid single-character explicit mappings, preindexed once for large full CJK fonts.
@@ -430,7 +436,7 @@ fn be(b: &[u8]) -> u32 {
     b.iter().fold(0u32, |a, x| (a << 8) | u32::from(*x))
 }
 
-fn style_from_name(name: &str) -> (bool, bool) {
+pub(crate) fn style_from_name(name: &str) -> (bool, bool) {
     let name = name.to_ascii_lowercase();
     let name = name.split_once('+').map_or(name.as_str(), |(_, n)| n);
     (
@@ -523,6 +529,9 @@ impl Metrics {
             subset: false,
             bold: false,
             italic: false,
+            flags: 0,
+            weight: 400.0,
+            italic_angle: 0.0,
             code_len: 1,
             explicit_reverse: (32..127u8).map(|c| (char::from(c), u32::from(c))).collect(),
         }
@@ -544,6 +553,14 @@ impl Metrics {
         let (bold, italic) = style_from_name(&base);
         m.bold |= bold;
         m.italic |= italic;
+        if m.weight <= 0.0 {
+            m.weight = if m.bold { 700.0 } else { 400.0 };
+        } else if m.bold && m.weight < 600.0 {
+            m.weight = 700.0;
+        }
+        if m.italic && m.italic_angle.abs() <= 0.1 {
+            m.italic_angle = -12.0;
+        }
         m.base_font = base;
         m.code_len = match &m.codes {
             Codes::One => 1,
@@ -647,8 +664,14 @@ impl Metrics {
             let flags = descriptor_flags(doc, &d);
             let angle = d.get(b"ItalicAngle").and_then(|v| doc.resolve(v).as_f64()).unwrap_or(0.0);
             let weight = d.get(b"FontWeight").and_then(|v| doc.resolve(v).as_f64()).unwrap_or(0.0);
+            // Without `/FontWeight`, a heavy vertical stem (`/StemV`) says bold: regular text faces sit
+            // near 80-100, bold ones from about 130.
+            let stem_v = d.get(b"StemV").and_then(|v| doc.resolve(v).as_f64()).unwrap_or(0.0);
             m.italic |= flags & 64 != 0 || angle.abs() > 0.1;
-            m.bold |= flags & 262_144 != 0 || weight >= 600.0;
+            m.bold |= flags & 262_144 != 0 || weight >= 600.0 || weight <= 0.0 && stem_v >= 130.0;
+            m.flags = flags;
+            m.italic_angle = if angle.is_finite() { angle } else { 0.0 };
+            m.weight = if weight.is_finite() { weight.max(0.0) } else { 0.0 };
             // Type 3 descriptors may omit these metrics; the glyph-space FontBBox still applies.
             let ascent = d.get(b"Ascent").and_then(|v| doc.resolve(v).as_f64());
             let descent = d.get(b"Descent").and_then(|v| doc.resolve(v).as_f64());
@@ -712,6 +735,37 @@ impl Metrics {
             }
             None => self.default * self.scale,
         }
+    }
+
+    /// The advance of `code` in em when the font itself defines one: a positive `/Widths` or `/W`
+    /// entry. Codes past the table, or with width 0, are undefined.
+    fn defined_width(&self, code: u32) -> Option<f64> {
+        let w = if self.composite {
+            let cid = self.cid(code);
+            self.cid_widths.get(&cid).copied().or_else(|| self.cid_ranges.iter().find(|(a, b, _)| cid >= *a && cid <= *b).map(|r| r.2))?
+        } else {
+            *code.checked_sub(self.first).and_then(|i| self.widths.get(i as usize))?
+        };
+        (w.is_finite() && w > 0.0).then_some(w * self.scale)
+    }
+
+    /// The characters this font maps from a code with a defined width, with that advance in em
+    /// (at most 4096). What a look-alike's advances are fitted to ([`crate::faces::Fitter`]).
+    pub fn advance_samples(&self) -> Vec<(char, f64)> {
+        let mut out: Vec<(char, f64)> = Vec::new();
+        let codes =
+            self.unicode.encoding.iter().map(|(c, t)| (*c, t.as_str())).chain(self.unicode.explicit.iter().map(|(c, (_, t))| (*c, t.as_str())));
+        for (code, text) in codes {
+            if out.len() >= 4096 {
+                break;
+            }
+            if let (Some(c), Some(w)) = (only_char(text), self.defined_width(code))
+                && !out.iter().any(|(o, _)| *o == c)
+            {
+                out.push((c, w));
+            }
+        }
+        out
     }
 
     /// Word spacing applies to the single-byte code 32 (§9.3.3).

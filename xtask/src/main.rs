@@ -2,6 +2,7 @@
 
 use std::process::ExitCode;
 
+mod archive;
 mod assets;
 mod corpus;
 mod demo_pdf;

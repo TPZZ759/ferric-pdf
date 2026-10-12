@@ -213,6 +213,7 @@ fn scope_of(edit: &Edit) -> Scope {
         // fields, links and document metadata are untouched (see `refresh_content`).
         Edit::MoveObjects { .. }
         | Edit::EditTextLine { .. }
+        | Edit::EditTextWord { .. }
         | Edit::EditTextBlock { .. }
         | Edit::EditPageImage { .. }
         | Edit::AddText { .. }
@@ -1272,6 +1273,14 @@ pub enum Edit {
         line: usize,
         text: String,
     },
+    /// Edit text: replace word `word` (0-based) of line `line` on `page`. On a scanned page
+    /// only that word is repainted (see `pdfcraft_edit::scan`).
+    EditTextWord {
+        page: usize,
+        line: usize,
+        word: usize,
+        text: String,
+    },
     /// Edit a PDF ▸ an existing image on `page` (index from `Document::page_images`).
     EditPageImage {
         page: usize,
@@ -1701,7 +1710,7 @@ impl Edit {
             Edit::SetFieldScript { name, .. } => Label::with("Edit script of {name}", name.as_str()),
             Edit::SetDocumentScript { script: None, .. } => Label::of("Delete document JavaScript"),
             Edit::SetDocumentScript { .. } => Label::of("Edit document JavaScript"),
-            Edit::EditTextLine { .. } | Edit::EditTextBlock { .. } => Label::of("Edit text"),
+            Edit::EditTextLine { .. } | Edit::EditTextWord { .. } | Edit::EditTextBlock { .. } => Label::of("Edit text"),
             Edit::RegisterTextFont { .. } => Label::of("Load document font"),
             Edit::MoveObjects { objects, .. } => plural("Move object", "Move objects", objects.len()),
             Edit::EditPageImage { change, .. } => Label::of(match change {
@@ -1886,6 +1895,7 @@ fn check_permission(edit: &Edit, p: &pdfcraft_cos::Permissions) -> Result<(), Ed
         | Edit::SetFieldScript { .. }
         | Edit::ConvertPdfA { .. }
         | Edit::EditTextLine { .. }
+        | Edit::EditTextWord { .. }
         | Edit::EditTextBlock { .. }
         | Edit::RegisterTextFont { .. }
         | Edit::EditPageImage { .. }
@@ -2163,6 +2173,9 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
         }
         Edit::EditTextLine { page, line, text } => {
             pdfcraft_edit::replace_line(doc, *page, *line, text)?;
+        }
+        Edit::EditTextWord { page, line, word, text } => {
+            pdfcraft_edit::replace_word(doc, *page, *line, *word, text)?;
         }
         Edit::SetFieldScript { name, event, script } => {
             pdfcraft_forms::set_field_script(doc, name, event, script.as_deref())?;
@@ -4417,6 +4430,8 @@ pub fn comment_summary(name: &str, all: &[pdfcraft_render::Annotation], sort: Su
     out
 }
 
+#[cfg(test)]
+mod scan_tests;
 #[cfg(test)]
 mod tests;
 
