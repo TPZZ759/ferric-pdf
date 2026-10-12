@@ -35,13 +35,19 @@ fn fixture(n: usize) -> Vec<u8> {
     out
 }
 
+/// `text` as the body of a PDF literal string: `\`, `(` and `)` are escaped so the reader gets the
+/// same bytes back (an unescaped `\t` or `\r` in a Windows path would read as a control character).
+fn pdf_literal(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
+}
+
 fn remote_link_pdf(file: &str, destination: Option<&str>) -> Vec<u8> {
     let destination = destination.map_or_else(String::new, |d| format!("/D {d}"));
     let objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>".to_vec(),
-        format!("<< /Type /Annot /Subtype /Link /Rect [10 10 80 30] /A << /S /GoToR /F ({file}) {destination} >> >>").into_bytes(),
+        format!("<< /Type /Annot /Subtype /Link /Rect [10 10 80 30] /A << /S /GoToR /F ({}) {destination} >> >>", pdf_literal(file)).into_bytes(),
     ];
     let mut bytes = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -3216,7 +3222,12 @@ fn local_gotor_link_open_applies_destinations_and_honors_root() {
     std::fs::write(root.join("non-pdf-source.pdf"), remote_link_pdf("not-pdf.pdf", Some("[0 /Fit]"))).unwrap();
     std::fs::write(root.join("encrypted.pdf"), protected_fixture("secret")).unwrap();
     std::fs::write(root.join("password-source.pdf"), remote_link_pdf("encrypted.pdf", Some("[0 /Fit]"))).unwrap();
-    std::fs::write(root.join("absolute.pdf"), remote_link_pdf(root.join("target.pdf").to_str().unwrap(), Some("[1 /Fit]"))).unwrap();
+    // An absolute target in the platform-independent form (on Windows `/C/...`, never backslashes),
+    // and the same file as a native path with its backslashes escaped in the PDF string.
+    let native = root.join("target.pdf").to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    std::fs::write(root.join("absolute.pdf"), remote_link_pdf(&pdfcraft_engine::file_spec_for_path(&root.join("target.pdf")), Some("[1 /Fit]")))
+        .unwrap();
+    std::fs::write(root.join("absolute-native.pdf"), remote_link_pdf(&pdf_literal(&native), Some("[1 /Fit]"))).unwrap();
     link_dir(&root, "outside-link", &base.join("outside"));
     std::fs::write(root.join("symlink.pdf"), remote_link_pdf("outside-link/secret.pdf", Some("[0 /Fit]"))).unwrap();
 
@@ -3233,10 +3244,12 @@ fn local_gotor_link_open_applies_destinations_and_honors_root() {
     let target_id = opened["document"]["doc"].as_u64().unwrap();
     assert_eq!(a.session().get(pdfcraft_engine::DocId(target_id)).unwrap().info.pages.len(), 3);
 
-    let absolute = ok(&mut a, "doc_open", json!({ "path": "absolute.pdf" }))["doc"].as_u64().unwrap();
-    let opened = ok(&mut a, "link_open", json!({ "doc": absolute, "page": 1, "index": 1 }));
-    assert_eq!(opened["path"], "target.pdf");
-    assert_eq!(opened["destination"]["page"], 2);
+    for absolute_source in ["absolute.pdf", "absolute-native.pdf"] {
+        let absolute = ok(&mut a, "doc_open", json!({ "path": absolute_source }))["doc"].as_u64().unwrap();
+        let opened = ok(&mut a, "link_open", json!({ "doc": absolute, "page": 1, "index": 1 }));
+        assert_eq!(opened["path"], "target.pdf", "{absolute_source}");
+        assert_eq!(opened["destination"]["page"], 2, "{absolute_source}");
+    }
 
     for (source_path, warning) in [("named.pdf", "named destination"), ("range.pdf", "out of range")] {
         let source = ok(&mut a, "doc_open", json!({ "path": source_path }))["doc"].as_u64().unwrap();
