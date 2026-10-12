@@ -12,6 +12,7 @@ use pdfcraft_engine::{Edit, ObjectKind, ObjectTarget};
 use pdfcraft_render::DocInfo;
 
 use crate::canvas::{DocView, PageXform};
+use crate::edit_text_geom::{Edge, Quad, UserQuad, block_quad, line_quad, user_along, user_length};
 
 const ACCENT: Color32 = Color32::from_rgb(0x14, 0x73, 0xE6);
 
@@ -127,6 +128,12 @@ pub struct LineEditor {
     /// horizontal scale (%), and what they were.
     pub extras: Extras,
     extras0: Extras,
+    /// The paragraph, or one line or word of a scan.
+    pub target: EditTarget,
+    /// The edited text's box along its own axes (user space), when it has one.
+    quad: Option<UserQuad>,
+    /// Recognised text over a scan: the scan shows under the editor, so it is covered.
+    pub scanned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -238,6 +245,7 @@ impl LineEditor {
     pub(crate) fn refresh_source(&mut self, block: &pdfcraft_engine::TextBlock, lines: Vec<pdfcraft_engine::TextLine>) {
         self.source_rect = block.rect.map(|v| v as f32);
         self.multiline = block.rows.len() > 1;
+        self.quad = Some(block_quad(block, &lines));
         self.source = Some((block.clone(), lines));
         self.text = block.editor_text.clone();
         self.original = self.text.clone();
@@ -337,12 +345,14 @@ pub(crate) fn image_owns_pointer(ui: &egui::Ui, xf: &PageXform, page: usize, inf
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grip {
     Move,
-    /// An edge (screen left or right), dragged to rewrap the paragraph.
-    Left,
-    Right,
+    /// The edge where the text starts or ends along its own baseline (whatever its angle on
+    /// screen), dragged to rewrap the paragraph.
+    Edge(Edge),
+    /// A line of recognised text over a scan, picked by dragging along it.
+    Line(usize),
 }
 
-/// A paragraph box being dragged: moved, or (from a handle on its left or right edge) resized.
+/// A paragraph box being dragged: moved, or (from a handle on its start or end edge) resized.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlockDrag {
     page: usize,
@@ -357,34 +367,82 @@ pub struct BlockDrag {
 /// How far an edge grip reaches either side of a box's edge (screen pixels).
 const EDGE_REACH: f32 = 6.0;
 
-/// The rewrap handles drawn on a paragraph box's left and right edges (screen).
-fn width_handles(b: Rect) -> [Rect; 2] {
-    let h = (b.height() * 0.5).clamp(14.0, 28.0);
-    [b.left(), b.right()].map(|x| Rect::from_center_size(Pos2::new(x, b.center().y), egui::vec2(7.0, h)))
-}
-
-/// The edge of `b` that `p` grabs: anywhere along its height, within reach of the line. A narrow
-/// box keeps its middle for moving.
-fn edge_at(b: Rect, p: Pos2) -> Option<Grip> {
-    if p.y < b.top() - EDGE_REACH || p.y > b.bottom() + EDGE_REACH {
-        return None;
-    }
-    let inside = EDGE_REACH.min(b.width() / 4.0);
-    let (dl, dr) = (p.x - b.left(), b.right() - p.x);
-    match (dl >= -EDGE_REACH && dl <= inside, dr >= -EDGE_REACH && dr <= inside) {
-        (true, true) if dl <= dr => Some(Grip::Left),
-        (_, true) => Some(Grip::Right),
-        (true, false) => Some(Grip::Left),
-        _ => None,
-    }
-}
-
-/// The topmost box under `p` and what it grabs there; edges only on an upright page.
-fn grab_at(boxes: &[Rect], p: Pos2, upright: bool) -> Option<(usize, Grip)> {
-    boxes.iter().enumerate().rev().find_map(|(i, b)| match upright.then(|| edge_at(*b, p)).flatten() {
-        Some(g) => Some((i, g)),
+/// The topmost box under `p` and what it grabs there.
+fn grab_at(boxes: &[Quad], p: Pos2) -> Option<(usize, Grip)> {
+    boxes.iter().enumerate().rev().find_map(|(i, b)| match b.edge_at(p, EDGE_REACH) {
+        Some(e) => Some((i, Grip::Edge(e))),
         None => b.contains(p).then_some((i, Grip::Move)),
     })
+}
+
+/// A box's outline: a rectangle when it is upright on screen (as before), else its turned shape;
+/// dashed for recognised text over a scan.
+fn outline(painter: &egui::Painter, q: &Quad, stroke: Stroke, scanned: bool) {
+    if scanned {
+        q.dashed(painter, stroke);
+    } else if q.upright_on_screen() {
+        painter.rect_stroke(q.bounding_rect(), CornerRadius::same(2), stroke, egui::StrokeKind::Outside);
+    } else {
+        q.stroke(painter, stroke);
+    }
+}
+
+/// What part of the text an editor changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditTarget {
+    /// The paragraph (rewrapped, with formatting).
+    Paragraph,
+    /// One line, by its index in the page's lines (a line of a scan).
+    Line(usize),
+    /// One word of a line, numbered as `replace_word` numbers them (a word of a scan).
+    Word { line: usize, word: usize },
+}
+
+/// A click on recognised text waiting to see whether it becomes a double click.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScanClick {
+    page: usize,
+    block: usize,
+    generation: u64,
+    time: f64,
+}
+
+/// "This page is a scan": offered where the Edit text tool clicked a page with no text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScanPrompt {
+    pub page: usize,
+    /// The clicked point (user space).
+    pub at: [f64; 2],
+    /// Recognition is running for it.
+    pub running: bool,
+}
+
+/// Edit text state besides the open editor.
+#[derive(Default)]
+pub struct EditTextState {
+    /// The page's lines (with the document generation they were read at).
+    pub(crate) lines: std::collections::HashMap<usize, (u64, Arc<Vec<pdfcraft_engine::TextLine>>)>,
+    scan_click: Option<ScanClick>,
+    pub scan_prompt: Option<ScanPrompt>,
+    /// Recognize text on this page, then edit the text at this user-space point.
+    pub recognize: Option<(usize, [f64; 2])>,
+    /// Open the paragraph at this user-space point once the page has text.
+    pub open_at: Option<(usize, [f64; 2])>,
+}
+
+impl EditTextState {
+    /// The lines of `page`, read again only after an edit.
+    pub(crate) fn lines(&mut self, doc: &pdfcraft_engine::Document, page: usize) -> Arc<Vec<pdfcraft_engine::TextLine>> {
+        let generation = doc.edit_generation();
+        match self.lines.get(&page) {
+            Some((g, l)) if *g == generation => l.clone(),
+            _ => {
+                let l = Arc::new(doc.text_lines(page));
+                self.lines.insert(page, (generation, l.clone()));
+                l
+            }
+        }
+    }
 }
 
 /// What a right-click on a selected image asks for.
@@ -602,8 +660,9 @@ pub(crate) fn image_input(
     true
 }
 
-/// Lines and their screen boxes for a page; hover outlines, click opens the editor. Returns
-/// `true` when the pointer was used.
+/// Paragraphs and their screen boxes for a page (turned with their text); hover outlines, click
+/// opens the editor. On recognised text over a scan a double click edits one word and a drag
+/// along a line edits that line. Returns `true` when the pointer was used.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn page_input(
     ui: &egui::Ui,
@@ -611,7 +670,9 @@ pub(crate) fn page_input(
     xf: &PageXform,
     page: usize,
     doc: &pdfcraft_engine::Document,
-    lines: &[pdfcraft_engine::TextBlock],
+    blocks: &[pdfcraft_engine::TextBlock],
+    lines: &[pdfcraft_engine::TextLine],
+    has_images: bool,
     view: &mut DocView,
     allow_interaction: bool,
 ) -> bool {
@@ -620,64 +681,109 @@ pub(crate) fn page_input(
         view.block_drag = None;
         return true;
     }
-    let boxes: Vec<Rect> = lines.iter().map(|l| xf.user_rect(info, page, l.rect.map(|v| v as f32)).expand(2.0)).collect();
+    let user_quads: Vec<UserQuad> = blocks.iter().map(|b| block_quad(b, lines)).collect();
+    let boxes: Vec<Quad> = user_quads.iter().map(|q| Quad::from_user(xf, info, page, q).expand(2.0)).collect();
     let painter = ui.painter();
     let active = view.line_editor.as_ref().filter(|e| e.page == page).map(|e| e.block);
-    for (i, b) in boxes.iter().enumerate() {
+    for (i, (b, block)) in boxes.iter().zip(blocks).enumerate() {
         if active != Some(i) {
-            painter.rect_stroke(*b, CornerRadius::same(2), Stroke::new(0.75, ACCENT.gamma_multiply(0.35)), egui::StrokeKind::Outside);
+            let alpha = if block.scanned { 0.6 } else { 0.35 };
+            outline(painter, b, Stroke::new(0.75, ACCENT.gamma_multiply(alpha)), block.scanned);
+        }
+    }
+    // Recognition finished: open the paragraph where the page was clicked (or the nearest).
+    if let Some((_, at)) = view.edit_text.open_at.filter(|(p, _)| *p == page)
+        && !blocks.is_empty()
+    {
+        view.edit_text.open_at = None;
+        let p = xf.user_point(info, page, [at[0] as f32, at[1] as f32]);
+        let hit = boxes.iter().rposition(|b| b.contains(p)).or_else(|| {
+            let d = |b: &Quad| b.bounding_rect().distance_sq_to_pos(p);
+            boxes.iter().enumerate().min_by(|a, b| d(a.1).total_cmp(&d(b.1))).map(|(i, _)| i)
+        });
+        if let Some(hit) = hit {
+            open_paragraph(ui, xf, page, doc, blocks, lines, &user_quads, hit, view);
+        }
+        return true;
+    }
+    // A single click on a scan opens its paragraph once it can no longer become a double click.
+    if let Some(c) = view.edit_text.scan_click.filter(|c| c.page == page) {
+        let now = ui.input(|i| i.time);
+        let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+        if c.generation != doc.edit_generation() || c.block >= blocks.len() || view.line_editor.is_some() {
+            view.edit_text.scan_click = None;
+        } else if !resp.double_clicked() && now - c.time > delay {
+            view.edit_text.scan_click = None;
+            open_paragraph(ui, xf, page, doc, blocks, lines, &user_quads, c.block, view);
+            return true;
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
         }
     }
     if !allow_interaction {
         return false;
     }
-    // The width handle needs the page upright (or upside down): on a quarter-turned page the
-    // screen's horizontal is the paragraph's vertical.
-    let upright = info.pages.get(page).is_some_and(|p| p.rotation % 180 == 0);
-    let draw_handles = |b: Rect| {
-        for h in width_handles(b) {
-            painter.rect(h, CornerRadius::same(2), Color32::WHITE, Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+    let draw_handles = |b: &Quad| {
+        for e in [Edge::Start, Edge::End] {
+            b.edge_handle(e).fill(painter, Color32::WHITE, Stroke::new(1.0, ACCENT));
         }
     };
     // A drag in progress: the box follows the pointer (or the grabbed edge does); releasing applies it.
     if let Some(d) = view.block_drag.filter(|d| d.page == page)
-        && let (Some(b), Some(l)) = (boxes.get(d.block).copied(), lines.get(d.block))
+        && let (Some(b), Some(l), Some(uq)) = (boxes.get(d.block).copied(), blocks.get(d.block), user_quads.get(d.block))
     {
         let p = ui.input(|i| i.pointer.interact_pos()).unwrap_or(d.start);
-        let dx = p.x - d.start.x;
+        // How far the pointer moved along the text's own baseline (screen pixels).
+        let along = (p - d.start).dot(b.along_unit());
         let preview = match d.grip {
             Grip::Move => b.translate(p - d.start),
-            Grip::Left => Rect::from_min_max(Pos2::new((b.left() + dx).min(b.right() - 12.0), b.min.y), b.max),
-            Grip::Right => Rect::from_min_max(b.min, Pos2::new((b.right() + dx).max(b.left() + 12.0), b.max.y)),
+            Grip::Edge(e) => b.with_edge_moved(e, along, 12.0),
+            Grip::Line(line) => lines.get(line).map_or(b, |l| Quad::from_user(xf, info, page, &line_quad(l)).expand(1.0)),
         };
-        painter.rect_stroke(preview, CornerRadius::same(2), Stroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
-        let resizing = d.grip != Grip::Move;
-        if resizing {
-            draw_handles(preview);
+        let resizing = matches!(d.grip, Grip::Edge(_));
+        if let Grip::Line(_) = d.grip {
+            preview.fill(painter, ACCENT.gamma_multiply(0.12), Stroke::new(1.5, ACCENT));
+        } else {
+            outline(painter, &preview, Stroke::new(1.5, ACCENT), false);
         }
-        ui.ctx().set_cursor_icon(if resizing { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grabbing });
+        if resizing {
+            draw_handles(&preview);
+        }
+        ui.ctx().set_cursor_icon(match d.grip {
+            Grip::Edge(_) => b.resize_cursor(),
+            Grip::Move => egui::CursorIcon::Grabbing,
+            Grip::Line(_) => egui::CursorIcon::Text,
+        });
         if resp.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
             view.block_drag = None;
-            let (from, to) = (user_box(xf, info, page, b), user_box(xf, info, page, preview));
-            let edit = if resizing {
-                // The new width in user space: the box's change, added to the paragraph's own. A
-                // moved left side (in user space; on an upside-down page that's the screen's right
-                // edge) moves the paragraph with it.
-                let width = (l.rect[2] - l.rect[0]) + (to[2] - to[0]) - (from[2] - from[0]);
-                let shift = to[0] - from[0];
-                let style = pdfcraft_engine::BlockStyle { width: Some(width), offset: (shift != 0.0).then_some([shift, 0.0]), ..Default::default() };
-                Edit::EditTextBlock { page, block: d.block, text: l.text.clone(), style }
-            } else {
-                // Translation must keep the selected source operators. Rewriting unchanged text
-                // would also remove unrelated paragraphs that now overlap this one (#594).
-                Edit::MoveObjects {
-                    page,
-                    objects: vec![ObjectTarget { kind: ObjectKind::Text, index: d.block }],
-                    offset: [to[0] - from[0], to[1] - from[1]],
+            match d.grip {
+                Grip::Line(line) => {
+                    if let Some(source) = lines.get(line) {
+                        open_part(page, d.block, source, EditTarget::Line(line), source.text.clone(), line_quad(source), view);
+                    }
                 }
-            };
-            if preview != b {
-                view.pending_edit = Some(edit);
+                Grip::Edge(e) if preview != b => {
+                    // The new width along the paragraph's own baseline (user space). A moved start
+                    // edge moves the paragraph with it, along that baseline.
+                    let k = (b.length() / user_length(uq).max(1e-6) as f32).max(1e-6);
+                    let moved = f64::from((preview.length() - b.length()) / k);
+                    let width = user_length(uq) + moved;
+                    let a = user_along(uq);
+                    let offset = (e == Edge::Start && moved != 0.0).then_some([-a[0] * moved, -a[1] * moved]);
+                    let style = pdfcraft_engine::BlockStyle { width: Some(width), offset, ..Default::default() };
+                    view.pending_edit = Some(Edit::EditTextBlock { page, block: d.block, text: l.text.clone(), style });
+                }
+                Grip::Move if preview != b => {
+                    // Translation must keep the selected source operators. Rewriting unchanged text
+                    // would also remove unrelated paragraphs that now overlap this one (#594).
+                    let (from, to) = (xf.screen_to_user(info, page, d.start), xf.screen_to_user(info, page, p));
+                    view.pending_edit = Some(Edit::MoveObjects {
+                        page,
+                        objects: vec![ObjectTarget { kind: ObjectKind::Text, index: d.block }],
+                        offset: [to[0] - from[0], to[1] - from[1]],
+                    });
+                }
+                _ => {}
             }
         }
         return true;
@@ -685,59 +791,187 @@ pub(crate) fn page_input(
     // Dragging a box (not while a paragraph is open for typing) moves it; from an edge, resizes it.
     // What it grabs comes from where the button went down, not where the pointer is now: egui
     // only calls it a drag once the pointer has moved a few pixels (or been held a moment), and a
-    // quick flick has left the edge by then.
+    // quick flick has left the edge by then. On a scan the body picks the line under the press
+    // (moving the recognised text would part it from the pixels it stands for).
     if resp.drag_started()
         && active.is_none()
         && let Some(o) = ui.input(|i| i.pointer.press_origin())
-        && let Some((block, grip)) = grab_at(&boxes, o, upright)
+        && let Some((block, grip)) = grab_at(&boxes, o)
     {
+        let grip = match (grip, blocks.get(block)) {
+            (Grip::Move, Some(b)) if b.scanned => match line_at(xf, info, page, b, lines, o) {
+                Some(line) => Grip::Line(line),
+                None => return true,
+            },
+            (g, _) => g,
+        };
+        view.edit_text.scan_click = None;
         view.block_drag = Some(BlockDrag { page, block, generation: doc.edit_generation(), start: o, grip });
         return true;
     }
     let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| xf.rect.contains(*p)) else { return false };
-    let Some((hit, grip)) = grab_at(&boxes, p, upright) else { return false };
+    let Some((hit, grip)) = grab_at(&boxes, p) else {
+        // A page that is only pictures: offer to recognize its text.
+        if blocks.is_empty() && has_images && resp.clicked() && active.is_none() {
+            view.edit_text.scan_prompt = Some(ScanPrompt { page, at: xf.screen_to_user(info, page, p), running: false });
+        }
+        return false;
+    };
+    let (Some(block), Some(hit_box)) = (blocks.get(hit), boxes.get(hit).copied()) else { return false };
     if active != Some(hit) {
-        painter.rect_stroke(boxes[hit], CornerRadius::same(2), Stroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
+        outline(painter, &hit_box, Stroke::new(1.5, ACCENT), false);
     }
-    let on_edge = active.is_none() && grip != Grip::Move;
-    if upright && active.is_none() {
-        draw_handles(boxes[hit]);
+    // The word under the pointer on a scan (a double click edits just it).
+    let word = block.scanned.then(|| word_at(xf, info, page, block, lines, p)).flatten();
+    if let Some((_, _, _, q)) = &word
+        && active.is_none()
+    {
+        Quad::from_user(xf, info, page, q).fill(painter, ACCENT.gamma_multiply(0.10), Stroke::NONE);
     }
-    ui.ctx().set_cursor_icon(if on_edge { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Text });
-    if resp.clicked() {
+    let on_edge = active.is_none() && matches!(grip, Grip::Edge(_));
+    if active.is_none() {
+        draw_handles(&hit_box);
+    }
+    ui.ctx().set_cursor_icon(if on_edge { hit_box.resize_cursor() } else { egui::CursorIcon::Text });
+    if resp.double_clicked()
+        && let Some((line, index, text, q)) = word
+    {
+        view.edit_text.scan_click = None;
         view.image_selection = None;
-        let l = &lines[hit];
-        let source_lines = doc.text_lines(page);
-        let text = l.editor_text.clone();
-        // Screen pixels per point, from the box's width.
-        let scale = (boxes[hit].width() - 4.0) / ((l.rect[2] - l.rect[0]).max(1.0) as f32);
-        // How far the editor box may grow: a single-line paragraph's rewrite grows to the
-        // page's right edge, a multi-line paragraph rewraps to its own width.
-        let right = xf.rect.right().min(view.viewport_rect().right()) - 6.0;
-        let max_width = if l.rows.len() == 1 { (right - boxes[hit].left()).max(boxes[hit].width()) } else { boxes[hit].width() };
-        view.line_editor = Some(LineEditor {
-            selection: None,
-            font_resource: None,
-            page,
-            block: hit,
-            text: text.clone(),
-            original: text,
-            rect: boxes[hit],
-            source_rect: l.rect.map(|v| v as f32),
-            multiline: l.rows.len() > 1,
-            source: Some((l.clone(), source_lines)),
-            fonts: install_source_fonts(ui.ctx(), doc, page),
-            overflow: false,
-            max_width,
-            size: (l.size as f32 * scale).clamp(8.0, 72.0),
-            focus: true,
-            look: look_of(l),
-            look0: look_of(l),
-            extras: Extras::default(),
-            extras0: Extras::default(),
-        });
+        if let Some(source) = lines.get(line) {
+            open_part(page, hit, source, EditTarget::Word { line, word: index }, text, q, view);
+        }
+    } else if resp.clicked() {
+        view.image_selection = None;
+        if block.scanned {
+            let time = ui.input(|i| i.time);
+            view.edit_text.scan_click = Some(ScanClick { page, block: hit, generation: doc.edit_generation(), time });
+        } else {
+            open_paragraph(ui, xf, page, doc, blocks, lines, &user_quads, hit, view);
+        }
     }
     true
+}
+
+/// The line of paragraph `b` under the screen point `p`, by its index in the page's lines.
+fn line_at(
+    xf: &PageXform,
+    info: &DocInfo,
+    page: usize,
+    b: &pdfcraft_engine::TextBlock,
+    lines: &[pdfcraft_engine::TextLine],
+    p: Pos2,
+) -> Option<usize> {
+    b.lines.iter().copied().find(|i| lines.get(*i).is_some_and(|l| Quad::from_user(xf, info, page, &line_quad(l)).expand(1.0).contains(p)))
+}
+
+/// The word of paragraph `b` under the screen point `p`: its line, its number in the line, its
+/// text and its box.
+fn word_at(
+    xf: &PageXform,
+    info: &DocInfo,
+    page: usize,
+    b: &pdfcraft_engine::TextBlock,
+    lines: &[pdfcraft_engine::TextLine],
+    p: Pos2,
+) -> Option<(usize, usize, String, UserQuad)> {
+    let line = line_at(xf, info, page, b, lines, p)?;
+    let words = pdfcraft_engine::word_boxes(lines.get(line)?);
+    let screen: Vec<Quad> = words.iter().map(|w| Quad::from_user(xf, info, page, &w.quad)).collect();
+    // On the word, or else the nearest one along the line (the gap between two words).
+    let index = screen.iter().position(|q| q.expand(1.0).contains(p)).or_else(|| {
+        let d = |q: &Quad| q.center().distance_sq(p);
+        screen.iter().enumerate().min_by(|a, b| d(a.1).total_cmp(&d(b.1))).map(|(i, _)| i)
+    })?;
+    let w = words.into_iter().nth(index)?;
+    Some((line, index, w.text, w.quad))
+}
+
+/// Open paragraph `hit` for editing.
+#[allow(clippy::too_many_arguments)]
+fn open_paragraph(
+    ui: &egui::Ui,
+    xf: &PageXform,
+    page: usize,
+    doc: &pdfcraft_engine::Document,
+    blocks: &[pdfcraft_engine::TextBlock],
+    lines: &[pdfcraft_engine::TextLine],
+    user_quads: &[UserQuad],
+    hit: usize,
+    view: &mut DocView,
+) {
+    let (Some(l), Some(uq)) = (blocks.get(hit), user_quads.get(hit)) else { return };
+    let info = &doc.info;
+    let quad = Quad::from_user(xf, info, page, uq);
+    let rect = xf.user_rect(info, page, l.rect.map(|v| v as f32)).expand(2.0);
+    let text = l.editor_text.clone();
+    // Screen pixels per point, along the paragraph's baseline.
+    let scale = quad.length() / (user_length(uq).max(1.0) as f32);
+    // How far the editor box may grow: a single-line upright paragraph's rewrite grows to the
+    // page's right edge, a multi-line paragraph rewraps to its own width.
+    let right = xf.rect.right().min(view.viewport_rect().right()) - 6.0;
+    let max_width = if l.rows.len() == 1 && quad.upright_on_screen() { (right - rect.left()).max(rect.width()) } else { rect.width() };
+    view.edit_text.scan_click = None;
+    view.line_editor = Some(LineEditor {
+        selection: None,
+        font_resource: None,
+        page,
+        block: hit,
+        text: text.clone(),
+        original: text,
+        rect,
+        source_rect: l.rect.map(|v| v as f32),
+        multiline: l.rows.len() > 1,
+        source: Some((l.clone(), lines.to_vec())),
+        fonts: install_source_fonts(ui.ctx(), doc, page),
+        overflow: false,
+        max_width,
+        size: (l.size as f32 * scale).clamp(8.0, 72.0),
+        focus: true,
+        look: look_of(l),
+        look0: look_of(l),
+        extras: Extras::default(),
+        extras0: Extras::default(),
+        target: EditTarget::Paragraph,
+        quad: Some(*uq),
+        scanned: l.scanned,
+    });
+}
+
+/// Open one line or word (of a scan) for editing; `block` is the paragraph holding it.
+#[allow(clippy::too_many_arguments)]
+fn open_part(page: usize, block: usize, line: &pdfcraft_engine::TextLine, target: EditTarget, text: String, quad: UserQuad, view: &mut DocView) {
+    let bounds = quad.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, p| [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[0]), r[3].max(p[1])]);
+    let mut look = source_look(&line.base_font, line.size, line.color, line.bold, line.italic);
+    // Recognised text is drawn invisibly: show the draft in ordinary ink.
+    if line.scanned {
+        look.color = [0.0, 0.0, 0.0];
+    }
+    view.edit_text.scan_click = None;
+    view.line_editor = Some(LineEditor {
+        selection: None,
+        font_resource: None,
+        page,
+        block,
+        text: text.clone(),
+        original: text,
+        rect: Rect::NOTHING,
+        source_rect: bounds.map(|v| v as f32),
+        multiline: false,
+        source: None,
+        fonts: BTreeMap::new(),
+        overflow: false,
+        max_width: 0.0,
+        size: line.size as f32,
+        focus: true,
+        look: look.clone(),
+        look0: look,
+        extras: Extras::default(),
+        extras0: Extras::default(),
+        target,
+        quad: Some(quad),
+        scanned: line.scanned,
+    });
 }
 
 /// One TextEdit lays out all source runs; its caret and selection span the whole region.
@@ -779,11 +1013,14 @@ pub(crate) fn install_source_fonts(ctx: &egui::Context, doc: &pdfcraft_engine::D
     families
 }
 
-fn editor_job(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: f32) -> egui::text::LayoutJob {
+/// The draft laid out in its source runs' fonts and colours at `scale` screen pixels per point.
+/// `fit` spaces each unchanged run to its source length (the in-page editor and preview); the
+/// floating editor lays text out naturally.
+fn editor_job(ctx: &egui::Context, ed: &LineEditor, text: &str, scale: f32, width: f32, fit: bool) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     // An unchanged PDF row already has an authoritative line break. Do not rewrap it
     // because font rounding or a fallback face measures a fraction of a pixel wider.
-    job.wrap.max_width = if text == ed.original && ed.look == ed.look0 && ed.extras == ed.extras0 { f32::INFINITY } else { width };
+    job.wrap.max_width = if fit && text == ed.original && ed.look == ed.look0 && ed.extras == ed.extras0 { f32::INFINITY } else { width };
     if let Some((block, lines)) = &ed.source {
         let lefts: Vec<_> = block.rows.iter().filter_map(|r| r.first().and_then(|i| lines.get(*i)).map(|l| l.rect[0])).collect();
         let left_span = lefts.iter().copied().fold(f64::NEG_INFINITY, f64::max) - lefts.iter().copied().fold(f64::INFINITY, f64::min);
@@ -797,7 +1034,7 @@ fn editor_job(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: f32
                     .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
                 rect.is_some_and(|r| ((r[0] + r[2] - block.rect[0] - block.rect[2]) / 2.0).abs() < block.size)
             });
-        if centered {
+        if centered && fit {
             job.halign = egui::Align::Center;
         }
         for (range, index) in block.edited_spans(text) {
@@ -825,9 +1062,15 @@ fn editor_job(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: f32
             if embedded && let Some(name) = ed.fonts.get(&line.font) {
                 font.family = FontFamily::Name(name.clone().into());
             }
-            let native_width = ui.fonts_mut(|f| f.layout_no_wrap(line.text.clone(), font.clone(), Color32::BLACK).size().x);
-            let target_width = ((line.rect[2] - line.rect[0]) * look.size / line.size.max(0.01)) as f32 * scale;
-            let spacing = if original_face { (target_width - native_width) / line.text.chars().count().saturating_sub(1).max(1) as f32 } else { 0.0 };
+            // The run's length along its own baseline (its box's width when it is upright).
+            let length = if line.length.is_finite() && line.length > 0.0 { line.length } else { line.rect[2] - line.rect[0] };
+            let spacing = if original_face && fit {
+                let native_width = ctx.fonts_mut(|f| f.layout_no_wrap(line.text.clone(), font.clone(), Color32::BLACK).size().x);
+                let target_width = (length * look.size / line.size.max(0.01)) as f32 * scale;
+                (target_width - native_width) / line.text.chars().count().saturating_sub(1).max(1) as f32
+            } else {
+                0.0
+            };
             job.append(
                 text.get(range).unwrap_or_default(),
                 0.0,
@@ -845,7 +1088,7 @@ fn editor_job(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: f32
             text,
             0.0,
             egui::TextFormat {
-                font_id: editor_font(&ed.look, ed.size),
+                font_id: editor_font(&ed.look, (ed.look.size as f32 * scale).clamp(1.0, 300.0)),
                 color: color32(ed.look.color),
                 italics: ed.look.italic,
                 ..Default::default()
@@ -858,7 +1101,7 @@ fn editor_job(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: f32
 /// Align the editable galley's baselines to the source rows instead of egui's interface
 /// leading. Glyphs, meshes, caret and selection receive the same transform.
 fn editor_galley(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: f32) -> Arc<egui::Galley> {
-    let mut job = editor_job(ui, ed, text, scale, width);
+    let mut job = editor_job(ui.ctx(), ed, text, scale, width, true);
     let centered = job.halign == egui::Align::Center;
     job.halign = egui::Align::LEFT;
     let mut galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
@@ -926,10 +1169,61 @@ fn editor_galley(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: 
     galley
 }
 
-/// The inline editor; returns the edit once the text is applied.
+/// Whether the editor sits in the page as the text itself (upright text on an unturned page), or
+/// floats beside turned text while the page shows a live, turned preview of the draft. egui edits
+/// text only upright (its layer transforms translate and scale, they don't rotate), so a turned
+/// line is typed upright next to where it stands and drawn turned in place as it changes.
+fn inline_mode(ed: &LineEditor, xf: &PageXform, info: &DocInfo) -> bool {
+    let Some(q) = ed.quad else { return true };
+    let turned_view = !xf.rot.is_multiple_of(360) || info.pages.get(ed.page).is_some_and(|p| !p.rotation.is_multiple_of(360));
+    !turned_view && Quad::from_user(xf, info, ed.page, &q).upright_on_screen()
+}
+
+/// Screen pixels per point along the edited text's baseline.
+fn quad_scale(quad: &Quad, q: &UserQuad) -> f32 {
+    (quad.length() / (user_length(q).max(1e-3) as f32)).max(0.01)
+}
+
+impl TextBackground {
+    /// For text edited in the floating editor: the draft drawn turned where the text stands (over
+    /// the textless page, or over the covered scan), framed by its box.
+    pub fn paint_preview(&self, painter: &egui::Painter, xf: &PageXform, info: &DocInfo, page: usize, editor: Option<&LineEditor>) {
+        let Some(ed) = editor.filter(|ed| ed.page == page) else { return };
+        if inline_mode(ed, xf, info) {
+            return;
+        }
+        let Some(uq) = ed.quad else { return };
+        let quad = Quad::from_user(xf, info, page, &uq);
+        let painter = painter.with_clip_rect(painter.clip_rect().intersect(xf.rect));
+        let scale = quad_scale(&quad, &uq);
+        let color = color32(ed.look.color);
+        // The source glyphs stay visible until the textless page arrives, and a scan's pixels
+        // always do: cover them.
+        if !self.ready(page, ed.block) || ed.scanned {
+            quad.expand(1.0).fill(&painter, editor_fill(color), Stroke::NONE);
+        }
+        // Wrapped as the rewrite wraps: a paragraph of several rows at its own length.
+        let wrap = if ed.multiline && ed.target == EditTarget::Paragraph { quad.length().max(1.0) } else { f32::INFINITY };
+        let job = editor_job(painter.ctx(), ed, &ed.text, scale, wrap, true);
+        let galley = painter.ctx().fonts_mut(|f| f.layout_job(job));
+        let size = galley.size();
+        let (origin, a) = (quad.text_origin(), quad.along_unit());
+        painter.add(egui::epaint::TextShape::new(origin, galley, color).with_angle(quad.screen_angle()));
+        quad.expand(2.0).stroke(&painter, Stroke::new(1.5, ACCENT));
+        // A draft longer (or with more rows) than the source: its own frame along the text.
+        if size.x > quad.length() + 1.5 || size.y > quad.height() + 1.5 {
+            let down = egui::vec2(-a.y, a.x) * size.y.max(quad.height());
+            let along = a * size.x.max(quad.length());
+            Quad([origin + down, origin + down + along, origin + along, origin]).expand(2.0).dashed(&painter, Stroke::new(1.0, ACCENT));
+        }
+    }
+}
+
+/// The inline or floating editor; returns the edit once the text is applied.
 pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) -> Option<Edit> {
     // Clicks outside the document (the Format text panel) keep the paragraph open.
-    let outside = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| !view.viewport_rect().contains(p));
+    let viewport = view.viewport_rect();
+    let outside = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| !viewport.contains(p));
     let page = view.line_editor.as_ref()?.page;
     let xf = view.page_xform(page)?;
     let hold = view.objects.hold_editor;
@@ -939,32 +1233,110 @@ pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) -
     if hold {
         ed.focus = true;
     }
-    // Reproject the source box every frame. The page may have been zoomed, scrolled or rotated
-    // while the format panel was open.
     // A font definition becomes active at the start of the next egui pass. Keep the source
     // raster visible until then instead of flashing an unrelated interface face.
     if !ctx.fonts(|f| ed.fonts.values().all(|name| f.definitions().families.contains_key(&FontFamily::Name(name.clone().into())))) {
         ctx.request_repaint();
         return None;
     }
+    let keys = Keys { outside, hold };
+    let done = if inline_mode(ed, &xf, info) {
+        inline_editor(ctx, ed, &xf, info, background_ready, draft_rect, keys)
+    } else {
+        floating_editor(ctx, ed, &xf, info, viewport, keys)
+    };
+    let apply = done?;
+    let ed = view.line_editor.take()?;
+    if !apply {
+        return None;
+    }
+    match ed.target {
+        EditTarget::Paragraph => {
+            let style = ed.style();
+            (ed.text != ed.original || style != pdfcraft_engine::BlockStyle::default()).then_some(Edit::EditTextBlock {
+                page: ed.page,
+                block: ed.block,
+                text: ed.text,
+                style,
+            })
+        }
+        EditTarget::Line(line) => (ed.text != ed.original).then_some(Edit::EditTextLine { page: ed.page, line, text: ed.text }),
+        EditTarget::Word { line, word } => (ed.text != ed.original).then_some(Edit::EditTextWord { page: ed.page, line, word, text: ed.text }),
+    }
+}
+
+/// What ends an edit besides the keys: a click outside the document doesn't, nor does holding the
+/// editor open for the Format text panel.
+#[derive(Clone, Copy)]
+struct Keys {
+    outside: bool,
+    hold: bool,
+}
+
+/// After the text box: the selection (for formatting a range), focus, and Esc / ⌘Enter / click
+/// away. `Some(true)` applies, `Some(false)` cancels.
+fn after_text_box(ui: &egui::Ui, ed: &mut LineEditor, output: egui::text_edit::TextEditOutput, keys: Keys) -> Option<bool> {
+    if let Some(cursor) = output.cursor_range {
+        let selected = cursor.as_sorted_char_range();
+        let byte = |index| ed.text.char_indices().nth(index).map_or(ed.text.len(), |(at, _)| at);
+        ed.selection = (!selected.is_empty()).then(|| byte(selected.start.into())..byte(selected.end.into()));
+    }
+    let r = output.response;
+    if r.changed() {
+        // The next pass measures the updated draft with the Apply/Save rewrite.
+        ui.ctx().request_repaint();
+    }
+    if ed.focus {
+        r.request_focus();
+        ed.focus = false;
+    }
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let apply = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
+    if esc {
+        Some(false)
+    } else if apply || (r.lost_focus() && !keys.outside && !keys.hold) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The editor in the page, over the text it replaces (upright text on an unturned page).
+fn inline_editor(
+    ctx: &egui::Context,
+    ed: &mut LineEditor,
+    xf: &PageXform,
+    info: &DocInfo,
+    background_ready: bool,
+    draft_rect: Option<Rect>,
+    keys: Keys,
+) -> Option<bool> {
+    // Reproject the source box every frame. The page may have been zoomed, scrolled or rotated
+    // while the format panel was open.
     ed.rect = xf.user_rect(info, ed.page, ed.source_rect);
     ed.max_width = ed.rect.width();
     let scale = (ed.rect.width() / (ed.source_rect[2] - ed.source_rect[0]).abs().max(0.01)).max(0.01);
     ed.size = (ed.look.size as f32 * scale).clamp(1.0, 300.0);
     let font = editor_font(&ed.look, ed.size);
     let text_color = color32(ed.look.color);
+    let part = ed.target != EditTarget::Paragraph;
     let mut done = None;
     egui::Area::new(egui::Id::new("edit-text-line")).order(egui::Order::Foreground).fixed_pos(Pos2::new(ed.rect.left(), ed.rect.top())).show(
         ctx,
         |ui| {
             // The editor opens at the source size. Once text changes, show the real draft
-            // extent: single rows grow toward the page edge, paragraphs rewrap at their
-            // source width, and the visible frame grows/shrinks vertically with their rows.
+            // extent: single rows (and a word or line of a scan) grow toward the page edge,
+            // paragraphs rewrap at their source width, and the visible frame grows/shrinks
+            // vertically with their rows.
             let single_run = ed.source.as_ref().is_some_and(|(block, _)| block.lines.len() == 1);
-            let width = if !ed.multiline && single_run && !ed.text.contains('\n') && ed.has_changes() {
-                let job = editor_job(ui, ed, &ed.text, scale, f32::INFINITY);
+            let grows = part || (!ed.multiline && single_run && !ed.text.contains('\n') && ed.has_changes());
+            let width = if grows {
+                let job = editor_job(ui.ctx(), ed, &ed.text, scale, f32::INFINITY, true);
                 let natural = ui.fonts_mut(|f| f.layout_job(job)).size().x;
-                natural.max(ed.size * 0.4).min((xf.rect.right() - ed.rect.left() - 36.0 * scale).max(ed.rect.width()))
+                natural
+                    .max(ed.size * 0.4)
+                    .max(if part { ed.rect.width() } else { 0.0 })
+                    .min((xf.rect.right() - ed.rect.left() - 36.0 * scale).max(ed.rect.width()))
             } else {
                 ed.rect.width().max(1.0)
             };
@@ -974,22 +1346,29 @@ pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) -
             let visible = Rect::from_min_size(ed.rect.min, measured.rect.size().max(egui::vec2(1.0, 1.0)));
             // Unsupported source programs use an interface fallback whose glyph advances
             // can differ from the PDF's. Keep every visible row inside the growing frame.
-            let live = draft_rect.map_or(visible, |bounds| bounds.union(visible));
+            let live = if part { visible.union(ed.rect) } else { draft_rect.map_or(visible, |bounds| bounds.union(visible)) };
             ui.painter().rect_stroke(live.expand(2.0), CornerRadius::ZERO, Stroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
+            // A scan's pixels show through a transparent editor: cover them, as the source glyphs
+            // are until the textless page arrives.
+            let opaque = !background_ready || ed.scanned;
             // White, unless the text is too pale to read on white (white text from a coloured
             // banner, #913): then a dark box, with a caret that shows on it.
-            let fill = if background_ready { Color32::TRANSPARENT } else { editor_fill(text_color) };
+            let fill = if opaque { editor_fill(text_color) } else { Color32::TRANSPARENT };
             // Until the background worker finishes, cover the entire source box, including
             // lines the draft no longer occupies. Shrinking the text must never expose a copy.
-            if !background_ready {
+            if opaque {
                 ui.painter().rect_filled(ed.rect.expand(1.0), CornerRadius::ZERO, fill);
             }
             egui::Frame::NONE.fill(fill).show(ui, |ui| {
                 // A textless PDF preview keeps its real page background through the transparent editor.
                 // The temporary opaque cover uses the shared caret-contrast rule.
-                ui.visuals_mut().text_cursor.stroke.color =
-                    if background_ready { if luminance(text_color) < 0.5 { Color32::BLACK } else { Color32::WHITE } } else { caret_color_on(fill) };
-                let rows = 1;
+                ui.visuals_mut().text_cursor.stroke.color = if opaque {
+                    caret_color_on(fill)
+                } else if luminance(text_color) < 0.5 {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                };
                 let snapshot = ed.clone();
                 let mut layouter =
                     |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| editor_galley(ui, &snapshot, text.as_str(), scale, wrap_width);
@@ -1001,44 +1380,126 @@ pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) -
                     .text_color(text_color)
                     .frame(egui::Frame::NONE)
                     .desired_width(width)
-                    .desired_rows(rows)
+                    .desired_rows(1)
                     .show(ui);
-                if let Some(cursor) = output.cursor_range {
-                    let selected = cursor.as_sorted_char_range();
-                    let byte = |index| ed.text.char_indices().nth(index).map_or(ed.text.len(), |(at, _)| at);
-                    ed.selection = (!selected.is_empty()).then(|| byte(selected.start.into())..byte(selected.end.into()));
-                }
-                let r = output.response;
-                if r.changed() {
-                    // The next pass measures the updated draft with the Apply/Save rewrite.
-                    ctx.request_repaint();
-                }
-                if ed.focus {
-                    r.request_focus();
-                    ed.focus = false;
-                }
-                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                let apply = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
-                if esc {
-                    done = Some(false);
-                } else if apply || (r.lost_focus() && !outside && !hold) {
-                    done = Some(true);
-                }
+                done = after_text_box(ui, ed, output, keys);
             });
         },
     );
-    match done {
-        Some(apply) => {
-            let ed = view.line_editor.take()?;
-            let style = ed.style();
-            (apply && (ed.text != ed.original || style != pdfcraft_engine::BlockStyle::default())).then_some(Edit::EditTextBlock {
-                page: ed.page,
-                block: ed.block,
-                text: ed.text,
-                style,
-            })
-        }
-        None => None,
+    done
+}
+
+/// The editor for turned text (and for text on a turned page): upright, in a panel next to the
+/// text, while the page shows the draft turned in place (see [`TextBackground::paint_preview`]).
+fn floating_editor(ctx: &egui::Context, ed: &mut LineEditor, xf: &PageXform, info: &DocInfo, viewport: Rect, keys: Keys) -> Option<bool> {
+    let uq = ed.quad?;
+    let quad = Quad::from_user(xf, info, ed.page, &uq);
+    let bounds = quad.bounding_rect().expand(4.0);
+    ed.rect = bounds;
+    ed.max_width = bounds.width();
+    // Typed at a readable size, whatever the text's size on screen.
+    let size = (ed.look.size as f32 * quad_scale(&quad, &uq)).clamp(13.0, 26.0);
+    ed.size = size;
+    let scale = size / (ed.look.size.max(0.01) as f32);
+    let text_color = color32(ed.look.color);
+    let fill = editor_fill(text_color);
+    let below = bounds.bottom() + 8.0;
+    let (pos, pivot) = if below + 120.0 < viewport.bottom() {
+        (Pos2::new(bounds.left(), below), egui::Align2::LEFT_TOP)
+    } else {
+        (Pos2::new(bounds.left(), bounds.top() - 8.0), egui::Align2::LEFT_BOTTOM)
+    };
+    let hint = match ed.target {
+        EditTarget::Paragraph => tl!("Edit the turned text here; the page shows a live preview."),
+        EditTarget::Line(_) => tl!("Edit this line of the scan here; only it is repainted."),
+        EditTarget::Word { .. } => tl!("Edit this word of the scan here; only it is repainted."),
+    };
+    let shortcut = ctx.format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter));
+    let keys_hint = crate::i18n::fmt(tl!("{apply} or clicking away applies; Esc cancels."), &[("apply", &shortcut)]);
+    let mut done = None;
+    egui::Area::new(egui::Id::new("edit-text-line")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).constrain_to(viewport).show(
+        ctx,
+        |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(560.0);
+                ui.label(egui::RichText::new(hint).small());
+                ui.label(egui::RichText::new(keys_hint).small().weak());
+                ui.add_space(4.0);
+                let job = editor_job(ui.ctx(), ed, &ed.text, scale, f32::INFINITY, false);
+                let natural = ui.fonts_mut(|f| f.layout_job(job)).size().x;
+                let width = (natural + size).clamp(200.0, 540.0);
+                egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                    ui.visuals_mut().text_cursor.stroke.color = caret_color_on(fill);
+                    let snapshot = ed.clone();
+                    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                        let job = editor_job(ui.ctx(), &snapshot, text.as_str(), scale, wrap_width, false);
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
+                    let output = egui::TextEdit::multiline(&mut ed.text)
+                        .id(egui::Id::new("edit-text-line-input"))
+                        .font(editor_font(&ed.look, size))
+                        .margin(egui::Margin::ZERO)
+                        .layouter(&mut layouter)
+                        .text_color(text_color)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(width)
+                        .desired_rows(1)
+                        .show(ui);
+                    done = after_text_box(ui, ed, output, keys);
+                });
+            });
+        },
+    );
+    done
+}
+
+/// "This page is a scan": offered where the Edit text tool clicked a page that has pictures but
+/// no text. Recognize text asks the app to read that page ([`EditTextState::recognize`]); the
+/// paragraph at the clicked spot opens once it is done.
+pub(crate) fn scan_prompt(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) {
+    let Some(prompt) = view.edit_text.scan_prompt else { return };
+    let Some(xf) = view.page_xform(prompt.page) else { return };
+    let viewport = view.viewport_rect();
+    let at = xf.user_point(info, prompt.page, [prompt.at[0] as f32, prompt.at[1] as f32]);
+    if !viewport.contains(at) {
+        return;
+    }
+    let available = !prompt.running && pdfcraft_engine::ocr::available();
+    let (mut go, mut close) = (false, false);
+    egui::Area::new(egui::Id::new("edit-text-scan-prompt"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::LEFT_TOP)
+        .fixed_pos(at + egui::vec2(10.0, 10.0))
+        .constrain_to(viewport)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(300.0);
+                if prompt.running {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tl!("Recognizing text…"));
+                    });
+                    return;
+                }
+                ui.label(tl!("This page is a scan. Recognize its text to edit it."));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let recognize = ui.add_enabled(available, egui::Button::new(tl!("Recognize text"))).on_disabled_hover_text(tl!(
+                        "Text recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them."
+                    ));
+                    go = recognize.clicked();
+                    close = ui.button(tl!("Not now")).clicked();
+                });
+            });
+        });
+    if prompt.running {
+        return;
+    }
+    if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        view.edit_text.scan_prompt = None;
+    } else if go {
+        view.edit_text.scan_prompt = Some(ScanPrompt { running: true, ..prompt });
+        view.edit_text.recognize = Some((prompt.page, prompt.at));
     }
 }
 
@@ -1081,6 +1542,9 @@ mod tests {
             look0: look_of(&block),
             extras: Extras::default(),
             extras0: Extras::default(),
+            target: EditTarget::Paragraph,
+            quad: None,
+            scanned: false,
         };
         let ctx = egui::Context::default();
         let mut background = TextBackground::default();

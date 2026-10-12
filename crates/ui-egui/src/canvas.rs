@@ -393,6 +393,8 @@ pub struct DocView {
     /// line being edited.
     pub(crate) edit_lines: HashMap<usize, (u64, Vec<pdfcraft_engine::TextBlock>)>,
     pub line_editor: Option<crate::edit_text_ui::LineEditor>,
+    /// Edit text: the lines per page, a pending click on a scan, the "page is a scan" prompt.
+    pub edit_text: crate::edit_text_ui::EditTextState,
     pub(crate) text_background: crate::edit_text_ui::TextBackground,
     /// Edit text & images: the images per page (by document generation), and the selected one.
     pub(crate) edit_images: HashMap<usize, (u64, Vec<pdfcraft_engine::PageImage>)>,
@@ -632,6 +634,7 @@ impl DocView {
             pending_edit: None,
             edit_lines: HashMap::new(),
             line_editor: None,
+            edit_text: Default::default(),
             text_background: Default::default(),
             edit_images: HashMap::new(),
             objects: Default::default(),
@@ -1881,6 +1884,20 @@ impl PageXform {
         Rect::from_two_pos(self.norm_to_screen(a.0, a.1), self.norm_to_screen(b.0, b.1))
     }
 
+    /// A PDF user-space point (crop box, document `/Rotate`) → screen point.
+    pub fn user_point(&self, info: &DocInfo, page: usize, p: [f32; 2]) -> Pos2 {
+        let Some(pg) = info.pages.get(page) else { return self.rect.min };
+        let v = pg.user_to_view(p[0], p[1]);
+        self.norm_to_screen(v[0] / pg.width.max(1e-3), v[1] / pg.height.max(1e-3))
+    }
+
+    /// A screen point → PDF user space (the inverse of [`Self::user_point`]).
+    pub fn screen_to_user(&self, info: &DocInfo, page: usize, p: Pos2) -> [f64; 2] {
+        let Some(pg) = info.pages.get(page) else { return [0.0, 0.0] };
+        let (x, y) = self.screen_to_view(p);
+        pg.view_to_user(x, y).map(f64::from)
+    }
+
     /// This transform resized to a raster of `px` device pixels (width, height before the view
     /// rotation), so each of its texels covers one screen pixel. The rectangle's corner must
     /// already be on a whole pixel ([`snap_to_pixels`]).
@@ -2543,6 +2560,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                 }
             }
             view.text_background.paint(painter, &xf, i, view.line_editor.as_ref());
+            view.text_background.paint_preview(painter, &xf, info, i, view.line_editor.as_ref());
             painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(0.5, t.border.gamma_multiply(0.8)), egui::StrokeKind::Outside);
 
             // Comments: tools, selection, moving and resizing come before text selection.
@@ -2692,7 +2710,9 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                 };
                 // Editable text takes precedence over background/overlapping artwork. Both
                 // inventories are painted every frame, even when text owns the pointer.
-                let text_used = crate::edit_text_ui::page_input(ui, &resp, &xf, i, doc, &lines, view, !image_owns_pointer);
+                let text_lines = view.edit_text.lines(doc, i);
+                let text_used =
+                    crate::edit_text_ui::page_input(ui, &resp, &xf, i, doc, &lines, &text_lines, !images.is_empty(), view, !image_owns_pointer);
                 let image_used =
                     crate::edit_text_ui::image_input(ui, &resp, &xf, i, info, &images, view, &mut image_action, image_owns_pointer || !text_used);
                 text_used || image_used
@@ -3183,6 +3203,11 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     if let Some(e) = crate::edit_text_ui::overlay(ui.ctx(), view, info) {
         view.pending_edit = Some(e);
     }
+    if tool == QuickTool::EditText {
+        crate::edit_text_ui::scan_prompt(ui.ctx(), view, info);
+    } else if view.edit_text.scan_prompt.is_some_and(|p| !p.running) {
+        view.edit_text.scan_prompt = None;
+    }
     if let Some(e) = crate::forms_ui::overlay(ui.ctx(), view, info, &form, today) {
         view.pending_edit = Some(e);
     }
@@ -3309,6 +3334,9 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         } else {
             app.redact_prefs.mark(page, quads, &author)
         });
+    }
+    if let Some((page, at)) = app.views[index].edit_text.recognize.take() {
+        app.recognize_then_edit(index, page, at);
     }
     match image_action {
         Some(crate::edit_text_ui::ImageAction::Replace(page, index)) => app.replace_page_image_dialog(page, index),

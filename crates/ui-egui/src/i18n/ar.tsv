@@ -2366,3 +2366,11 @@ animation effects	Off	معطّلة
 	Converting Office files needs LibreOffice or Microsoft Office installed	يتطلب تحويل ملفات Office تثبيت LibreOffice أو Microsoft Office
 	Couldn't convert {name}: {e}	تعذّر تحويل {name}: {e}
 	Converting Office files needs the desktop app	يتطلب تحويل ملفات Office تطبيق سطح المكتب
+	Edit the turned text here; the page shows a live preview.	حرّر النص المُدار هنا؛ تعرض الصفحة معاينة مباشرة.
+	Edit this line of the scan here; only it is repainted.	حرّر هذا السطر من المسح الضوئي هنا؛ يُعاد رسمه وحده.
+	Edit this word of the scan here; only it is repainted.	حرّر هذه الكلمة من المسح الضوئي هنا؛ يُعاد رسمها وحدها.
+	{apply} or clicking away applies; Esc cancels.	{apply} أو النقر خارجه يطبّق؛ Esc يلغي.
+	Recognizing text…	جارٍ التعرف على النص…
+	This page is a scan. Recognize its text to edit it.	هذه الصفحة مسح ضوئي. تعرّف على نصها لتحريره.
+	Not now	ليس الآن
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	تحتفظ الكلمة أو السطر من المسح الضوئي بحروف المسح. انقر فقرتها مرة واحدة لتنسيقها.

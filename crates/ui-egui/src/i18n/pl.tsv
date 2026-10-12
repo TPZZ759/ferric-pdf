@@ -2325,3 +2325,11 @@ animation effects	Off	Wyłączone
 	Converting Office files needs LibreOffice or Microsoft Office installed	Konwersja plików Office wymaga zainstalowanego LibreOffice lub Microsoft Office
 	Couldn't convert {name}: {e}	Nie udało się przekonwertować {name}: {e}
 	Converting Office files needs the desktop app	Konwersja plików Office wymaga aplikacji desktopowej
+	Edit the turned text here; the page shows a live preview.	Edytuj tutaj obrócony tekst; strona pokazuje podgląd na żywo.
+	Edit this line of the scan here; only it is repainted.	Edytuj tutaj ten wiersz skanu; tylko on zostanie przerysowany.
+	Edit this word of the scan here; only it is repainted.	Edytuj tutaj to słowo skanu; tylko ono zostanie przerysowane.
+	{apply} or clicking away applies; Esc cancels.	{apply} lub kliknięcie obok zatwierdza; Esc anuluje.
+	Recognizing text…	Rozpoznawanie tekstu…
+	This page is a scan. Recognize its text to edit it.	Ta strona jest skanem. Rozpoznaj jej tekst, aby go edytować.
+	Not now	Nie teraz
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Słowo lub wiersz skanu zachowuje litery skanu. Kliknij raz jego akapit, aby go sformatować.

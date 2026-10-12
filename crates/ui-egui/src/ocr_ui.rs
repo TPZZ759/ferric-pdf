@@ -67,6 +67,9 @@ pub struct BatchProgress {
 pub struct OcrRun {
     pub doc: DocId,
     pub progress: Arc<Mutex<OcrProgress>>,
+    /// Edit text's "Recognize its text to edit it": the page and the point (user space) to open
+    /// for editing once the text is in.
+    pub open_at: Option<(usize, [f64; 2])>,
 }
 
 pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (bool, bool) {
@@ -176,14 +179,6 @@ impl PdfCraftApp {
     /// Recognize text on the pages chosen in the dialog, in the background.
     pub fn start_ocr(&mut self) {
         let Some((vi, id)) = self.active_ids() else { return };
-        if self.ocr_run.is_some() {
-            self.notify_tr("Text recognition is already running");
-            return;
-        }
-        if let Some(why) = self.session.get(id).and_then(|d| d.read_only_reason.clone()) {
-            self.notify(why);
-            return;
-        }
         let d = &self.ocr_draft;
         let pages: Vec<usize> = match d.pages {
             OcrPages::All => Vec::new(),
@@ -191,7 +186,34 @@ impl PdfCraftApp {
             OcrPages::Range => (d.from.saturating_sub(1)..d.to).collect(),
         };
         let settings = d.settings();
-        let Some(job) = self.session.ocr_job(id, &pages, settings) else { return };
+        self.run_ocr(id, &pages, settings, None);
+    }
+
+    /// Edit text ▸ "This page is a scan": recognize text on `page` of view `vi` in the
+    /// background (in the dialog's language and resolution), then open the paragraph at `at`
+    /// (user space) for editing.
+    pub fn recognize_then_edit(&mut self, vi: usize, page: usize, at: [f64; 2]) {
+        let Some(id) = self.views.get(vi).map(|v| v.id) else { return };
+        let settings = OcrSettings { skip_text_pages: true, ..self.ocr_draft.settings() };
+        if !self.run_ocr(id, &[page], settings, Some((page, at)))
+            && let Some(v) = self.views.get_mut(vi)
+        {
+            v.edit_text.scan_prompt = None;
+        }
+    }
+
+    /// Recognize text on `pages` (all when empty) of document `id` in the background. Returns
+    /// whether it started.
+    fn run_ocr(&mut self, id: DocId, pages: &[usize], settings: OcrSettings, open_at: Option<(usize, [f64; 2])>) -> bool {
+        if self.ocr_run.is_some() {
+            self.notify_tr("Text recognition is already running");
+            return false;
+        }
+        if let Some(why) = self.session.get(id).and_then(|d| d.read_only_reason.clone()) {
+            self.notify(why);
+            return false;
+        }
+        let Some(job) = self.session.ocr_job(id, pages, settings) else { return false };
         let progress = Arc::new(Mutex::new(OcrProgress { total: job.pages.len(), ..Default::default() }));
         let p = progress.clone();
         let work = move || {
@@ -215,8 +237,9 @@ impl PdfCraftApp {
         }
         #[cfg(target_arch = "wasm32")]
         work();
-        self.ocr_run = Some(OcrRun { doc: id, progress });
+        self.ocr_run = Some(OcrRun { doc: id, progress, open_at });
         self.poll_ocr();
+        true
     }
 
     /// Recognize text in each file, writing the searchable copies into a folder the user picks
@@ -356,7 +379,13 @@ impl PdfCraftApp {
             return;
         };
         drop(s);
-        self.ocr_run = None;
+        let open_at = self.ocr_run.take().and_then(|r| r.open_at);
+        // Edit text's prompt is done either way; the paragraph opens once the text is in.
+        if open_at.is_some()
+            && let Some(view) = self.views.iter_mut().find(|v| v.id == doc)
+        {
+            view.edit_text.scan_prompt = None;
+        }
         let found = match result {
             Ok(f) => f,
             Err(e) => {
@@ -372,6 +401,9 @@ impl PdfCraftApp {
                     && let Some(view) = self.views.iter_mut().find(|v| v.id == doc)
                 {
                     view.document_changed(&info);
+                    if words > 0 {
+                        view.edit_text.open_at = open_at;
+                    }
                 }
                 let words_part = if words == 1 {
                     crate::i18n::fmt(tl!("Recognized 1 word"), &[])

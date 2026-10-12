@@ -2343,3 +2343,11 @@ animation effects	Off	Өшірулі
 	Converting Office files needs LibreOffice or Microsoft Office installed	Office файлдарын түрлендіру үшін LibreOffice немесе Microsoft Office орнатылуы керек
 	Couldn't convert {name}: {e}	{name} түрлендіру мүмкін болмады: {e}
 	Converting Office files needs the desktop app	Office файлдарын түрлендіруге жұмыс үстелі қолданбасы қажет
+	Edit the turned text here; the page shows a live preview.	Бұрылған мәтінді осында өңдеңіз; бетте тікелей алдын ала көрініс көрсетіледі.
+	Edit this line of the scan here; only it is repainted.	Сканердің осы жолын осында өңдеңіз; тек сол қайта салынады.
+	Edit this word of the scan here; only it is repainted.	Сканердің осы сөзін осында өңдеңіз; тек сол қайта салынады.
+	{apply} or clicking away applies; Esc cancels.	{apply} немесе басқа жерді басу қолданады; Esc бас тартады.
+	Recognizing text…	Мәтін танылуда…
+	This page is a scan. Recognize its text to edit it.	Бұл бет — сканерленген сурет. Өңдеу үшін оның мәтінін таныңыз.
+	Not now	Қазір емес
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Сканердің сөзі немесе жолы сканердің әріптерін сақтайды. Пішімдеу үшін оның абзацын бір рет басыңыз.
