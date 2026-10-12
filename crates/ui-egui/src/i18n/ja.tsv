@@ -2345,3 +2345,11 @@ animation effects	Off	オフ
 	Converting Office files needs LibreOffice or Microsoft Office installed	Office ファイルの変換には LibreOffice または Microsoft Office が必要です
 	Couldn't convert {name}: {e}	{name} を変換できませんでした: {e}
 	Converting Office files needs the desktop app	Office ファイルの変換にはデスクトップ版アプリが必要です
+	Edit the turned text here; the page shows a live preview.	回転したテキストはここで編集します。ページにライブプレビューが表示されます。
+	Edit this line of the scan here; only it is repainted.	スキャンのこの行をここで編集します。描き直されるのはこの行だけです。
+	Edit this word of the scan here; only it is repainted.	スキャンのこの単語をここで編集します。描き直されるのはこの単語だけです。
+	{apply} or clicking away applies; Esc cancels.	{apply} または外側をクリックで適用、Esc でキャンセルします。
+	Recognizing text…	テキストを認識しています…
+	This page is a scan. Recognize its text to edit it.	このページはスキャン画像です。編集するにはテキストを認識してください。
+	Not now	後で
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	スキャンの単語や行はスキャンの字形のままです。書式を変えるには段落を 1 回クリックしてください。

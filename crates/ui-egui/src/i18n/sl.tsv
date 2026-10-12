@@ -2350,3 +2350,11 @@ animation effects	Off	Izklopljeni
 	Converting Office files needs LibreOffice or Microsoft Office installed	Za pretvarjanje datotek Office mora biti nameščen LibreOffice ali Microsoft Office
 	Couldn't convert {name}: {e}	Datoteke {name} ni bilo mogoče pretvoriti: {e}
 	Converting Office files needs the desktop app	Pretvarjanje datotek Office zahteva namizno aplikacijo
+	Edit the turned text here; the page shows a live preview.	Zasukano besedilo urejajte tukaj; stran prikazuje predogled v živo.
+	Edit this line of the scan here; only it is repainted.	To vrstico skena urejajte tukaj; na novo se izriše samo ona.
+	Edit this word of the scan here; only it is repainted.	To besedo skena urejajte tukaj; na novo se izriše samo ona.
+	{apply} or clicking away applies; Esc cancels.	{apply} ali klik drugam uveljavi; Esc prekliče.
+	Recognizing text…	Prepoznavanje besedila…
+	This page is a scan. Recognize its text to edit it.	Ta stran je sken. Prepoznajte njeno besedilo, da ga boste lahko urejali.
+	Not now	Ne zdaj
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Beseda ali vrstica skena ohrani črke skena. Za oblikovanje enkrat kliknite njen odstavek.

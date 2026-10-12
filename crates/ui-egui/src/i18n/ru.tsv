@@ -2258,3 +2258,11 @@ animation effects	Off	Выкл
 	Converting Office files needs LibreOffice or Microsoft Office installed	Для преобразования файлов Office нужен установленный LibreOffice или Microsoft Office
 	Couldn't convert {name}: {e}	Не удалось преобразовать {name}: {e}
 	Converting Office files needs the desktop app	Преобразование файлов Office доступно только в настольном приложении
+	Edit the turned text here; the page shows a live preview.	Редактируйте повёрнутый текст здесь; на странице виден предварительный просмотр.
+	Edit this line of the scan here; only it is repainted.	Редактируйте эту строку скана здесь; перерисовывается только она.
+	Edit this word of the scan here; only it is repainted.	Редактируйте это слово скана здесь; перерисовывается только оно.
+	{apply} or clicking away applies; Esc cancels.	{apply} или щелчок в стороне применяет; Esc отменяет.
+	Recognizing text…	Распознавание текста…
+	This page is a scan. Recognize its text to edit it.	Эта страница — скан. Распознайте её текст, чтобы его редактировать.
+	Not now	Не сейчас
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Слово или строка скана сохраняет начертание скана. Щёлкните один раз по абзацу, чтобы отформатировать его.

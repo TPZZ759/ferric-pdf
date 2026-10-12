@@ -2341,3 +2341,11 @@ animation effects	Off	Kapalı
 	Converting Office files needs LibreOffice or Microsoft Office installed	Office dosyalarını dönüştürmek için LibreOffice veya Microsoft Office yüklü olmalıdır
 	Couldn't convert {name}: {e}	{name} dönüştürülemedi: {e}
 	Converting Office files needs the desktop app	Office dosyalarını dönüştürmek masaüstü uygulamasını gerektirir
+	Edit the turned text here; the page shows a live preview.	Döndürülmüş metni burada düzenleyin; sayfa canlı önizleme gösterir.
+	Edit this line of the scan here; only it is repainted.	Taramanın bu satırını burada düzenleyin; yalnızca o yeniden çizilir.
+	Edit this word of the scan here; only it is repainted.	Taramanın bu sözcüğünü burada düzenleyin; yalnızca o yeniden çizilir.
+	{apply} or clicking away applies; Esc cancels.	{apply} veya başka yere tıklamak uygular; Esc iptal eder.
+	Recognizing text…	Metin tanınıyor…
+	This page is a scan. Recognize its text to edit it.	Bu sayfa bir tarama. Düzenlemek için metnini tanıyın.
+	Not now	Şimdi değil
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Taramadaki bir sözcük veya satır taramanın harflerini korur. Biçimlendirmek için paragrafına bir kez tıklayın.
