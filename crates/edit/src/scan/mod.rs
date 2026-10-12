@@ -78,6 +78,12 @@ pub struct ScanLook {
     /// Stroke thickness as a fraction of the size.
     pub stroke: f64,
     pub serif: bool,
+    /// The evidence for `serif`: how much wider the stems' ink is at their feet than across the
+    /// x-height (median ratio; serif faces' feet are two or three times as wide), and the
+    /// thickness of horizontal strokes over vertical ones (serif faces' are thinner), when the
+    /// scan shows them.
+    pub feet: Option<f64>,
+    pub contrast: Option<f64>,
     /// Whether the letters lean (italic or oblique), and by how much (degrees from upright,
     /// positive leaning right).
     pub italic: bool,
@@ -402,6 +408,8 @@ pub fn scan_look(doc: &Document, page: usize, line: usize) -> Result<ScanLook, E
         weight: st.weight,
         stroke: ml.m.stroke / st.px.max(1e-6),
         serif: st.serif,
+        feet: ml.m.serif_feet,
+        contrast: ml.m.stroke_v.map(|v| v / ml.m.stroke.max(1e-9)),
         italic: ml.m.italic(),
         slant: ml.m.slant.unwrap_or(0.0).atan().to_degrees() * if mirrored { -1.0 } else { 1.0 },
         baseline: origin,

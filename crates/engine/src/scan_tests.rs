@@ -624,6 +624,20 @@ fn scan_corpus_report() {
                     "  {name} line {i} {:?} truth {} italic={it} | serif {} italic {} slant {:.1} bold {:?} blur {:.2} dpi {:.0}",
                     l.text, t.font, look.serif, look.italic, look.slant, look.weight, look.blur, look.dpi
                 );
+                eprintln!(
+                    "FEAT	{name}	{}	{}	{}	{}	{}	{}	{:.4}	{:.3}	{:.0}	{:.2}	{}",
+                    t.font,
+                    font_kind(&t.font).map_or(-1, |k| k as i64),
+                    usize::from(t.bold || t.font.contains("Bold")),
+                    usize::from(it),
+                    look.feet.map_or(-1.0, |f| f),
+                    look.contrast.map_or(-1.0, |c| c),
+                    look.stroke,
+                    look.slant,
+                    look.dpi,
+                    look.blur,
+                    l.text.chars().count()
+                );
             }
         }
         // Pasted-on: the middle word of up to two lines of three or more words, letters reversed.

@@ -334,7 +334,15 @@ impl Raster {
             return Err(unsupported("it is too large"));
         }
         let decoded = image.decode().map_err(|e| unsupported(&format!("its JPEG 2000 data can't be read ({e:?})")))?;
-        let data: Vec<u8> = if alpha { decoded.chunks(stride).flat_map(|px| px.iter().take(channels).copied()).collect() } else { decoded };
+        let mut data: Vec<u8> = if alpha { decoded.chunks(stride).flat_map(|px| px.iter().take(channels).copied()).collect() } else { decoded };
+        // Samples come scaled to 8 bits; palette indexes of fewer bits are indexes again.
+        let depth = image.original_bit_depth();
+        if indexed && (1..8).contains(&depth) {
+            let top = f32::from((1u16 << depth) as u8 - 1);
+            for v in &mut data {
+                *v = (f32::from(*v) * top / 255.0).round() as u8;
+            }
+        }
         if data.len() != w * h * n {
             return Err(unsupported("its JPEG 2000 data is incomplete"));
         }
