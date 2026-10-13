@@ -3,7 +3,8 @@
 //! embedding a subset of it, else an open metric-compatible look-alike (Carlito for Calibri,
 //! Arimo for Arial, …) fetched by `cargo xtask models` beside the OCR models.
 //!
-//! Only the glyphs an edit needs go into the PDF, drawn as outlines (see AGENTS.md §1.4). An
+//! Only the glyphs an edit needs go into the PDF, as an embedded TrueType subset
+//! ([`crate::subset`]) or, where that can't be built, as Type 3 outlines (see AGENTS.md §1.4). An
 //! installed font is never copied, shipped or committed. `PDFCRAFT_SYSTEM_FONTS=0` turns
 //! installed fonts off (tests and published screenshots), and `PDFCRAFT_FONT_DIRS` (a path list)
 //! replaces the system font folders.
@@ -43,12 +44,12 @@ pub enum Source {
 /// A face loaded for drawing glyphs.
 #[derive(Clone)]
 pub struct Face {
-    bytes: Arc<Vec<u8>>,
-    index: u32,
+    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) index: u32,
     /// Variable font axes to set (`wght` for bold), as (tag, value).
     axes: Vec<(&'static str, f32)>,
     /// Horizontal shear for an italic the family has no file for (x += y * skew).
-    skew: f64,
+    pub(crate) skew: f64,
     /// Whether the face has the metrics of the font it stands in for (the installed font itself, or
     /// Carlito for Calibri): then no advance needs fitting ([`Face::glyph_fitted`]).
     exact: bool,
@@ -79,12 +80,34 @@ pub struct GlyphPath {
     pub bbox: [f64; 4],
 }
 
+/// How one character is drawn ([`Face::plan`], [`Fitter::plan`]): by which face (the one that owns
+/// the character, never a face with fallbacks), which glyph, with its outline's x scaled by `sx` and
+/// moved by `dx` (1000-unit em), and the advance it takes in em.
+#[derive(Clone, Copy, Debug)]
+pub struct GlyphPlan<'a> {
+    pub(crate) face: &'a Face,
+    pub(crate) gid: skrifa::GlyphId,
+    pub(crate) sx: f64,
+    pub(crate) dx: f64,
+    /// The advance the glyph is drawn with, in em.
+    pub advance: f64,
+}
+
+/// Whether a font's OS/2 `fsType` lets a subset of it be embedded in a document that stays
+/// editable: installable (0) or editable (bit 3; of several legacy bits the least restrictive wins).
+/// Never restricted (bit 1) or preview & print (bit 2) alone, no subsetting (0x0100) or bitmap only
+/// (0x0200). The installed-font index and the subset embedder both apply this one rule.
+pub fn subset_embedding_allowed(fs_type: u16) -> bool {
+    let usage = fs_type & 0x000F;
+    (usage == 0 || usage & 0x0008 != 0) && fs_type & 0x0300 == 0
+}
+
 impl Face {
-    fn font(&self) -> Option<FontRef<'_>> {
+    pub(crate) fn font(&self) -> Option<FontRef<'_>> {
         FontRef::from_index(&self.bytes, self.index).ok()
     }
 
-    fn location(&self, font: &FontRef) -> Location {
+    pub(crate) fn location(&self, font: &FontRef) -> Location {
         font.axes().location(self.axes.iter().copied())
     }
 
@@ -182,23 +205,33 @@ impl Face {
     /// always the target. A metric-compatible face, or a target that is not a positive finite
     /// number, gives the plain glyph.
     pub fn glyph_fitted(&self, c: char, target_advance_em: f64) -> Option<GlyphPath> {
+        let plan = self.plan_fitted(c, target_advance_em)?;
+        let mut g = plan.face.glyph_xf(c, plan.sx, plan.dx)?;
+        g.advance = plan.advance;
+        Some(g)
+    }
+
+    /// How [`Face::glyph`] draws `c`: its own glyph and advance, unscaled.
+    pub fn plan(&self, c: char) -> Option<GlyphPlan<'_>> {
+        let owner = self.owner(c);
+        let gid = owner.font()?.charmap().map(c)?;
+        Some(GlyphPlan { face: owner, gid, sx: 1.0, dx: 0.0, advance: owner.advance(c)? })
+    }
+
+    /// How [`Face::glyph_fitted`] draws `c` to take `target_advance_em`.
+    pub fn plan_fitted(&self, c: char, target_advance_em: f64) -> Option<GlyphPlan<'_>> {
         let owner = self.owner(c);
         if !std::ptr::eq(owner, self) {
-            return owner.glyph_fitted(c, target_advance_em);
+            return owner.plan_fitted(c, target_advance_em);
         }
-        if self.exact || !target_advance_em.is_finite() || target_advance_em <= 0.0 || target_advance_em > 8.0 {
-            return self.glyph(c);
+        let plain = self.plan(c)?;
+        if self.exact || !target_advance_em.is_finite() || target_advance_em <= 0.0 || target_advance_em > 8.0 || plain.advance <= 1e-6 {
+            return Some(plain);
         }
-        let own = self.advance(c)?;
-        if own <= 1e-6 {
-            return self.glyph(c);
-        }
-        let scale = (target_advance_em / own).clamp(0.8, 1.25);
+        let scale = (target_advance_em / plain.advance).clamp(0.8, 1.25);
         // Centre what is left over (or taken away) in 1000-unit em.
-        let dx = (target_advance_em - own * scale) * 500.0;
-        let mut g = self.glyph_xf(c, scale, dx)?;
-        g.advance = target_advance_em;
-        Some(g)
+        let dx = (target_advance_em - plain.advance * scale) * 500.0;
+        Some(GlyphPlan { sx: scale, dx, advance: target_advance_em, ..plain })
     }
 
     /// The outline with x scaled by `sx` and moved by `dx` (1000-unit em), advance unscaled.
@@ -446,9 +479,8 @@ fn read_face(r: &mut Reader, path: &Path, start: u64, index: u32) -> Option<Entr
     let weight = u16_at(&os2, 4)?;
     let selection = u16_at(&os2, 62).unwrap_or(0);
     // Embedding (OS/2 fsType): installable (0) or editable (8) only; never restricted, preview &
-    // print only, bitmap only, or no subsetting (we only ever embed a subset, as outlines).
-    let embeddable = matches!(fs_type & 0x000F, 0 | 8) && fs_type & 0x0300 == 0;
-    if !embeddable {
+    // print only, bitmap only, or no subsetting (we only ever embed a subset).
+    if !subset_embedding_allowed(fs_type) {
         return None;
     }
     let names = name_records(&name);
@@ -1179,6 +1211,19 @@ impl Face {
         self
     }
 
+    /// This face at the variable-font axis values `axes` (tag, value). For tests and tools.
+    pub fn with_axes(mut self, axes: Vec<(&'static str, f32)>) -> Face {
+        self.axes = axes;
+        self
+    }
+
+    /// This face sheared by `skew` (x += y * skew), as for an italic the family has no file for.
+    #[cfg(test)]
+    pub(crate) fn with_skew(mut self, skew: f64) -> Face {
+        self.skew = skew;
+        self
+    }
+
     /// The first face in the font file at `path`, under `family`. For tests and tools.
     pub fn from_file(path: &Path, family: &str, source: Source) -> Option<Face> {
         let bytes = load(path)?;
@@ -1372,6 +1417,14 @@ impl<'a> Fitter<'a> {
             return self.face.glyph(c);
         }
         self.face.glyph_fitted(c, self.advance(c)?)
+    }
+
+    /// How [`Fitter::glyph`] draws `c`.
+    pub fn plan(&self, c: char) -> Option<GlyphPlan<'a>> {
+        if self.face.exact {
+            return self.face.plan(c);
+        }
+        self.face.plan_fitted(c, self.advance(c)?)
     }
 }
 

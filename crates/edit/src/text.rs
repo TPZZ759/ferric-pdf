@@ -1742,6 +1742,10 @@ pub(crate) fn outline_type3(
     if text.chars().any(crate::bidi::is_hebrew_mark) {
         return Err(EditError::Invalid("Hebrew points (niqqud) can't be written into a PDF yet; type the text without them".into()));
     }
+    // An embedded TrueType subset of the face where one can be built (crate::fallback).
+    if let Some(embedded) = crate::fallback::embedded_subset(doc, fonts_res, face, text, original)? {
+        return Ok(embedded);
+    }
     let fitter = original.map(|m| pdfcraft_fonts::faces::Fitter::new(face, &m.advance_samples()));
     let draw = |c: char| fitter.as_ref().map_or_else(|| face.glyph(c), |f| f.glyph(c));
     let mut chars: Vec<char> = Vec::new();
