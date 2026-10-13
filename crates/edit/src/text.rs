@@ -397,6 +397,11 @@ impl TextLine {
         (self.stream, self.ops.iter().max().copied().unwrap_or(0))
     }
 
+    /// A line drawn by a form XObject paints where the page draws the form (`crate::forms`).
+    pub(crate) fn paint_at(&mut self, stream: usize, op: usize) {
+        (self.stream, self.ops) = (stream, vec![op]);
+    }
+
     fn rotation(&self) -> f64 {
         let m = Matrix(self.origin.tm).then(&Matrix(self.origin.ctm)).0;
         m[1].atan2(m[0]).to_degrees()
