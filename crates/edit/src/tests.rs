@@ -2887,15 +2887,15 @@ fn missing_glyphs_are_drawn_in_the_documents_own_typeface_when_it_is_available()
         ops.iter().filter(|o| o.is("Tf")).filter_map(|o| o.operands.get(1)?.as_f64()).all(|s| (s - 10.0).abs() < 1e-9),
         "same size: same metrics"
     );
-    // The glyphs are Type 3 outlines with curves, and copy and search give the text back.
+    // The glyphs are an embedded TrueType subset of the face (not Type 3 outlines), and copy and
+    // search give the text back.
     let p = &pdfcraft_model::pages(&doc)[0];
     let res = doc.resolve(p.dict.get(b"Resources").unwrap());
     let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone();
     let glyphs = doc.resolve(fonts.get(b"PCEdGlyphs").unwrap()).as_dict().unwrap().clone();
-    assert_eq!(glyphs.name(b"Subtype"), Some(&b"Type3"[..]));
-    let procs = doc.resolve(glyphs.get(b"CharProcs").unwrap()).as_dict().unwrap().clone();
-    let c = String::from_utf8_lossy(&stream_bytes(&doc, procs.iter().find(|(k, _)| k.as_slice() == b"g02").unwrap().1).unwrap()).into_owned();
-    assert!(c.contains(" d1") && c.contains(" c\n") && c.trim_end().ends_with('f'), "{c}");
+    assert_eq!(glyphs.name(b"Subtype"), Some(&b"TrueType"[..]));
+    let program = pdfcraft_fonts::pdf::embedded_sfnt(&doc, &glyphs).expect("a FontFile2 program");
+    assert!(skrifa::FontRef::new(&program).is_ok());
     let text: String = text::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(" ");
     assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["ab", "abc"]);
     // A paragraph rewrite borrows from the face too; text it can't draw falls through.
