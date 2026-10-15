@@ -1073,6 +1073,17 @@ pub fn tools() -> Vec<ToolDef> {
                 }),
                 &["paths", "folder"],
             )),
+        t("ocr_suspects", "Find OCR suspects", "Scan & OCR ▸ Correct recognized text: the recognised words on a page that text recognition was unsure of (Acrobat's suspects), worst first: each word's text, box (top-left-origin points) and confidence (0-1). below sets the threshold (default 0.8, the one ocr_recognize counts low_confidence_words by). Confidences are kept in the document's text layer, so they survive saving and reopening; words recognised before they were kept, and words edited since, are not listed. Read only.")
+            .ro()
+            .cmd("ocr.recognize")
+            .with(schema(
+                json!({
+                    "doc": doc(),
+                    "page": { "type": "integer", "minimum": 1 },
+                    "below": { "type": "number", "minimum": 0, "maximum": 1, "description": "List words read with less confidence than this (default 0.8)." },
+                }),
+                &["doc", "page"],
+            )),
         t("ocr_status", "OCR status", "Whether text recognition is available (its models are installed: release packages include them; a source build fetches them with `cargo xtask models`; PDFCRAFT_MODELS overrides), where it looks for them, whether the larger models of the accurate setting are installed, and the languages it reads (\"auto\" detects the script), each with whether its recognition model is installed.")
             .ro()
             .cmd("ocr.recognize")

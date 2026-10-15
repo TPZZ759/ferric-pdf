@@ -559,6 +559,32 @@ impl Automation {
         Ok(json!({ "words": found.iter().map(|p| p.words.len()).sum::<usize>(), "pages": list }))
     }
 
+    pub(crate) fn ocr_suspects(&self, a: &Args) -> Result<Value> {
+        let page = self.page(a)?;
+        let below = match a.opt_num("below")? {
+            Some(b) if (0.0..=1.0).contains(&b) => b as f32,
+            Some(b) => return Err(ToolError::InvalidArgs(format!("below must be between 0 and 1, not {b}"))),
+            None => pdfcraft_engine::ocr::LOW_CONFIDENCE,
+        };
+        let doc = self.doc(a)?;
+        let info = doc.info.pages.get(page).ok_or_else(|| failed("no such page"))?;
+        let r = |x: f32| (f64::from(x) * 100.0).round() / 100.0;
+        let words: Vec<Value> = doc
+            .ocr_suspects(page, below)
+            .map_err(failed)?
+            .iter()
+            .map(|w| {
+                let (u, v) = (info.user_to_view(w.rect[0] as f32, w.rect[1] as f32), info.user_to_view(w.rect[2] as f32, w.rect[3] as f32));
+                json!({
+                    "text": w.text,
+                    "rect": [r(u[0].min(v[0])), r(u[1].min(v[1])), r(u[0].max(v[0])), r(u[1].max(v[1]))],
+                    "confidence": (f64::from(w.confidence) * 1000.0).round() / 1000.0,
+                })
+            })
+            .collect();
+        Ok(json!({ "page": page + 1, "below": below, "count": words.len(), "suspects": words }))
+    }
+
     pub(crate) fn ocr_status(&self) -> Result<Value> {
         use pdfcraft_engine::ocr;
         let dirs: Vec<String> = ocr::Models::search_dirs().iter().map(|d| d.to_string_lossy().into_owned()).collect();

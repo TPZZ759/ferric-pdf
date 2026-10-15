@@ -723,6 +723,8 @@ mod forms;
 pub use forms::{clear_block, replace_block, replace_line, replace_word, rewrite_block, text_blocks, text_edit_layout, text_lines};
 pub mod scan;
 pub use scan::{ScanInk, ScanLook, Weight, edit_scanned, scan_look};
+pub mod recognized;
+pub use recognized::{RecognizedWord, ocr_suspects, recognized_words};
 mod words;
 pub use words::{WordBox, word_boxes};
 pub mod added;
