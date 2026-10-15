@@ -504,7 +504,17 @@ pub(super) fn patch_line(
         prev_op = Some(oi);
     }
     // Encode the new text in its run's font.
-    let by_font = used_codes(ops, shown);
+    // A character is shown with the code the line itself shows it with, else the one the page
+    // first shows it with in that font, else the font's own: a font may have two glyphs for one
+    // character (Chrome's synthetic small capitals map capital glyphs to lowercase letters).
+    let mut by_font = used_codes(ops, shown);
+    for u in units.iter().filter(|u| !u.locked) {
+        let (Kind::Glyph(bytes), Some(s)) = (&u.kind, by_op.get(&u.op)) else { continue };
+        let mut chars = u.text.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            by_font.entry(s.font.clone()).or_default().insert(c, bytes.clone());
+        }
+    }
     let used: HashMap<usize, &HashMap<char, Vec<u8>>> = line.ops.iter().filter_map(|oi| Some((*oi, by_font.get(&by_op.get(oi)?.font)?))).collect();
     // Extra adjustment between the new glyphs of an operator, to make a word fit before text placed
     // after it (another attempt, once per operator).
@@ -801,19 +811,17 @@ fn used_codes(ops: &[Op], shown: &[Shown]) -> HashMap<Vec<u8>, HashMap<char, Vec
     out
 }
 
-/// The bytes that show `text` in `m`: its own encoding, else character by character the codes the
-/// page already uses for them.
+/// The bytes that show `text` in `m`, character by character: the code `used` gives (the line's
+/// own, else the page's), else the font's own encoding.
 fn encode(m: &pdfcraft_fonts::pdf::Metrics, used: Option<&&HashMap<char, Vec<u8>>>, text: &str) -> Option<Vec<u8>> {
-    own_encode(m, text).or_else(|| {
-        let mut out = Vec::new();
-        for c in text.chars() {
-            match used.and_then(|u| u.get(&c)) {
-                Some(b) => out.extend_from_slice(b),
-                None => out.extend(own_encode(m, c.encode_utf8(&mut [0u8; 4]))?),
-            }
+    let mut out = Vec::new();
+    for c in text.chars() {
+        match used.and_then(|u| u.get(&c)) {
+            Some(b) => out.extend_from_slice(b),
+            None => out.extend(own_encode(m, c.encode_utf8(&mut [0u8; 4]))?),
         }
-        Some(out)
-    })
+    }
+    Some(out)
 }
 
 fn number(u: &Unit) -> Option<f64> {

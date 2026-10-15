@@ -472,3 +472,25 @@ fn a_kerned_new_pair_takes_the_font_s_kerning_over_what_the_page_sets_after_its_
     let between = tj.get(at + 1).and_then(Object::as_f64).unwrap();
     assert!((between - n('T', 'A')).abs() < 1.0, "{tj:?}");
 }
+
+#[test]
+fn a_retyped_word_keeps_the_glyphs_its_line_shows_when_the_font_has_two_for_a_letter() {
+    // Code 0x61 draws a capital E (synthetic small capitals) yet reads "e", as code 0x65 does: the
+    // font's lowest code for "e" is the small capital, the line shows the ordinary letter.
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def 1 begincodespacerange <00> <FF> endcodespacerange \
+                2 beginbfrange <20> <60> <0020> <62> <7E> <0062> endbfrange 1 beginbfchar <61> <0065> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end";
+    let mut doc = page_with(
+        "BT /F1 12 Tf 72 700 Td (Hello there) Tj ET BT /F1 9 Tf 72 600 Td (a) Tj ET",
+        "<< /Font << /F1 5 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [97 /E] >> /ToUnicode 6 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+        ],
+    );
+    assert_eq!(text_lines(&doc, 0).unwrap()[1].text, "e");
+    replace_line(&mut doc, 0, 0, "Hello ereht").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "Hello ereht");
+    let c = content(&doc);
+    assert!(c.contains("ereht"), "the line's own \"e\" (code 0x65) is used: {c}");
+}
