@@ -171,9 +171,10 @@ fn destination(scan: &Scan, ops: &[Op], anchor: &ScanObject, after: bool, wants:
         let pre = scope.pre.as_ref()?;
         // Leaving the group must not jump over other objects inside it: that would move the
         // selection more than one step (the group cannot be split without changing it).
-        let skipped = scan.objects.iter().any(|o| {
-            if after { o.first > anchor.unit.1 && o.first < scope.close } else { o.first < anchor.unit.0 && o.first > scope.open }
-        });
+        let skipped = scan
+            .objects
+            .iter()
+            .any(|o| if after { o.first > anchor.unit.1 && o.first < scope.close } else { o.first < anchor.unit.0 && o.first > scope.open });
         if skipped {
             continue;
         }
