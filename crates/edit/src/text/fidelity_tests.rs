@@ -112,7 +112,14 @@ fn dump_edit_from_env() {
     if let Some((li, t, limit)) = change {
         let why = match patch::patch_line(&lines[li], &t, &ops, &shown, &cx, &mut |_, _| None) {
             Ok(patch::Patch::Same) => "same".to_string(),
-            Ok(patch::Patch::Ops { right, edits }) => format!("ops {} right {right:?} limit {limit}", edits.len()),
+            Ok(patch::Patch::Ops { right, edits }) => {
+                let mut keys: Vec<_> = edits
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {:?}", v.iter().map(|o| String::from_utf8_lossy(&o.op).into_owned()).collect::<Vec<_>>()))
+                    .collect();
+                keys.sort();
+                format!("ops {} right {right:?} limit {limit} edits {keys:?}", edits.len())
+            }
             Err(e) => e.to_string(),
         };
         println!("patch_line: {why}");
@@ -613,7 +620,8 @@ fn a_one_row_styled_paragraph_rewritten_longer_grows_instead_of_wrapping() {
         "<< /Font << /F1 5 0 R /F2 6 0 R >> >>",
         &[
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding >>"
+                .into(),
         ],
     );
     // "z" isn't in the subset: the styled paragraph is rewritten, three times as long, on one row.
@@ -622,4 +630,33 @@ fn a_one_row_styled_paragraph_rewritten_longer_grows_instead_of_wrapping() {
     assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "Hi abz abz abz");
     let baselines: Vec<f64> = text_lines(&doc, 0).unwrap().iter().map(|l| l.baseline()[1]).collect();
     assert!(baselines.iter().all(|y| (y - 700.0).abs() < 0.01), "{baselines:?}");
+}
+
+#[test]
+fn glyphs_that_read_as_nothing_stay_when_a_word_of_their_line_is_retyped() {
+    // The line ends in glyphs whose codes have no meaning (a CID font whose ToUnicode leaves out
+    // x, y and z): they read as nothing, so no typed text can match them, and they must not go.
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def 1 begincodespacerange <0000> <FFFF> endcodespacerange                 1 beginbfrange <0020> <0077> <0020> endbfrange endcmap CMapName currentdict /CMap defineresource pop end end";
+    let hex = |s: &str| s.chars().map(|c| format!("{:04X}", c as u32)).collect::<String>();
+    let mut doc = page_with(
+        &format!("BT /F1 12 Tf 72 700 Td <{}> Tj <{}> Tj ET", hex("Hello sur "), hex("xyz")),
+        "<< /Font << /F1 5 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Foo /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>".into(),
+            format!("<< /Length {} >>
+stream
+{cmap}
+endstream", cmap.len()),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Foo /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 500 >>".into(),
+        ],
+    );
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].text.trim_end(), "Hello sur");
+    replace_line(&mut doc, 0, 0, "Hello rus ").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text.trim_end(), "Hello rus");
+    let ops = pdfcraft_content::parse(content(&doc).as_bytes()).ops;
+    let shown: Vec<Vec<u8>> = ops.iter().filter(|o| o.is("Tj")).filter_map(|o| o.operands.first()?.as_string().map(|s| s.bytes.clone())).collect();
+    assert!(shown.contains(&vec![0, b'x', 0, b'y', 0, b'z']), "{shown:?}");
 }

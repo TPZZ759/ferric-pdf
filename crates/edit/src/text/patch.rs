@@ -240,8 +240,9 @@ fn unit_tokens(units: &[Unit]) -> Vec<(Range<usize>, bool, String)> {
         let space = u.is_space();
         match out.last_mut() {
             // Kerning joins whatever it follows, and so do the rest of an /ActualText span's glyphs
-            // (the span reads as its first one).
-            Some(t) if u.is_kern() || u.locked && u.text.is_empty() || t.1 == space => {
+            // (the span reads as its first one) and glyphs that read as nothing (codes without a
+            // meaning): no word typed in can match them, so on their own they would go.
+            Some(t) if u.is_kern() || u.text.is_empty() && (u.locked || matches!(u.kind, Kind::Glyph(_))) || t.1 == space => {
                 t.0.end = i + 1;
                 t.2.push_str(&u.text);
             }
