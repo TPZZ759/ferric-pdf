@@ -2372,6 +2372,50 @@ fn recognize_text_makes_a_scanned_page_searchable() {
     assert!(again[0].skipped.is_some());
 }
 
+/// A page scanned sideways, and a scan on a page turned by /Rotate, both read the right way up,
+/// their text layer running along the words as they lie on the page.
+#[test]
+fn recognize_text_reads_turned_pages_the_right_way_up() {
+    if !ocr::available() {
+        eprintln!("skipped: OCR models not installed");
+        return;
+    }
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let text = s.create_from_text("t", "The quick brown fox jumps over the lazy dog.").unwrap();
+    let id = s.open("text.pdf", None, text, None).unwrap();
+    let png = export::Exporter::new(s.get(id).unwrap()).png(0, 150.0).unwrap();
+    // The scan turned a quarter turn clockwise, as if fed in sideways: it reads top to bottom.
+    let turned = image::load_from_memory(&png).unwrap().rotate90();
+    let mut sideways = Vec::new();
+    turned.write_to(&mut std::io::Cursor::new(&mut sideways), image::ImageFormat::Png).unwrap();
+    for (name, img, rotate) in [("sideways.pdf", sideways, 0), ("rotated.pdf", png, 90)] {
+        let scan = s.create_from_images(&[("scan.png".into(), img)]).unwrap();
+        let id = s.open(name, None, scan, None).unwrap();
+        if rotate != 0 {
+            s.apply(id, Edit::RotatePages { pages: vec![0], degrees: rotate }).unwrap();
+        }
+        let found = s.recognize_text(id, &[], ocr::OcrSettings::default()).unwrap();
+        // Read in order; the page's text has every word (page text extraction takes each word of
+        // text running down the page as a line of its own).
+        let read = found[0].text().to_lowercase();
+        assert!(read.contains("quick brown fox jumps over the lazy dog"), "{name}: {read}");
+        let text = page_texts(&s, id)[0].to_lowercase();
+        assert!(["quick", "brown", "fox", "lazy"].iter().all(|w| text.contains(w)), "{name}: {text}");
+        // In user space the words run along the text: down the sideways image; along x on the
+        // turned page, whose image is upright in user space (/Rotate only turns the display).
+        let words = &found[0].words;
+        let q = words.iter().find(|w| w.text.to_lowercase().contains("quick")).unwrap();
+        let l = words.iter().find(|w| w.text.to_lowercase().contains("lazy")).unwrap();
+        if rotate == 0 {
+            assert!(q.across[1] < 0.0 && q.across[1].abs() > 4.0 * q.across[0].abs(), "{name}: {q:?}");
+            assert!(l.origin[1] < q.origin[1], "{name}: {q:?} {l:?}");
+        } else {
+            assert!(q.across[0] > 0.0 && q.across[0] > 4.0 * q.across[1].abs(), "{name}: {q:?}");
+            assert!(l.origin[0] > q.origin[0], "{name}: {q:?} {l:?}");
+        }
+    }
+}
+
 /// Every recognised word keeps its confidence in the saved document: reopened, the page still
 /// knows how sure recognition was of each word, and which are suspects.
 #[test]

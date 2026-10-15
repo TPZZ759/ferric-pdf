@@ -75,6 +75,38 @@ impl Crop {
         Crop { center: Vec2::from_xy(c.x, c.y), u, v, lu, lv, width }
     }
 
+    /// The cut for `rect` read as text on a page turned `quarter_turns` quarter turns
+    /// counter-clockwise (so that turning the page that many quarter turns clockwise makes it
+    /// upright): 0 reads left to right, 1 bottom to top, 2 right to left upside down, 3 top to
+    /// bottom.
+    pub fn turned(rect: &RotatedRect, quarter_turns: u8) -> Crop {
+        let (u, v) = match quarter_turns % 4 {
+            1 => (Vec2::from_xy(0.0, -1.0), Vec2::from_xy(1.0, 0.0)),
+            2 => (Vec2::from_xy(-1.0, 0.0), Vec2::from_xy(0.0, -1.0)),
+            3 => (Vec2::from_xy(0.0, 1.0), Vec2::from_xy(-1.0, 0.0)),
+            _ => (Vec2::from_xy(1.0, 0.0), Vec2::from_xy(0.0, 1.0)),
+        };
+        let c = rect.center();
+        let extent = |axis: Vec2| {
+            let d: Vec<f32> = rect.corners().iter().map(|p| (p.x - c.x) * axis.x + (p.y - c.y) * axis.y).collect();
+            (d.iter().copied().fold(f32::NEG_INFINITY, f32::max) - d.iter().copied().fold(f32::INFINITY, f32::min)).max(1.0)
+        };
+        let (lu, lv) = (extent(u), extent(v));
+        let width = ((HEIGHT as f32 * lu / lv).round() as usize).clamp(8, MAX_WIDTH);
+        Crop { center: Vec2::from_xy(c.x, c.y), u, v, lu, lv, width }
+    }
+
+    /// The middle of the cut, at most `heights` times as long as it is high.
+    pub fn middle(&self, heights: f32) -> Crop {
+        let keep = (heights * self.lv / self.lu.max(1.0)).min(1.0);
+        if keep >= 1.0 || !keep.is_finite() { *self } else { self.sub(0.5 - keep / 2.0, 0.5 + keep / 2.0) }
+    }
+
+    /// Whether the cut is at least as long along its reading direction as it is high.
+    pub fn along_text(&self) -> bool {
+        self.lu >= self.lv
+    }
+
     /// The part of the cut from `fu0` to `fu1` (fractions along it), as a cut of its own.
     pub fn sub(&self, fu0: f32, fu1: f32) -> Crop {
         let frac = |f: f32| if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };
@@ -823,6 +855,27 @@ mod tests {
         let digits = join_parts(&[((0.0, 1.0), read(line(&[("4", 0.0, 0.99), ("5", 10.0, 0.99)], 600.0), Vec::new()))]);
         assert!(matches!(settle(&empty, &digits), Settled::Main(l) if text(&l) == "45"));
         assert_eq!(settle(&empty, &join_parts(&[])), Settled::Script(empty.clone()));
+    }
+
+    #[test]
+    fn a_turned_cut_reads_along_the_turned_direction() {
+        // A tall box: a line on a page turned a quarter turn.
+        let r = upright(100.0, 100.0, 20.0, 200.0);
+        let up = Crop::turned(&r, 1);
+        assert!(up.along_text() && up.width == 480, "{up:?}");
+        // Bottom to top: the cut starts at the bottom.
+        let (x0, y0) = up.point(0.0, 0.5);
+        assert!((x0 - 100.0).abs() < 1e-3 && (y0 - 200.0).abs() < 1e-3, "{x0} {y0}");
+        let down = Crop::turned(&r, 3);
+        assert!((down.point(0.0, 0.5).1 - 0.0).abs() < 1e-3);
+        // Its middle, at most four heights of it.
+        let mid = up.middle(4.0);
+        assert!((mid.point(0.0, 0.5).1 - 140.0).abs() < 1e-3 && mid.width == 192, "{mid:?}");
+        assert_eq!(up.middle(20.0), up);
+        // Read across the line it is shorter than high.
+        assert!(!Crop::turned(&r, 0).along_text());
+        let flipped = Crop::turned(&upright(100.0, 50.0, 200.0, 20.0), 2);
+        assert_eq!(flipped.point(0.0, 0.0), (200.0, 60.0));
     }
 
     #[test]

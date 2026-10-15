@@ -360,17 +360,20 @@ pub struct Preprocess {
     pub deskew: bool,
     /// Look for lines in small print at twice the size.
     pub upscale: bool,
+    /// Tell a page turned a quarter turn, a half turn or three quarters from its lines, and read
+    /// it the right way up.
+    pub orient: bool,
 }
 
 impl Default for Preprocess {
     fn default() -> Self {
-        Preprocess { flatten: true, remove_bleed: true, despeckle: true, deskew: true, upscale: true }
+        Preprocess { flatten: true, remove_bleed: true, despeckle: true, deskew: true, upscale: true, orient: true }
     }
 }
 
 impl Preprocess {
     /// Every step off: the page is read exactly as given.
-    pub const NONE: Preprocess = Preprocess { flatten: false, remove_bleed: false, despeckle: false, deskew: false, upscale: false };
+    pub const NONE: Preprocess = Preprocess { flatten: false, remove_bleed: false, despeckle: false, deskew: false, upscale: false, orient: false };
 }
 
 /// How recognition reads a page.
@@ -412,6 +415,9 @@ pub struct Page {
     pub script: Option<Script>,
     /// How crooked the page was, in degrees (lines running down to the right are positive).
     pub skew: f32,
+    /// How many quarter turns clockwise the image had to be turned to read it upright (0 to 3).
+    /// Word boxes are in the image as given; [`PlacedWord::place_turned`] places them.
+    pub orientation: u8,
 }
 
 impl Page {
@@ -554,7 +560,19 @@ impl Ocr {
         let accurate = if options.accurate { Some(self.accurate()?) } else { None };
         let detector = accurate.as_ref().and_then(|a| a.detector.as_ref()).unwrap_or(&self.detector);
         let main = accurate.as_ref().and_then(|a| a.main.clone()).unwrap_or_else(|| self.main.clone());
-        let original = image::Rgb::new(pixels, width, height).ok_or(OcrError::EmptyImage)?;
+        let given = image::Rgb::new(pixels, width, height).ok_or(OcrError::EmptyImage)?;
+        let orientation = if options.preprocess.orient {
+            let reader = match chosen {
+                Some(s) if s != Script::Main => self.recognizer(s)?,
+                _ => main.clone(),
+            };
+            orientation(&given, detector, &reader)?
+        } else {
+            0
+        };
+        let turned = if orientation == 0 { None } else { given.turned(orientation, prep::MAX_PIXELS) };
+        let orientation = if turned.is_some() { orientation } else { 0 };
+        let original = turned.unwrap_or(given);
         let (img, rotation, skew) = cleaned(&original, &options.preprocess);
         let img = img.as_ref().unwrap_or(&original);
         let mut boxes = detector.detect(img, 1.0).map_err(OcrError::Recognize)?;
@@ -625,7 +643,14 @@ impl Ocr {
                 w.rect = rot.source_rect(w.rect);
             }
         }
-        Ok(Page { lines, script: Some(script), skew })
+        // Back onto the image as given.
+        if orientation != 0 {
+            let (tw, th) = (original.width() as f32, original.height() as f32);
+            for w in lines.iter_mut().flat_map(|l| &mut l.words) {
+                w.rect = unturn(w.rect, orientation, tw, th);
+            }
+        }
+        Ok(Page { lines, script: Some(script), skew, orientation })
     }
 
     /// The models installed: the main one and the script packs.
@@ -779,6 +804,60 @@ impl Ocr {
     }
 }
 
+/// Lines looked at to tell which way up a page is…
+const ORIENT_SAMPLE: usize = 4;
+/// …found on a copy at most this many pixels on its longer side.
+const ORIENT_SIDE: f32 = 1600.0;
+/// How much surer the reading of a turned page must be than the upright one's.
+const ORIENT_MARGIN: f32 = 0.1;
+
+/// How many quarter turns clockwise `img` needs to read upright: its lines are found at reduced
+/// size ([`ORIENT_SIDE`]); when most are taller than wide the page is turned a quarter turn one way or the other,
+/// else it is upright or upside down; the longest few lines are read both ways and the surer
+/// reading wins (upright, or top to bottom as vertical writing reads, unless the other is surer
+/// by [`ORIENT_MARGIN`]).
+fn orientation(img: &image::Rgb, detector: &det::Detector, reader: &rec::Recognizer) -> Result<u8, OcrError> {
+    let side = img.width().max(img.height()).max(1) as f32;
+    let boxes = detector.detect(img, (ORIENT_SIDE / side).min(1.0)).map_err(OcrError::Recognize)?;
+    let tall = |b: &rten_imageproc::RotatedRect| b.height() >= 1.5 * b.width();
+    let n_tall = boxes.iter().filter(|b| tall(b)).count();
+    if boxes.is_empty() {
+        return Ok(0);
+    }
+    let sideways = 2 * n_tall > boxes.len();
+    let (usual, other) = if sideways { (3u8, 1u8) } else { (0, 2) };
+    let mut sample: Vec<&rten_imageproc::RotatedRect> = boxes.iter().filter(|b| tall(b) == sideways).collect();
+    sample.sort_by(|a, b| b.width().max(b.height()).total_cmp(&a.width().max(a.height())));
+    sample.truncate(ORIENT_SAMPLE);
+    let score = |k: u8| -> Result<f32, OcrError> {
+        // The middle of each line, at most a dozen line heights of it, is enough to tell.
+        let crops: Vec<rec::Crop> = sample.iter().map(|b| rec::Crop::turned(b, k)).filter(|c| c.along_text()).map(|c| c.middle(12.0)).collect();
+        let reads = reader.read(img, &crops).map_err(OcrError::Recognize)?;
+        let glyphs: Vec<&rec::Glyph> = reads.iter().flat_map(|l| &l.glyphs).filter(|g| !g.text.trim().is_empty()).collect();
+        Ok(if glyphs.is_empty() { 0.0 } else { glyphs.iter().map(|g| g.prob).sum::<f32>() / glyphs.len() as f32 })
+    };
+    let first = score(usual)?;
+    // An upright page read surely needs no second reading.
+    if !sideways && first >= 0.95 {
+        return Ok(0);
+    }
+    Ok(if score(other)? > first + ORIENT_MARGIN { other } else { usual })
+}
+
+/// A box `[left, top, right, bottom]` of an image turned `quarter_turns` clockwise (`w` × `h`
+/// pixels, turned) as the box of the image as given.
+fn unturn(r: [f32; 4], quarter_turns: u8, w: f32, h: f32) -> [f32; 4] {
+    let back = |x: f32, y: f32| match quarter_turns % 4 {
+        // Turned clockwise: the given image's (x, y) is at (H - y, x), H its height (= w here).
+        1 => (y, w - x),
+        2 => (w - x, h - y),
+        3 => (h - y, x),
+        _ => (x, y),
+    };
+    let (a, b) = (back(r[0], r[1]), back(r[2], r[3]));
+    [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
+}
+
 /// The page cleaned up as `p` says: a grey copy (or `None` when no step applies or the page is
 /// too large to copy), the turn applied to straighten it, and its skew in degrees.
 fn cleaned(img: &image::Rgb, p: &Preprocess) -> (Option<image::Rgb>, Option<prep::Rotation>, f32) {
@@ -824,6 +903,27 @@ pub struct PlacedWord {
 }
 
 impl PlacedWord {
+    /// Place a word of a page read turned ([`Page::orientation`] quarter turns clockwise): its
+    /// box is in the image as given, its text runs as the turned page reads.
+    pub fn place_turned(word: &Word, to_user: impl Fn(f32, f32) -> [f64; 2], quarter_turns: u8) -> PlacedWord {
+        let [l, t, r, b] = word.rect;
+        // The upright box's bottom-left, bottom-right and top-left corners in the given image.
+        let (o, br, tl) = match quarter_turns % 4 {
+            1 => ((r, b), (r, t), (l, b)),
+            2 => ((r, t), (l, t), (r, b)),
+            3 => ((l, t), (l, b), (r, t)),
+            _ => ((l, b), (r, b), (l, t)),
+        };
+        let (o, br, tl) = (to_user(o.0, o.1), to_user(br.0, br.1), to_user(tl.0, tl.1));
+        PlacedWord {
+            text: word.text.clone(),
+            origin: o,
+            across: [br[0] - o[0], br[1] - o[1]],
+            up: [tl[0] - o[0], tl[1] - o[1]],
+            confidence: word.confidence,
+        }
+    }
+
     /// Place a pixel-space word with `to_user`, which maps an image pixel (x right, y down) to
     /// user space.
     pub fn place(word: &Word, to_user: impl Fn(f32, f32) -> [f64; 2]) -> PlacedWord {
@@ -1146,6 +1246,27 @@ mod tests {
         // Distinct glyph lists, distinct names.
         assert_ne!(layer.fonts[0].name, layer.fonts[1].name);
         assert_eq!(font_name(&layer.fonts[0].glyphs), layer.fonts[0].name);
+    }
+
+    #[test]
+    fn words_of_a_turned_page_are_placed_as_it_reads() {
+        // The image as given, y down; user space = pixels, y up from 1000.
+        let to_user = |x: f32, y: f32| [x as f64, 1000.0 - y as f64];
+        let word = Word { text: "Up".into(), rect: [100.0, 200.0, 120.0, 300.0], confidence: 1.0 };
+        // A page turned a quarter turn anticlockwise reads bottom to top, letters' tops to the left.
+        let w = PlacedWord::place_turned(&word, to_user, 1);
+        assert_eq!((w.origin, w.across, w.up), ([120.0, 700.0], [0.0, 100.0], [-20.0, 0.0]));
+        // Turned the other way: top to bottom, tops to the right.
+        let w = PlacedWord::place_turned(&word, to_user, 3);
+        assert_eq!((w.origin, w.across, w.up), ([100.0, 800.0], [0.0, -100.0], [20.0, 0.0]));
+        // Upside down: right to left.
+        let w = PlacedWord::place_turned(&word, to_user, 2);
+        assert_eq!((w.origin, w.across), ([120.0, 800.0], [-20.0, 0.0]));
+        assert_eq!(PlacedWord::place_turned(&word, to_user, 0), PlacedWord::place(&word, to_user));
+        // Boxes of a turned image map back onto the image as given (here 400 × 300, turned).
+        assert_eq!(unturn([10.0, 20.0, 30.0, 60.0], 1, 400.0, 300.0), [20.0, 370.0, 60.0, 390.0]);
+        assert_eq!(unturn([10.0, 20.0, 30.0, 60.0], 2, 400.0, 300.0), [370.0, 240.0, 390.0, 280.0]);
+        assert_eq!(unturn([10.0, 20.0, 30.0, 60.0], 3, 400.0, 300.0), [240.0, 10.0, 280.0, 30.0]);
     }
 
     #[test]
