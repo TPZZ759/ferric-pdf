@@ -93,6 +93,14 @@ pub struct GlyphPlan<'a> {
     pub advance: f64,
 }
 
+impl<'a> GlyphPlan<'a> {
+    /// This glyph moved right by `dx_em` and taking `advance` em: a fallback glyph respaced to sit
+    /// with the text around it.
+    pub fn respaced(self, dx_em: f64, advance: f64) -> GlyphPlan<'a> {
+        GlyphPlan { dx: self.dx + dx_em * 1000.0, advance, ..self }
+    }
+}
+
 /// Whether a font's OS/2 `fsType` lets a subset of it be embedded in a document that stays
 /// editable: installable (0) or editable (bit 3; of several legacy bits the least restrictive wins).
 /// Never restricted (bit 1) or preview & print (bit 2) alone, no subsetting (0x0100) or bitmap only
@@ -1222,6 +1230,37 @@ impl Face {
     pub(crate) fn with_skew(mut self, skew: f64) -> Face {
         self.skew = skew;
         self
+    }
+
+    /// The first face of a craft-fonts font (openly licensed, OFL-1.1: a subset of it may go into a
+    /// document whatever its `fsType` says), drawn as it is. The font's bytes are copied once.
+    pub fn from_craft(font: &crate::CraftFont) -> Option<Face> {
+        static CACHE: Mutex<Vec<(usize, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+        let key = font.bytes.as_ptr() as usize;
+        let bytes = {
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            match cache.iter().find(|(k, _)| *k == key) {
+                Some((_, b)) => b.clone(),
+                None => {
+                    let b = Arc::new(font.bytes.to_vec());
+                    if cache.len() < 16 {
+                        cache.push((key, b.clone()));
+                    }
+                    b
+                }
+            }
+        };
+        FontRef::from_index(&bytes, 0).ok()?;
+        Some(Face {
+            bytes,
+            index: 0,
+            axes: Vec::new(),
+            skew: 0.0,
+            exact: true,
+            family: font.family.to_string(),
+            source: Source::LookAlike,
+            fallbacks: Vec::new(),
+        })
     }
 
     /// The first face in the font file at `path`, under `family`. For tests and tools.

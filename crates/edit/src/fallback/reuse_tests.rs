@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use pdfcraft_cos::{Dict, Document, Object, SaveOptions, write_incremental};
 use pdfcraft_fonts::faces::{self, Source};
+use pdfcraft_fonts::pdf::Metrics;
 use pdfcraft_fonts::subset;
 
 use super::tests::{inter, read_back};
@@ -241,4 +242,103 @@ fn a_refused_font_adds_nothing_and_an_unbuildable_one_falls_back() {
     let out = super::embedded_subset(&mut doc, &mut fonts, &face, "xyz", None).unwrap().unwrap();
     assert_eq!(out.names, vec!["PCEdGlyphs1".to_string()]);
     assert!(fonts.contains(b"PCEdGlyphs"), "the stranger's entry is kept");
+}
+
+/// A craft-fonts face made from a font file of the repository, as the build input would hold it.
+fn craft(file: &str, family: &'static str) -> &'static pdfcraft_fonts::CraftFont {
+    let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(file)).unwrap();
+    Box::leak(Box::new(pdfcraft_fonts::CraftFont {
+        family,
+        style: "Regular",
+        scripts: &["Jpan", "Hebr"],
+        bytes: Box::leak(bytes.into_boxed_slice()),
+    }))
+}
+
+#[test]
+fn the_bundled_craft_faces_embed_as_a_subset_that_grows_like_any_other() {
+    let mincho = craft("Inter-Regular.ttf", "Test Mincho");
+    let mut doc = document(1, 1);
+    let mut fonts = Dict::new();
+    // Latin and Cyrillic: Cyrillic is respaced to its ink plus side bearings, as the Type 3 glyphs are.
+    let first = super::craft_subset_with(&mut doc, &mut fonts, &[mincho], false, "Дом a", 240).unwrap().unwrap();
+    assert_eq!(first.label, "Test Mincho (bundled)");
+    assert_eq!(first.names, vec!["PCEdGlyphs".to_string()]);
+    let font = doc.dict(fonts.get(b"PCEdGlyphs").unwrap()).unwrap();
+    assert_eq!(font.name(b"Subtype"), Some(&b"TrueType"[..]));
+    assert_eq!(subset::audit(&doc, &font), Vec::<String>::new());
+    for (ch, width) in &first.widths {
+        let outline = pdfcraft_fonts::japanese_glyph_from(mincho, *ch).unwrap();
+        let (_, expected) = super::proportional(*ch, &outline);
+        assert!((width - expected).abs() < 1.1e-3, "{ch}: {width} vs {expected}");
+    }
+    let respaced = first.widths.iter().find(|(c, _)| *c == 'Д').unwrap().1;
+    assert!(respaced > 0.1 && respaced < 1.0);
+    // A second text of the same face adds to the same font; the characters it has keep their codes.
+    let second = super::craft_subset_with(&mut doc, &mut fonts, &[mincho], false, "Дом new", 240).unwrap().unwrap();
+    assert_eq!(second.names, first.names);
+    assert_eq!(fonts.len(), 1, "one font object for both edits");
+    for ch in "Дом a".chars().filter(|c| second.codes.contains_key(c)) {
+        assert_eq!(first.codes[&ch], second.codes[&ch], "{ch} keeps its code");
+    }
+    let font = doc.dict(fonts.get(b"PCEdGlyphs").unwrap()).unwrap();
+    assert_eq!(subset::audit(&doc, &font), Vec::<String>::new());
+    // Nothing to embed from: no craft-fonts in this build, or a character no face has.
+    let before = doc.object_numbers().len();
+    assert!(super::craft_subset_with(&mut doc, &mut fonts, &[], false, "abc", 240).unwrap().is_none());
+    assert!(super::craft_subset_with(&mut doc, &mut fonts, &[mincho], false, "ab\u{6f22}", 240).unwrap().is_none());
+    assert_eq!(doc.object_numbers().len(), before);
+    assert!(super::craft_subset(&mut doc, &mut fonts, "abc", true, false, 240).unwrap().is_none() || !pdfcraft_fonts::CRAFT_FONTS.is_empty());
+}
+
+#[test]
+fn text_with_hebrew_takes_each_character_from_the_first_face_that_has_it() {
+    let hebrew = craft("DancingScript.ttf", "Test Hebrew");
+    let mincho = craft("Inter-Regular.ttf", "Test Mincho");
+    let mut doc = document(1, 1);
+    let mut fonts = Dict::new();
+    // 'a' is in both faces (the leading one draws it); the Cyrillic letter only in the second.
+    let out = super::craft_subset_with(&mut doc, &mut fonts, &[hebrew, mincho], true, "aД", 240).unwrap().unwrap();
+    assert_eq!(out.family, "Test Hebrew");
+    let font = doc.dict(fonts.get(b"PCEdGlyphs").unwrap()).unwrap();
+    assert_eq!(subset::audit(&doc, &font), Vec::<String>::new());
+    let m = Metrics::from_dict(&doc, &font);
+    assert_eq!(m.decode(&[out.codes[&'a'].1, out.codes[&'Д'].1]), "aД");
+    // More characters than max_glyphs: several fonts, a code per character in each.
+    let mut fonts = Dict::new();
+    let many = super::craft_subset_with(&mut doc, &mut fonts, &[mincho], false, "abcdefg", 3).unwrap().unwrap();
+    assert_eq!(many.names.len(), 3);
+    assert_eq!(many.codes[&'a'], (0, 1));
+    assert_eq!(many.codes[&'g'], (2, 1));
+}
+
+#[test]
+fn every_way_of_editing_text_embeds_fonts_that_pass_the_pdf_a_checks_and_never_type_3() {
+    let mut doc = document(2, 3);
+    // A line, a paragraph, a second paragraph on another page, then the first line again.
+    edit(&mut doc, 0, 0, "abxyz", Source::Installed).unwrap();
+    faces::override_on_this_thread(Some(inter(Source::Installed)));
+    let block = text::replace_block(&mut doc, 0, 1, "abpq rst");
+    let other = text::replace_block(&mut doc, 1, 0, "abuvw xyz");
+    faces::override_on_this_thread(None);
+    block.unwrap();
+    other.unwrap();
+    edit(&mut doc, 0, 0, "abxyzÅ€é", Source::Installed).unwrap();
+    assert_clean(&doc);
+    for page in 0..2 {
+        assert!(!embedded_of(&doc, page).is_empty(), "page {page} has an embedded font");
+    }
+    // Saved in full and reopened: still clean, still one font per design for the document.
+    let bytes = write_incremental(&doc, &SaveOptions::default()).expect("saves");
+    let doc = Document::open(Arc::new(bytes)).unwrap();
+    assert_clean(&doc);
+    let objects: std::collections::BTreeSet<_> = (0..2)
+        .flat_map(|page| {
+            let p = &pdfcraft_model::pages(&doc)[page];
+            let res = doc.resolve(p.dict.get(b"Resources").unwrap());
+            let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
+            fonts.as_dict().unwrap().iter().filter(|(k, _)| k.starts_with(b"PCEd")).filter_map(|(_, v)| v.as_ref()).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(objects.len(), 1, "one embedded font serves the whole document: {objects:?}");
 }

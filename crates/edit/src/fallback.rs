@@ -180,14 +180,36 @@ pub(crate) fn embedded_subset(
         };
         glyphs.insert(ch, glyph);
     }
-    let style = Style::of(face);
-    let found = candidates(doc, fonts_res, subset::style_key(&style));
+    let Some((names, advances, codes)) = embed_chars(doc, fonts_res, &Style::of(face), &chars, &glyphs, subset::MAX_CODES)? else { return Ok(None) };
+    let source = match face.source {
+        faces::Source::Installed => "installed",
+        faces::Source::LookAlike => "look-alike",
+    };
+    Ok(Some(Type3Fallback { family: face.family.clone(), label: format!("{} ({source})", face.family), names, widths: advances, codes }))
+}
+
+/// The fonts, the advance of each character and where each is shown for `chars` drawn as `glyphs` in
+/// the design `style`: the document's subset of it grown, else new simple fonts of at most
+/// `per_font` characters.
+type Embedded3 = (Vec<String>, Vec<(char, f64)>, HashMap<char, (usize, u8)>);
+
+fn embed_chars(
+    doc: &mut Document,
+    fonts_res: &mut Dict,
+    style: &Style,
+    chars: &[char],
+    glyphs: &HashMap<char, SubsetGlyph>,
+    per_font: usize,
+) -> Result<Option<Embedded3>, EditError> {
+    // `PDFCRAFT_SUBSET_REUSE=0` embeds a new font for every edit (the behaviour before subsets grew).
+    let reuse = !std::env::var_os("PDFCRAFT_SUBSET_REUSE").is_some_and(|v| v == "0");
+    let found = if reuse { candidates(doc, fonts_res, subset::style_key(style)) } else { Vec::new() };
     // Growing a subset can fail for a reason new fonts don't have; then every character is new.
-    let (assignment, work) = match arrange(&found, &style, &chars, &glyphs) {
+    let (assignment, work) = match arrange(&found, style, chars, glyphs, per_font) {
         Ok(Some(done)) => done,
         Ok(None) => return Ok(None),
         Err(Failure::Refused(family)) => return Err(refused(&family)),
-        Err(Failure::Unbuildable) => match arrange(&[], &style, &chars, &glyphs) {
+        Err(Failure::Unbuildable) => match arrange(&[], style, chars, glyphs, per_font) {
             Ok(Some(done)) => done,
             Ok(None) | Err(Failure::Unbuildable) => return Ok(None),
             Err(Failure::Refused(family)) => return Err(refused(&family)),
@@ -223,7 +245,7 @@ pub(crate) fn embedded_subset(
     }
     let mut codes: HashMap<char, (usize, u8)> = HashMap::with_capacity(chars.len());
     let mut advances: Vec<(char, f64)> = Vec::with_capacity(chars.len());
-    for &ch in &chars {
+    for &ch in chars {
         let (slot, code) = match assignment.get(&ch) {
             Some(Assigned::Old { candidate, code }) => {
                 let Some(c) = found.get(*candidate) else { return Ok(None) };
@@ -243,11 +265,109 @@ pub(crate) fn embedded_subset(
         codes.insert(ch, (slot, code));
         advances.push((ch, width));
     }
-    let source = match face.source {
-        faces::Source::Installed => "installed",
-        faces::Source::LookAlike => "look-alike",
-    };
-    Ok(Some(Type3Fallback { family: face.family.clone(), label: format!("{} ({source})", face.family), names, widths: advances, codes }))
+    Ok(Some((names, advances, codes)))
+}
+
+/// Side bearing (em) given to a respaced glyph on each side (as `text::proportional`).
+const SIDE_BEARING: f64 = 0.05;
+
+/// Shift and advance (em) for a glyph of a Japanese craft-fonts face: those faces draw Cyrillic and
+/// Greek full-width and have no proportional metrics for them, so those letters get their ink
+/// width plus a side bearing; everything else keeps the face's own advance. The same rule the Type 3
+/// glyphs of these faces follow (`text::proportional`).
+fn proportional(ch: char, glyph: &pdfcraft_fonts::GlyphOutline) -> (f64, f64) {
+    let respace = matches!(ch, '\u{0370}'..='\u{03FF}' | '\u{0400}'..='\u{052F}' | '\u{1F00}'..='\u{1FFF}');
+    let ink = glyph.bbox[2] - glyph.bbox[0];
+    if !respace || glyph.contours.is_empty() || !(ink > 0.0 && ink < glyph.width) {
+        return (0.0, glyph.width);
+    }
+    (SIDE_BEARING - glyph.bbox[0], ink + 2.0 * SIDE_BEARING)
+}
+
+/// The fallback font for text the standard fonts can't show (Japanese, Hebrew, what the Japanese
+/// faces carry) drawn with PdfCraft's bundled craft-fonts faces as an embedded TrueType subset,
+/// like [`embedded_subset`] does for the document's own face: the same [`Type3Fallback`] shape,
+/// subsets grown across edits, 254 characters to a font (`max_glyphs` fewer when asked).
+///
+/// The faces are the ones the Type 3 route picks: the Japanese faces best matching `serif` and
+/// `bold` (the first with every character, else the first), with the Hebrew face leading for text
+/// that has Hebrew, each character taken from the first face that has it. `Ok(None)` when a subset
+/// can't be built (no craft-fonts in this build, Hebrew points, a character no face has): the
+/// caller draws Type 3 glyphs and reports what is wrong.
+// Not called yet: `text::type3_font` begins with a call to this (see the report of the M7 embed2
+// work); until then it is exercised by its tests.
+#[allow(dead_code)]
+pub(crate) fn craft_subset(
+    doc: &mut Document,
+    fonts_res: &mut Dict,
+    text: &str,
+    serif: bool,
+    bold: bool,
+    max_glyphs: usize,
+) -> Result<Option<Type3Fallback>, EditError> {
+    let hebrew = text.chars().any(crate::bidi::is_hebrew);
+    if hebrew && text.chars().any(crate::bidi::is_hebrew_mark) {
+        return Ok(None);
+    }
+    let japanese = pdfcraft_fonts::document_japanese_fonts_for_style(serif, bold);
+    let fonts: Vec<&pdfcraft_fonts::CraftFont> =
+        if hebrew { pdfcraft_fonts::document_hebrew_font(bold).into_iter().chain(japanese).collect() } else { japanese };
+    craft_subset_with(doc, fonts_res, &fonts, hebrew, text, max_glyphs)
+}
+
+/// [`craft_subset`] with the faces given, best first (the first is the Hebrew one when `hebrew`).
+fn craft_subset_with(
+    doc: &mut Document,
+    fonts_res: &mut Dict,
+    fonts: &[&pdfcraft_fonts::CraftFont],
+    hebrew: bool,
+    text: &str,
+    max_glyphs: usize,
+) -> Result<Option<Type3Fallback>, EditError> {
+    if std::env::var_os("PDFCRAFT_TYPE3_FALLBACK").is_some_and(|v| v == "1") || fonts.is_empty() {
+        return Ok(None);
+    }
+    let mut chars: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if !chars.contains(&ch) {
+            if chars.len() >= MAX_FONTS * subset::MAX_CODES {
+                return Ok(None);
+            }
+            chars.push(ch);
+        }
+    }
+    if chars.is_empty() {
+        return Ok(None);
+    }
+    let mut faces: Vec<Face> = Vec::with_capacity(fonts.len());
+    for font in fonts {
+        let Some(face) = Face::from_craft(font) else { return Ok(None) };
+        faces.push(face);
+    }
+    let has = |font: &pdfcraft_fonts::CraftFont, ch: char| pdfcraft_fonts::japanese_glyph_from(font, ch).is_ok();
+    // One face draws the text (the first with every character); Hebrew text takes each character from
+    // the first face that has it.
+    let single = fonts.iter().position(|f| chars.iter().all(|c| has(f, *c))).unwrap_or(0);
+    let order: Vec<usize> = if hebrew { (0..fonts.len()).collect() } else { vec![single] };
+    let mut glyphs: HashMap<char, SubsetGlyph> = HashMap::with_capacity(chars.len());
+    for &ch in &chars {
+        let found = order.iter().find_map(|&i| {
+            let outline = pdfcraft_fonts::japanese_glyph_from(fonts.get(i)?, ch).ok()?;
+            Some((faces.get(i)?.plan(ch)?, outline))
+        });
+        let glyph = match found {
+            Some((plan, outline)) => {
+                let (dx, advance) = proportional(ch, &outline);
+                SubsetGlyph::planned(if dx == 0.0 { plan } else { plan.respaced(dx, advance) })
+            }
+            None if ch.is_whitespace() => SubsetGlyph::empty(0.25),
+            None => return Ok(None),
+        };
+        glyphs.insert(ch, glyph);
+    }
+    let Some(lead) = faces.get(if hebrew { 0 } else { single }) else { return Ok(None) };
+    let Some((names, widths, codes)) = embed_chars(doc, fonts_res, &Style::of(lead), &chars, &glyphs, max_glyphs)? else { return Ok(None) };
+    Ok(Some(Type3Fallback { family: lead.family.clone(), label: format!("{} (bundled)", lead.family), names, widths, codes }))
 }
 
 fn refused(family: &str) -> EditError {
@@ -273,7 +393,13 @@ fn name_font(fonts_res: &mut Dict, font: ObjRef) -> String {
 
 /// Decides, for each character, the code that shows it, and builds the programs that need building.
 /// `Ok(None)` when the characters need more fonts than one edit may use.
-fn arrange(found: &[Candidate], style: &Style, chars: &[char], glyphs: &HashMap<char, SubsetGlyph>) -> Result<Option<Arranged>, Failure> {
+fn arrange(
+    found: &[Candidate],
+    style: &Style,
+    chars: &[char],
+    glyphs: &HashMap<char, SubsetGlyph>,
+    per_font: usize,
+) -> Result<Option<Arranged>, Failure> {
     let mut assignment: HashMap<char, Assigned> = HashMap::new();
     let mut pending: Vec<char> = Vec::new();
     for &ch in chars {
@@ -309,7 +435,7 @@ fn arrange(found: &[Candidate], style: &Style, chars: &[char], glyphs: &HashMap<
         }
         work.push(Work::Extend { candidate: ci, chars: now.to_vec(), built });
     }
-    for group in rest.chunks(subset::MAX_CODES) {
+    for group in rest.chunks(per_font.clamp(1, subset::MAX_CODES)) {
         let planned: Vec<SubsetGlyph> = group.iter().filter_map(|ch| glyphs.get(ch).copied()).collect();
         let built = subset::subset_as(style, Layout::Simple, &planned)?;
         for (k, ch) in group.iter().enumerate() {
@@ -399,6 +525,7 @@ mod tests {
         assert_eq!(embedded.len(), 1, "one fallback font for the line");
         let (name, font) = embedded[0];
         assert!(name.starts_with(b"PCEdGlyphs"));
+        assert_eq!(pdfcraft_fonts::subset::audit(&doc, font), Vec::<String>::new(), "the PDF/A checks");
         let program = pdfcraft_fonts::pdf::embedded_sfnt(&doc, font).expect("the program is embedded");
         let sfnt = skrifa::FontRef::new(&program).unwrap();
         let outlines = sfnt.outline_glyphs();
@@ -481,6 +608,7 @@ mod tests {
         let fonts = page_fonts(&doc);
         assert!(!fonts.values().any(|d| d.name(b"Subtype") == Some(&b"Type3"[..])), "no Type 3 font");
         let font = fonts.get(&b"PCEdGlyphs"[..]).expect("the fallback font");
+        assert_eq!(pdfcraft_fonts::subset::audit(&doc, font), Vec::<String>::new(), "the PDF/A checks");
         assert_eq!(font.name(b"Subtype"), Some(&b"TrueType"[..]));
         let base = String::from_utf8_lossy(font.name(b"BaseFont").unwrap()).into_owned();
         assert!(base.ends_with("+Inter-Regular"), "{base}");
