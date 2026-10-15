@@ -7,7 +7,7 @@
 //!
 //! `OCR_FLAGS` (comma-separated) changes the options, to measure each step: `noflatten`,
 //! `nobleed`, `nodespeckle`, `nodeskew`, `noupscale`, `noprep` (all of those),
-//! `nosecond`, `accurate`, `auto` (detect the language instead of using the list's).
+//! `nosecond`, `nomixed`, `accurate`, `auto` (detect the language instead of using the list's).
 
 use std::io::Write;
 
@@ -38,6 +38,7 @@ fn main() {
     p.deskew &= !flag("nodeskew");
     p.upscale &= !flag("noupscale");
     base.second_opinion = !flag("nosecond");
+    base.mixed_scripts = !flag("nomixed");
     base.accurate = flag("accurate");
     eprintln!("options: {base:?}");
     let mut out = match std::fs::File::create(out) {

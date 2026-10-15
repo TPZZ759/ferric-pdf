@@ -11,7 +11,7 @@ use crate::Word;
 use crate::image::Rgb;
 
 /// The model's input height.
-const HEIGHT: usize = 48;
+pub(crate) const HEIGHT: usize = 48;
 /// The narrowest input: short words are padded to the width the model was trained at.
 const MIN_WIDTH: usize = 320;
 /// The widest line cut out (longer lines are squeezed).
@@ -210,17 +210,42 @@ pub(crate) fn confidence(glyphs: &[Glyph]) -> f32 {
     if shown.is_empty() { 0.0 } else { shown.iter().sum::<f32>() / shown.len() as f32 }
 }
 
+/// Which way a word reads: right to left (it has Hebrew or Arabic letters), left to right (other
+/// letters), or neither (digits and punctuation, which take the direction around them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dir {
+    Rtl,
+    Ltr,
+    Neutral,
+}
+
 /// Group glyphs into words (split at spaces), each placed along the cut by where its glyphs were
-/// read. A right-to-left line's words come out in reading order, each in logical order.
-pub(crate) fn words(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> Vec<Word> {
-    let mut out = Vec::new();
-    let mut flush = |group: &mut Vec<&Glyph>| {
+/// read, in reading order. Glyphs are in order along the cut (left to right in the image), as
+/// every model reads. A line reads right to left when most of its letters are Hebrew or Arabic
+/// (or, with no letters at all, when `rtl` says so); within it, runs of left-to-right words keep
+/// their order, and in a left-to-right line runs of right-to-left words are turned around.
+/// Right-to-left words (and digits among them) are turned into logical order. Also returns
+/// whether the line reads right to left.
+pub(crate) fn words_dir(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> (Vec<Word>, bool) {
+    // Words in visual order: text as read, box, confidence, direction.
+    let mut raw: Vec<(String, [f32; 4], f32, Dir)> = Vec::new();
+    let (mut r_letters, mut l_letters) = (0usize, 0usize);
+    let mut flush = |group: &mut Vec<&Glyph>, raw: &mut Vec<(String, [f32; 4], f32, Dir)>| {
         if let (Some(first), Some(last)) = (group.first(), group.last()) {
             let text: String = group.iter().map(|g| g.text.as_str()).collect();
-            let text = if rtl { visual_to_logical(&text) } else { text };
             let confidence = group.iter().map(|g| g.prob).sum::<f32>() / group.len().max(1) as f32;
+            let r = text.chars().filter(|c| crate::is_rtl(*c) && c.is_alphabetic()).count();
+            let l = text.chars().filter(|c| c.is_alphabetic() && !crate::is_rtl(*c)).count();
+            (r_letters, l_letters) = (r_letters + r, l_letters + l);
+            let dir = if r > 0 && r >= l {
+                Dir::Rtl
+            } else if l > 0 {
+                Dir::Ltr
+            } else {
+                Dir::Neutral
+            };
             if !text.trim().is_empty() {
-                out.push(Word { text, rect: crop.span(first.fu0, last.fu1.max(first.fu0)), confidence });
+                raw.push((text, crop.span(first.fu0, last.fu1.max(first.fu0)), confidence, dir));
             }
         }
         group.clear();
@@ -228,16 +253,58 @@ pub(crate) fn words(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> Vec<Word> {
     let mut group: Vec<&Glyph> = Vec::new();
     for g in glyphs {
         if g.is_space() {
-            flush(&mut group);
+            flush(&mut group, &mut raw);
         } else {
             group.push(g);
         }
     }
-    flush(&mut group);
-    if rtl {
-        out.reverse();
+    flush(&mut group, &mut raw);
+    let base_rtl = if r_letters == 0 && l_letters == 0 { rtl } else { r_letters > l_letters };
+    let base = if base_rtl { Dir::Rtl } else { Dir::Ltr };
+    // Neutral words take the direction of the words either side when they agree, else the line's.
+    let strong: Vec<Dir> = raw.iter().map(|w| w.3).collect();
+    let resolved: Vec<Dir> = (0..raw.len())
+        .map(|i| match strong.get(i) {
+            Some(Dir::Neutral) | None => {
+                let before = strong.get(..i).unwrap_or(&[]).iter().rev().find(|d| **d != Dir::Neutral);
+                let after = strong.get(i + 1..).unwrap_or(&[]).iter().find(|d| **d != Dir::Neutral);
+                match (before, after) {
+                    (Some(a), Some(b)) if a == b => *a,
+                    _ => base,
+                }
+            }
+            Some(d) => *d,
+        })
+        .collect();
+    // Runs of one direction, in visual order.
+    let mut runs: Vec<(Dir, Vec<Word>)> = Vec::new();
+    for ((text, rect, confidence, _), dir) in raw.into_iter().zip(resolved) {
+        let text = if dir == Dir::Rtl { visual_to_logical(&text) } else { text };
+        let word = Word { text, rect, confidence };
+        match runs.last_mut() {
+            Some((d, run)) if *d == dir => run.push(word),
+            _ => runs.push((dir, vec![word])),
+        }
     }
-    out
+    if base_rtl {
+        runs.reverse();
+    }
+    let out = runs
+        .into_iter()
+        .flat_map(|(dir, mut run)| {
+            if dir == Dir::Rtl {
+                run.reverse();
+            }
+            run
+        })
+        .collect();
+    (out, base_rtl)
+}
+
+/// [`words_dir`] without the direction.
+#[cfg(test)]
+pub(crate) fn words(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> Vec<Word> {
+    words_dir(glyphs, crop, rtl).0
 }
 
 /// What one model read in one line.
@@ -265,19 +332,20 @@ fn column_ink(cols: &[f32], paper: f32) -> Vec<f32> {
 /// second look.
 const UNREAD: f32 = 0.3;
 
-/// The parts of a line (fractions along its cut) worth a second look by the main model: ink
-/// where nothing was read (more than about a digit's width of it: digits or Latin words a
-/// script's model skipped), and words in which Latin letters or digits were read. Each part has
-/// a little margin, and parts that touch are joined.
-pub(crate) fn second_look(line: &LineRead) -> Vec<(f32, f32)> {
+/// Ink in a line (fractions along its cut, with a little margin) where nothing was read: more
+/// than about a digit's width of it (digits or Latin words a script's model skipped, words in a
+/// script the model doesn't read).
+pub(crate) fn unread_ink(line: &LineRead) -> Vec<(f32, f32)> {
+    merge(unread_px(line), line.ink.len())
+}
+
+/// [`unread_ink`] in pixels of the cut.
+fn unread_px(line: &LineRead) -> Vec<(f32, f32)> {
     let width = line.ink.len();
-    if width == 0 {
-        return Vec::new();
-    }
-    let w = width as f32;
     let h = HEIGHT as f32;
     // A glyph is read at one time step (8 pixels) somewhere within its character.
     let margin = 0.3 * h;
+    let w = width as f32;
     let shown: Vec<(f32, f32)> = line.glyphs.iter().filter(|g| !g.is_space()).map(|g| (g.fu0 * w - margin, g.fu1 * w + margin)).collect();
     let unread = |x: usize| line.ink.get(x).is_some_and(|d| *d > 0.5) && !shown.iter().any(|(a, b)| (*a..=*b).contains(&(x as f32 + 0.5)));
     let mut spans: Vec<(f32, f32)> = Vec::new();
@@ -300,12 +368,17 @@ pub(crate) fn second_look(line: &LineRead) -> Vec<(f32, f32)> {
             spans.push((start.unwrap_or(0) as f32, last as f32 + 1.0));
         }
     }
-    for r in runs(&line.glyphs) {
-        if r.text.chars().any(|c| c.is_ascii_alphanumeric()) {
-            spans.push((r.fu0 * w, r.fu1 * w));
-        }
+    spans
+}
+
+/// Spans in pixels of a cut `width` wide as fractions of it, each with a little margin, joined
+/// where they touch.
+fn merge(spans: Vec<(f32, f32)>, width: usize) -> Vec<(f32, f32)> {
+    if width == 0 {
+        return Vec::new();
     }
-    let pad = 0.25 * h;
+    let w = width as f32;
+    let pad = 0.25 * HEIGHT as f32;
     let mut spans: Vec<(f32, f32)> = spans.into_iter().map(|(a, b)| (((a - pad) / w).clamp(0.0, 1.0), ((b + pad) / w).clamp(0.0, 1.0))).collect();
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<(f32, f32)> = Vec::new();
@@ -316,6 +389,24 @@ pub(crate) fn second_look(line: &LineRead) -> Vec<(f32, f32)> {
         }
     }
     out
+}
+
+/// The parts of a line (fractions along its cut) worth a second look by the main model: ink
+/// where nothing was read ([`unread_ink`]), and words in which Latin letters or digits were read.
+/// Each part has a little margin, and parts that touch are joined.
+pub(crate) fn second_look(line: &LineRead) -> Vec<(f32, f32)> {
+    let width = line.ink.len();
+    if width == 0 {
+        return Vec::new();
+    }
+    let w = width as f32;
+    let mut spans = unread_px(line);
+    for r in runs(&line.glyphs) {
+        if r.text.chars().any(|c| c.is_ascii_alphanumeric()) {
+            spans.push((r.fu0 * w, r.fu1 * w));
+        }
+    }
+    merge(spans, width)
 }
 
 /// A part of a line read on its own: its span (fractions of the line's cut) and the reading of
@@ -620,9 +711,12 @@ mod tests {
         let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
         assert!(near(w[0].rect, [0.0, 0.0, 24.0, 48.0]), "{:?}", w[0].rect);
         assert!(near(w[1].rect, [80.0, 0.0, 104.0, 48.0]), "{:?}", w[1].rect);
-        // Right to left: the rightmost word comes first.
-        let w = words(&g, &crop, true);
-        assert_eq!(w[0].text, "yo");
+        // Latin words read left to right whatever the hint; a line of digits only follows it.
+        assert_eq!(words(&g, &crop, true)[0].text, "Hi");
+        let digits = [r("1", 0), r(" ", 5), r("2", 10)];
+        let d = glyphs(&digits, crop.width, 60, 480);
+        assert_eq!(words(&d, &crop, true).iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["2", "1"]);
+        assert_eq!(words(&d, &crop, false)[0].text, "1");
     }
 
     /// Glyphs at pixel positions (x, as a fraction of `width`) along a cut.
