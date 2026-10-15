@@ -195,6 +195,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     ct("edit.redo", "Redo", EDIT, Some(Shortcut::cmd_shift("Z")), Redo, "redo-2"),
     c("edit.find", "Find…", EDIT, Some(Shortcut::cmd("F")), Document, "search"),
     c("edit.advanced_search", "Advanced search…", EDIT, Some(Shortcut::cmd_shift("F")), Document, "search"),
+    c("ocr.correct", "Correct recognized text…", EDIT, None, Modification, "text-select"),
     // Ctrl+H on Windows and Linux: while Edit text is the tool, the interface gives it to this
     // command instead of Read mode (which shares the key there).
     c("edit.find_replace", "Find and replace…", EDIT, Some(Shortcut::cmd("H")), Modification, "replace"),

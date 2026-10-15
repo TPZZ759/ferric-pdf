@@ -4023,6 +4023,97 @@ fn ocr_tools_make_a_scan_searchable() {
     assert!(matches!(a.call("ocr_recognize", &json!({ "doc": scan, "language": "xx" })), Err(ToolError::InvalidArgs(_))));
 }
 
+/// A one-page PDF with a recognised text layer as Scan & OCR writes it: each word in marked
+/// content holding the confidence recognition had in it.
+fn recognised_pdf() -> Vec<u8> {
+    let layer = "/OCR BMC\nBT\n3 Tr\n/F1 1 Tf\n/Span <</PCConf 0.62>> BDC\n40 0 0 10 100 700 Tm (Helo) Tj\nEMC\n/Span <</PCConf 0.31>> BDC\n40 0 0 10 200 700 Tm (wrold) Tj\nEMC\n/Span <</PCConf 0.97>> BDC\n40 0 0 10 100 680 Tm (fine) Tj\nEMC\nET\nEMC\n";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        format!("<< /Length {} >>\nstream\n{layer}\nendstream", layer.len() + 1),
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        bytes.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    bytes
+}
+
+/// Correct recognized text: `ocr_suspects` names each doubtful word by an index; `ocr_accept`
+/// counts words as right, `ocr_correct` rewrites a misread word's invisible text. One undo step each.
+#[test]
+fn ocr_accept_and_correct_review_the_suspects() {
+    let dir = workdir("ocr-review");
+    std::fs::write(dir.join("ocr.pdf"), recognised_pdf()).unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "ocr.pdf" }))["doc"].as_u64().unwrap();
+    let listed = ok(&mut a, "ocr_suspects", json!({ "doc": doc, "page": 1 }));
+    let words: Vec<(u64, &str)> =
+        listed["suspects"].as_array().unwrap().iter().map(|w| (w["index"].as_u64().unwrap(), w["text"].as_str().unwrap())).collect();
+    assert_eq!(words, [(2, "wrold"), (1, "Helo")], "worst first, 1-based indexes: {listed}");
+
+    // Correct the worst word: only its invisible text changes; it is no longer a suspect.
+    let r = ok(&mut a, "ocr_correct", json!({ "doc": doc, "page": 1, "index": 2, "text": "world", "was": "wrold" }));
+    assert_eq!(r["corrected"], json!({ "page": 1, "index": 2, "text": "world", "repainted": false }));
+    let left = ok(&mut a, "ocr_suspects", json!({ "doc": doc, "page": 1 }));
+    assert_eq!(left["suspects"].as_array().unwrap().iter().map(|w| w["text"].as_str().unwrap()).collect::<Vec<_>>(), ["Helo"], "{left}");
+    let text = page_text(&mut a, doc).join("\n");
+    assert!(text.contains("world") && !text.contains("wrold") && text.contains("Helo"), "{text}");
+
+    // Accept by threshold: the rest of the suspects, nothing else changes.
+    let r = ok(&mut a, "ocr_accept", json!({ "doc": doc, "page": 1, "below": 0.8 }));
+    assert_eq!(r["accepted"], 1);
+    assert_eq!(ok(&mut a, "ocr_suspects", json!({ "doc": doc, "page": 1 }))["count"], 0);
+    assert!(page_text(&mut a, doc).join("\n").contains("Helo"));
+    // Accepting nothing is fine and writes nothing.
+    assert_eq!(ok(&mut a, "ocr_accept", json!({ "doc": doc, "page": 1, "below": 0.1 }))["accepted"], 0);
+    // By index; the word listed above 0.8 can still be named.
+    assert_eq!(ok(&mut a, "ocr_accept", json!({ "doc": doc, "page": 1, "indexes": [3] }))["accepted"], 1);
+
+    // One undo step each (the empty accept wrote none).
+    assert_eq!(ok(&mut a, "edit_undo", json!({ "doc": doc }))["undone"], "Accept recognized text");
+    assert_eq!(ok(&mut a, "edit_undo", json!({ "doc": doc }))["undone"], "Accept recognized text");
+    assert_eq!(ok(&mut a, "edit_undo", json!({ "doc": doc }))["undone"], "Correct recognized text");
+    assert_eq!(ok(&mut a, "ocr_suspects", json!({ "doc": doc, "page": 1 }))["count"], 2);
+
+    // Saved, the corrections are in the file.
+    ok(&mut a, "ocr_correct", json!({ "doc": doc, "page": 1, "index": 2, "text": "world" }));
+    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "fixed.pdf" }));
+    let re = ok(&mut a, "doc_open", json!({ "path": "fixed.pdf" }))["doc"].as_u64().unwrap();
+    assert!(page_text(&mut a, re).join("\n").contains("world"));
+    assert_eq!(ok(&mut a, "ocr_suspects", json!({ "doc": re, "page": 1 }))["count"], 1);
+
+    // Mistakes are refused with something to act on.
+    for (tool, args) in [
+        ("ocr_correct", json!({ "doc": doc, "page": 1, "index": 9, "text": "x" })),
+        ("ocr_correct", json!({ "doc": doc, "page": 1, "index": 0, "text": "x" })),
+        ("ocr_correct", json!({ "doc": doc, "page": 1, "index": 1, "text": "x", "was": "other" })),
+        ("ocr_correct", json!({ "doc": doc, "page": 1, "index": 1, "text": "   " })),
+        ("ocr_correct", json!({ "doc": doc, "page": 1, "index": 1 })),
+        ("ocr_correct", json!({ "doc": doc, "page": 1, "index": 1, "text": "x", "repaint": "yes" })),
+        ("ocr_correct", json!({ "doc": doc, "page": 7, "index": 1, "text": "x" })),
+        ("ocr_accept", json!({ "doc": doc, "page": 1 })),
+        ("ocr_accept", json!({ "doc": doc, "page": 1, "indexes": [1], "below": 0.5 })),
+        ("ocr_accept", json!({ "doc": doc, "page": 1, "indexes": [9] })),
+        ("ocr_accept", json!({ "doc": doc, "page": 1, "below": 2 })),
+        ("ocr_accept", json!({ "doc": doc, "page": 0, "below": 0.5 })),
+    ] {
+        assert!(matches!(a.call(tool, &args), Err(ToolError::InvalidArgs(_)) | Err(ToolError::Failed(_))), "{tool} {args}");
+    }
+    // A refused correction (the word changed since it was listed) changed nothing.
+    assert_eq!(ok(&mut a, "ocr_suspects", json!({ "doc": doc, "page": 1 }))["count"], 1);
+}
+
 /// #1028: `skip_text_pages: false` reads a picture on a page that has its own text, and the
 /// page's own words are left out (counted) instead of being added a second time.
 #[test]

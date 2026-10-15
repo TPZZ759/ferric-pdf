@@ -2252,6 +2252,24 @@ animation effects	Off	關
 	The objects are already in place.	物件已在原位。
 	Text cannot be deleted with the selection; select only shapes and images.	無法透過此選取刪除文字；請只選取圖形和影像。
 	Select an object to delete.	請選取要刪除的物件。
+	Correct recognized text…	修正辨識文字…
+	Accept recognized text	接受辨識文字
+	Confidence below {pct}%	信心度低於 {pct}%
+	Suspects: {n}	可疑字詞：{n}
+	Checking page {done} of {total}…	正在檢查第 {done} 頁，共 {total} 頁…
+	No suspects below this confidence	沒有低於此信心度的可疑字詞
+	Recognized with {pct}% confidence	辨識信心度 {pct}%
+	Correct text	修正後的文字
+	Accept	接受
+	Correct	修正
+	Accept all	全部接受
+	Also repaint the scan	同時重繪掃描影像
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	同時將修正後的字詞繪製到掃描影像中。如果影像上已經是正確的字詞，請保持關閉。
+	Previous suspect	上一個可疑字詞
+	Next suspect	下一個可疑字詞
+	Enter accepts or corrects the word. Tab goes to the next suspect.	按 Enter 接受或修正字詞，按 Tab 跳到下一個可疑字詞。
+	Show suspects	顯示可疑字詞
+	Underline recognized words that text recognition was unsure of	為文字辨識沒有把握的辨識字詞加底線
 
 # Edit text ▸ Find and replace
 	Find and replace	尋找與取代

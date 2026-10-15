@@ -2291,6 +2291,24 @@ animation effects	Off	ఆఫ్
 	The objects are already in place.	వస్తువులు ఇప్పటికే సరైన స్థానంలో ఉన్నాయి.
 	Text cannot be deleted with the selection; select only shapes and images.	ఈ ఎంపికతో వచనాన్ని తొలగించలేరు; ఆకారాలు మరియు చిత్రాలను మాత్రమే ఎంచుకోండి.
 	Select an object to delete.	తొలగించడానికి ఒక వస్తువును ఎంచుకోండి.
+	Correct recognized text…	గుర్తించిన టెక్స్ట్‌ను సరిచేయి…
+	Accept recognized text	గుర్తించిన టెక్స్ట్‌ను ఆమోదించు
+	Confidence below {pct}%	నమ్మకం {pct}% కంటే తక్కువ
+	Suspects: {n}	సందేహాస్పద పదాలు: {n}
+	Checking page {done} of {total}…	{total} లో {done}వ పేజీని తనిఖీ చేస్తోంది…
+	No suspects below this confidence	ఈ నమ్మకం కంటే తక్కువగా సందేహాస్పద పదాలు ఏవీ లేవు
+	Recognized with {pct}% confidence	{pct}% నమ్మకంతో గుర్తించబడింది
+	Correct text	సరిచేసిన టెక్స్ట్
+	Accept	ఆమోదించు
+	Correct	సరిచేయి
+	Accept all	అన్నీ ఆమోదించు
+	Also repaint the scan	స్కాన్‌ను కూడా మళ్లీ గీయి
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	సరిచేసిన పదాన్ని స్కాన్‌లో కూడా గీస్తుంది. చిత్రం ఇప్పటికే సరైన పదాన్ని చూపుతుంటే దీన్ని ఆఫ్‌లో ఉంచండి.
+	Previous suspect	మునుపటి సందేహాస్పద పదం
+	Next suspect	తదుపరి సందేహాస్పద పదం
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter పదాన్ని ఆమోదిస్తుంది లేదా సరిచేస్తుంది. Tab తదుపరి సందేహాస్పద పదానికి వెళ్తుంది.
+	Show suspects	సందేహాస్పద పదాలను చూపు
+	Underline recognized words that text recognition was unsure of	టెక్స్ట్ గుర్తింపు నిశ్చయంగా లేని గుర్తించిన పదాల కింద గీత గీయి
 
 # Edit text ▸ Find and replace
 	Find and replace	కనుగొని భర్తీ చేయండి
