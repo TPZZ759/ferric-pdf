@@ -395,7 +395,13 @@ fn check_pages(doc: &Document, pages: Option<&[usize]>) -> Result<Vec<usize>, Ed
 
 /// Find `query` on `pages` (0-based; `None`: every page).
 pub fn find(doc: &Document, pages: Option<&[usize]>, query: &str, options: &FindOptions) -> Result<Found, EditError> {
-    let matcher = Matcher::new(query, "", options)?;
+    find_replacing(doc, pages, query, "", options)
+}
+
+/// [`find`], each occurrence also carrying the text `replacement` would put in its place (groups
+/// of a regular expression expanded): a preview.
+pub fn find_replacing(doc: &Document, pages: Option<&[usize]>, query: &str, replacement: &str, options: &FindOptions) -> Result<Found, EditError> {
+    let matcher = Matcher::new(query, replacement, options)?;
     let mut found = Found::default();
     for page in check_pages(doc, pages)? {
         let scan = match scan_page(doc, page, &matcher, options) {

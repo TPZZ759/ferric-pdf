@@ -352,3 +352,17 @@ fn an_actualtext_span_replaced_whole_loses_its_marked_content_and_the_report_say
     // The new text is there regardless.
     assert!(page_text(&doc, 0).contains(&"Hi there".to_string()), "{:?}", page_text(&doc, 0));
 }
+
+#[test]
+fn a_search_can_preview_what_each_occurrence_would_become() {
+    let doc = doc_of(&["BT /F1 12 Tf 72 700 Td (pages 3-7 and 10-12) Tj ET"], &[], "", "");
+    let r = FindOptions { regex: true, ..opts() };
+    let found = find_replacing(&doc, None, r"(\d+)-(\d+)", "$2 to $1", &r).unwrap();
+    assert_eq!(
+        found.occurrences.iter().map(|o| (o.text.as_str(), o.replacement.as_str())).collect::<Vec<_>>(),
+        vec![("3-7", "7 to 3"), ("10-12", "12 to 10")]
+    );
+    // Literal searches show the replacement as typed.
+    let found = find_replacing(&doc, None, "and", "$1", &opts()).unwrap();
+    assert_eq!(found.occurrences[0].replacement, "$1");
+}

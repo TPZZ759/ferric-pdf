@@ -55,7 +55,9 @@ pub use pdfcraft_forms::{
 };
 
 pub use pdfcraft_a11y as a11y;
+pub use pdfcraft_edit::find_replace::{Failure as ReplaceFailure, MAX_OCCURRENCES as MAX_FIND_OCCURRENCES};
 pub use pdfcraft_edit::{BlockStyle, PageImage, RangeStyle, TextBlock, TextLine, WordBox, first_undrawable, word_boxes};
+pub use pdfcraft_edit::{FindOptions, Found, Occurrence, ReplaceReport};
 pub use pdfcraft_measure as measure;
 pub use pdfcraft_xfa::Report as XfaLayout;
 
@@ -227,6 +229,7 @@ fn scope_of(edit: &Edit) -> Scope {
         | Edit::EditTextLine { .. }
         | Edit::EditTextWord { .. }
         | Edit::EditTextBlock { .. }
+        | Edit::FindReplace { .. }
         | Edit::EditPageImage { .. }
         | Edit::AddText { .. }
         | Edit::AddImage { .. }
@@ -315,6 +318,9 @@ pub struct Document {
     /// What the last successful [`Session::apply`] wrote that its fonts can't draw: kept as typed,
     /// drawn with `?` in its place (see [`TextNotice`]). The interface shows it; tools return it.
     pub edit_notices: Vec<TextNotice>,
+    /// What the last successful Find and replace did (replaced, and the occurrences it could
+    /// not replace), cleared by every other edit, undo and redo. See [`Edit::FindReplace`].
+    pub find_replace_report: Option<ReplaceReport>,
 }
 
 /// Text an edit stored as typed but drew with `?` in place of `ch`, because the font it is drawn
@@ -488,6 +494,20 @@ impl Document {
     /// A counter that changes with every edit (for caches of derived data).
     pub fn edit_generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Edit text ▸ Find and replace: where `query` occurs on `pages` (0-based; `None`: all), with
+    /// the same numbering [`Edit::FindReplace`]'s `only` takes. Errors say what is wrong with the
+    /// query. Does not change the document.
+    pub fn find_text(&self, pages: Option<&[usize]>, query: &str, options: &FindOptions) -> Result<Found, String> {
+        self.find_text_replacing(pages, query, "", options)
+    }
+
+    /// [`Self::find_text`] with each occurrence also carrying the text `replacement` would
+    /// put in its place (a preview).
+    pub fn find_text_replacing(&self, pages: Option<&[usize]>, query: &str, replacement: &str, options: &FindOptions) -> Result<Found, String> {
+        let editor = self.editor.as_ref().ok_or("the document can't be read")?;
+        pdfcraft_edit::find_replace::find_replacing(&editor.cos, pages, query, replacement, options).map_err(|e| e.to_string())
     }
 
     /// Edit a PDF ▸ Edit text: the lines of existing text on `page` (0-based).
@@ -1333,6 +1353,19 @@ pub enum Edit {
         /// Formatting changes (font, size, colour, alignment); default keeps the paragraph's.
         style: pdfcraft_edit::BlockStyle,
     },
+    /// Edit text ▸ Find and replace: replace `query` with `replacement` on `pages` (`None`: every
+    /// page), or only the occurrence `only` = (page, index among that page's, from
+    /// [`Document::find_text`]). The text keeps its font, size, colour and spacing (see
+    /// `pdfcraft_edit::find_replace`). One undo step however many occurrences; one that cannot be
+    /// replaced is left alone and listed in [`Document::find_replace_report`]. Fails, changing
+    /// nothing, when nothing was replaced.
+    FindReplace {
+        pages: Option<Vec<usize>>,
+        query: String,
+        replacement: String,
+        options: FindOptions,
+        only: Option<(usize, usize)>,
+    },
     /// An explicit open-licensed full font program, completing subsets or selected by a user.
     RegisterTextFont {
         page: usize,
@@ -1751,6 +1784,8 @@ impl Edit {
             Edit::SetDocumentScript { script: None, .. } => Label::of("Delete document JavaScript"),
             Edit::SetDocumentScript { .. } => Label::of("Edit document JavaScript"),
             Edit::EditTextLine { .. } | Edit::EditTextWord { .. } | Edit::EditTextBlock { .. } => Label::of("Edit text"),
+            Edit::FindReplace { only: Some(_), .. } => Label::of("Replace text"),
+            Edit::FindReplace { .. } => Label::of("Find and replace"),
             Edit::RegisterTextFont { .. } => Label::of("Load document font"),
             Edit::MoveObjects { objects, .. } => plural("Move object", "Move objects", objects.len()),
             Edit::MoveObjectsEach { distribute: true, .. } => Label::of("Distribute objects"),
@@ -1954,6 +1989,7 @@ fn check_permission(edit: &Edit, p: &pdfcraft_cos::Permissions) -> Result<(), Ed
         | Edit::EditTextLine { .. }
         | Edit::EditTextWord { .. }
         | Edit::EditTextBlock { .. }
+        | Edit::FindReplace { .. }
         | Edit::RegisterTextFont { .. }
         | Edit::EditPageImage { .. }
         | Edit::Flatten { .. }
@@ -1990,6 +2026,8 @@ struct EditCtx {
     /// Fields the edit renamed to keep imported names separate (old → new), for the repair
     /// log and the undo label.
     renamed_fields: Vec<(String, String)>,
+    /// What a Find and replace did (see [`Document::find_replace_report`]).
+    replace_report: Option<ReplaceReport>,
 }
 
 impl EditCtx {
@@ -2015,6 +2053,7 @@ impl EditCtx {
             seed,
             count: 0,
             renamed_fields: Vec::new(),
+            replace_report: None,
         }
     }
 
@@ -2233,6 +2272,26 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
         }
         Edit::EditTextWord { page, line, word, text } => {
             pdfcraft_edit::replace_word(doc, *page, *line, *word, text)?;
+        }
+        Edit::FindReplace { pages, query, replacement, options, only } => {
+            let report = pdfcraft_edit::find_replace::replace(doc, pages.as_deref(), query, replacement, options, *only)?;
+            if report.replaced == 0 {
+                let why = match report.failed.first() {
+                    None => "no match was found".to_string(),
+                    Some(f) => {
+                        let more = report.failed.len().saturating_sub(1);
+                        format!(
+                            "{} found but none could be replaced; page {}: {}{}",
+                            report.found,
+                            f.page + 1,
+                            f.reason,
+                            if more > 0 { format!(" (and {more} more)") } else { String::new() }
+                        )
+                    }
+                };
+                return Err(EditError::Edit(pdfcraft_edit::EditError::Invalid(why)));
+            }
+            cx.replace_report = Some(report);
         }
         Edit::SetFieldScript { name, event, script } => {
             pdfcraft_forms::set_field_script(doc, name, event, script.as_deref())?;
@@ -3165,6 +3224,7 @@ impl Session {
             fonts_stale: false,
             xfa_warnings: Vec::new(),
             edit_notices: Vec::new(),
+            find_replace_report: None,
         });
         Ok(id)
     }
@@ -3180,6 +3240,7 @@ impl Session {
         let js_off = self.js_off;
         let doc = self.doc_mut(id)?;
         doc.edit_notices.clear();
+        doc.find_replace_report = None;
         let name = doc.name.clone();
         let is_xfa = doc.info.xfa.is_some();
         let mut cx = EditCtx::new(now, doc.generation ^ (id.0 << 48));
@@ -3319,6 +3380,7 @@ impl Session {
         doc.dirty = true;
         doc.generation += 1;
         doc.edit_notices = notices;
+        doc.find_replace_report = cx.replace_report.take();
         note_warnings(&mut doc.xfa_warnings, &xfa_notes);
         let notes = doc.xfa_warnings.clone();
         note_warnings(&mut doc.info.warnings, &notes);
@@ -3337,6 +3399,7 @@ impl Session {
     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
         let doc = self.doc_mut(id)?;
         doc.edit_notices.clear();
+        doc.find_replace_report = None;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
         let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
         let current = std::mem::replace(&mut editor.cos, prev);
@@ -3352,6 +3415,7 @@ impl Session {
     pub fn redo(&mut self, id: DocId) -> Result<Label, EditError> {
         let doc = self.doc_mut(id)?;
         doc.edit_notices.clear();
+        doc.find_replace_report = None;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
         let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
         let current = std::mem::replace(&mut editor.cos, next);
@@ -4496,6 +4560,8 @@ pub fn comment_summary(name: &str, all: &[pdfcraft_render::Annotation], sort: Su
     out
 }
 
+#[cfg(test)]
+mod find_replace_tests;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]
