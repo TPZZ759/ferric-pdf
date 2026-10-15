@@ -1054,6 +1054,24 @@ fn encode_simple(contours: &[Contour]) -> Option<(Vec<u8>, [i16; 4])> {
     Some((out, bbox))
 }
 
+/// TrueType draws outer contours clockwise (CFF and flattened outlines may run the other way): a
+/// glyph whose contours as a whole run counter-clockwise (y up) is reversed, so the nesting of its
+/// holes stays what it was and every rasterizer, nonzero or not, fills it the same.
+fn clockwise(contours: &mut [Contour]) {
+    let area: f64 = contours
+        .iter()
+        .map(|c| {
+            let next = c.iter().cycle().skip(1);
+            c.iter().zip(next).map(|(a, b)| f64::from(a.0) * f64::from(b.1) - f64::from(b.0) * f64::from(a.1)).sum::<f64>()
+        })
+        .sum();
+    if area > 0.0 {
+        for c in contours.iter_mut() {
+            c.reverse();
+        }
+    }
+}
+
 /// Rounds output units to the integer grid TrueType uses.
 fn round_unit(v: f64) -> i32 {
     if v.is_finite() { v.round().clamp(-40_000.0, 40_000.0) as i32 } else { 0 }
@@ -1082,7 +1100,7 @@ fn drawn_glyph(plan: &GlyphPlan, upem: u16) -> Result<Vec<Contour>, SubsetError>
     if pen.points > MAX_POINTS {
         return Err(unsupported("a glyph is too complex"));
     }
-    Ok(pen
+    let mut contours: Vec<Contour> = pen
         .contours
         .into_iter()
         .map(|c| {
@@ -1094,7 +1112,9 @@ fn drawn_glyph(plan: &GlyphPlan, upem: u16) -> Result<Vec<Contour>, SubsetError>
             pts
         })
         .filter(|c| !c.is_empty())
-        .collect())
+        .collect();
+    clockwise(&mut contours);
+    Ok(contours)
 }
 
 /// Flattened outlines (em units) as TrueType contours at `upem` units to the em, every point on the curve.
@@ -1103,7 +1123,7 @@ fn polygon_glyph(polygons: &[Vec<[f64; 2]>], upem: u16) -> Result<Vec<Contour>, 
     if polygons.iter().map(Vec::len).sum::<usize>() > MAX_POINTS {
         return Err(unsupported("a glyph is too complex"));
     }
-    Ok(polygons
+    let mut contours: Vec<Contour> = polygons
         .iter()
         .map(|c| {
             let mut pts: Vec<(i32, i32, bool)> = Vec::with_capacity(c.len());
@@ -1119,7 +1139,9 @@ fn polygon_glyph(polygons: &[Vec<[f64; 2]>], upem: u16) -> Result<Vec<Contour>, 
             pts
         })
         .filter(|c| c.len() >= 3)
-        .collect())
+        .collect();
+    clockwise(&mut contours);
+    Ok(contours)
 }
 
 /// A subset tag (six capitals) from the program's bytes, so the same subset gets the same name.

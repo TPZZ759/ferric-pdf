@@ -565,7 +565,7 @@ fn added_arabic_text_is_shaped_in_display_order_and_stays_searchable() {
     let arabic_at = item.find("/PCAr").unwrap();
     let arabic_x = x_before(item, item[arabic_at..].find(" Tj").unwrap() + arabic_at);
     assert!(latin_x < arabic_x, "{item}");
-    // The Arabic glyphs come from Type 3 fonts whose ToUnicode maps give back each letter.
+    // The Arabic glyphs come from embedded TrueType subsets whose ToUnicode maps give back each letter.
     let p = &pdfcraft_model::pages(&doc)[0];
     let res = doc.resolve(p.dict.get(b"Resources").unwrap());
     let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone();
@@ -573,7 +573,8 @@ fn added_arabic_text_is_shaped_in_display_order_and_stays_searchable() {
     assert_eq!(arabic.len(), 2, "one font per item");
     let mut mapped = String::new();
     for f in &arabic {
-        assert_eq!(f.name(b"Subtype"), Some(&b"Type3"[..]));
+        assert_eq!(f.name(b"Subtype"), Some(&b"TrueType"[..]));
+        assert_eq!(pdfcraft_fonts::subset::audit(&doc, f), Vec::<String>::new());
         mapped += &String::from_utf8_lossy(&stream_bytes(&doc, f.get(b"ToUnicode").unwrap()).unwrap());
     }
     for letter in ["0645", "0631", "062D", "0628", "0627", "0634", "0643"] {

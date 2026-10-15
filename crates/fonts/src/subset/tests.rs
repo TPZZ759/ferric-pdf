@@ -560,8 +560,12 @@ fn outlines_from_elsewhere_are_written_as_drawn_glyphs() {
     assert_eq!(s.advances, vec![1400, 800, 500]);
     let font = FontRef::new(&s.program).unwrap();
     let ours = outline(&font, glyph_of(&font, 1), LocationRef::default());
-    assert_eq!(ours.0.first().unwrap().1[0], (200.0, 0.0));
     assert_eq!(ours.0.iter().filter(|(op, _)| *op == 'l').count(), 3);
+    // The square was written counter-clockwise; TrueType outer contours run clockwise.
+    let pts: Vec<(f32, f32)> = ours.0.iter().filter(|(op, _)| matches!(op, 'm' | 'l')).map(|(_, p)| p[0]).collect();
+    let area: f32 = pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+    assert!(area < 0.0, "{pts:?}");
+    assert!(pts.contains(&(200.0, 0.0)) && pts.contains(&(1200.0, 1000.0)), "{pts:?}");
     // The degenerate one-point contour is dropped; the triangle remains.
     assert_eq!(outline(&font, glyph_of(&font, 2), LocationRef::default()).0.iter().filter(|(op, _)| *op == 'm').count(), 1);
     assert!(outline(&font, glyph_of(&font, 3), LocationRef::default()).0.is_empty());

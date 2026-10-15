@@ -466,15 +466,26 @@ const GLYPHS_PER_FONT: usize = 240;
 /// its pieces in drawing order and its width at the item's size.
 type LaidLine = (String, bool, Vec<Piece>, f64);
 
-/// Draw a text item that has Arabic or Thai in it. Each line is laid out in display order; Arabic glyphs
-/// come from Type 3 fonts drawn from the craft-fonts face's outlines (no font file is embedded),
-/// with a ToUnicode map for copy and search. Other text uses the item's standard font.
+/// Draw a text item that has Arabic or Thai in it. Each line is laid out in display order; the
+/// shaped glyphs come from an embedded TrueType subset drawn from the craft-fonts face's outlines
+/// (Type 3 outlines where one can't be built), with a ToUnicode map for copy and search. Other text
+/// uses the item's standard font.
 fn draw_shaped(doc: &mut Document, t: &AddedText, taken: &Dict, fonts: &mut Dict, out: &mut Vec<u8>) -> Result<(), EditError> {
     let laid = wrapped(t)
         .into_iter()
         .map(|(line, rtl)| shaped_layout(t, &line, rtl).map(|(pieces, w)| (line, rtl, pieces, w)))
         .collect::<Result<Vec<_>, _>>()?;
     draw_laid_shaped(doc, t, &laid, taken, fonts, out, shaped_glyph)
+}
+
+/// How an item's shaped glyphs are put into the PDF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShapedFonts {
+    /// Embedded TrueType subsets (one simple font, or a CIDFontType2 for more than 254 distinct
+    /// glyphs), Type 3 outlines where a subset can't be built.
+    Embedded,
+    /// Type 3 outlines (`PDFCRAFT_TYPE3_FALLBACK=1`).
+    Type3,
 }
 
 /// [`draw_shaped`] for lines that are already laid out. `outline` is the source of glyph outlines
@@ -487,6 +498,24 @@ fn draw_laid_shaped(
     fonts: &mut Dict,
     out: &mut Vec<u8>,
     outline: impl Fn(ShapedScript, u32) -> Result<GlyphOutline, GlyphError>,
+) -> Result<(), EditError> {
+    let how = if std::env::var_os("PDFCRAFT_TYPE3_FALLBACK").is_some_and(|v| v == "1") { ShapedFonts::Type3 } else { ShapedFonts::Embedded };
+    draw_laid_shaped_as(doc, t, laid, taken, fonts, out, outline, how)
+}
+
+/// Where a distinct cluster's glyph is shown: which of the item's fonts and the bytes of its code.
+type Placement = Box<dyn Fn(usize) -> Option<(usize, Vec<u8>)>>;
+
+#[allow(clippy::too_many_arguments)]
+fn draw_laid_shaped_as(
+    doc: &mut Document,
+    t: &AddedText,
+    laid: &[LaidLine],
+    taken: &Dict,
+    fonts: &mut Dict,
+    out: &mut Vec<u8>,
+    outline: impl Fn(ShapedScript, u32) -> Result<GlyphOutline, GlyphError>,
+    how: ShapedFonts,
 ) -> Result<(), EditError> {
     let r = text_rect(t);
     let latin = font_name(t.family.base_font(t.bold, t.italic));
@@ -518,9 +547,20 @@ fn draw_laid_shaped(
     }
     // The names the page and this item already use: a new font never takes one of them.
     let mut taken_names: HashSet<Vec<u8>> = taken.iter().chain(fonts.iter()).map(|(name, _)| name.clone()).collect();
+    // The item's fonts: an embedded subset when one can be built, else Type 3 fonts of 240 glyphs.
+    let (font_objects, placement): (Vec<ObjRef>, Placement) =
+        match (how == ShapedFonts::Embedded).then(|| embedded_shaped(doc, &keys, &outlines)).flatten() {
+            Some(done) => done,
+            None => {
+                let mut objects = Vec::new();
+                for chunk in keys.chunks(GLYPHS_PER_FONT) {
+                    objects.push(type3_shaped(doc, chunk, &outlines));
+                }
+                (objects, Box::new(|k| Some((k / GLYPHS_PER_FONT, vec![u8::try_from(k % GLYPHS_PER_FONT + 1).ok()?]))))
+            }
+        };
     let mut names = Vec::new();
-    for chunk in keys.chunks(GLYPHS_PER_FONT) {
-        let font = type3_shaped(doc, chunk, &outlines);
+    for font in font_objects {
         // A name no font on the page has, so items never replace each other's fonts (object
         // numbers alone don't do: a full save renumbers objects but keeps resource names).
         let mut name = format!("PCAr{}", font.num);
@@ -561,15 +601,14 @@ fn draw_laid_shaped(
                 Piece::Shaped(clusters) => {
                     for c in clusters {
                         let Some(&k) = index.get(&cluster_key(c)) else { continue };
-                        let Some(name) = names.get(k / GLYPHS_PER_FONT) else { continue };
-                        // Codes start at 1; k % 240 + 1 is at most 240.
-                        let code = u8::try_from(k % GLYPHS_PER_FONT + 1).unwrap_or(1);
+                        let Some((font, code)) = placement(k) else { continue };
+                        let Some(name) = names.get(font) else { continue };
                         if current != Some(name.as_str()) {
                             out.extend(format!("/{name} {} Tf ", n(t.size)).bytes());
                             current = Some(name.as_str());
                         }
                         out.extend(format!("1 0 0 1 {} {} Tm ", n(pen), n(y)).bytes());
-                        out.extend(literal(&[code]));
+                        out.extend(literal(&code));
                         out.extend_from_slice(b" Tj\n");
                         pen += c.advance * t.size + if c.text == " " { tw } else { 0.0 };
                     }
@@ -579,6 +618,74 @@ fn draw_laid_shaped(
     }
     out.extend_from_slice(b"ET\n");
     Ok(())
+}
+
+/// One distinct cluster's glyphs as a single outline (em units): each glyph of the cluster moved by
+/// its offset.
+fn cluster_contours(c: &ShapedCluster, outlines: &HashMap<(ShapedScript, u32), GlyphOutline>) -> Vec<Vec<[f64; 2]>> {
+    let mut contours = Vec::new();
+    for (id, [dx, dy]) in &c.glyphs {
+        let Some(g) = outlines.get(&(c.script, *id)) else { continue };
+        for contour in &g.contours {
+            contours.push(contour.iter().map(|p| [p[0] + dx, p[1] + dy]).collect());
+        }
+    }
+    contours
+}
+
+/// The item's shaped glyphs as an embedded TrueType subset: one simple font for up to 254 distinct
+/// clusters, a CIDFontType2 with `Identity-H` (two-byte codes) for up to
+/// [`pdfcraft_fonts::subset::MAX_CID_CODES`]; the codes are the clusters' order, from 1. `None` when a
+/// subset can't be built (a cluster without text, an advance out of range, too many clusters): the
+/// caller draws Type 3 outlines. Nothing is added to `doc` then.
+fn embedded_shaped(
+    doc: &mut Document,
+    keys: &[&ShapedCluster],
+    outlines: &HashMap<(ShapedScript, u32), GlyphOutline>,
+) -> Option<(Vec<ObjRef>, Placement)> {
+    use pdfcraft_fonts::subset::{self, Layout, Style, SubsetGlyph};
+    let layout = if keys.len() <= subset::MAX_CODES { Layout::Simple } else { Layout::Cid };
+    if keys.is_empty() || keys.len() > subset::MAX_CID_CODES {
+        return None;
+    }
+    let contours: Vec<Vec<Vec<[f64; 2]>>> = keys.iter().map(|c| cluster_contours(c, outlines)).collect();
+    let glyphs: Vec<SubsetGlyph> = keys
+        .iter()
+        .zip(&contours)
+        .map(|(c, shape)| if shape.is_empty() { SubsetGlyph::empty(c.advance) } else { SubsetGlyph::outline(shape, c.advance) })
+        .collect();
+    let texts: Vec<String> = keys.iter().map(|c| c.text.clone()).collect();
+    // The face's PostScript-style name when every glyph comes from one script's face.
+    let name = match keys.first().map(|c| c.script).filter(|s| keys.iter().all(|c| c.script == *s)) {
+        Some(script) => match script.font() {
+            Some(f) => format!("{}-{}", f.family.replace(' ', ""), f.style),
+            None => match script {
+                ShapedScript::Arabic => "Arabic-Regular",
+                ShapedScript::Thai => "Thai-Regular",
+            }
+            .to_string(),
+        },
+        None => "PdfCraftShaped-Regular".to_string(),
+    };
+    let built = subset::subset_as(&Style::named(&name), layout, &glyphs).ok()?;
+    match layout {
+        Layout::Simple => {
+            let mut scratch = Dict::new();
+            let (font_name, _) = subset::embed_simple(doc, &mut scratch, "F", &texts, &built).ok()?;
+            let font = scratch.get(font_name.as_bytes()).and_then(Object::as_ref)?;
+            Some((vec![font], Box::new(|k| Some((0, vec![u8::try_from(k.checked_add(1)?).ok()?])))))
+        }
+        Layout::Cid => {
+            let (font, _) = subset::embed_cid(doc, &texts, &built).ok()?;
+            Some((
+                vec![font],
+                Box::new(|k| {
+                    let code = u16::try_from(k.checked_add(1)?).ok()?;
+                    Some((0, code.to_be_bytes().to_vec()))
+                }),
+            ))
+        }
+    }
 }
 
 /// What makes two clusters the same Type 3 glyph: text, glyphs, offsets and advance (bit for bit;
