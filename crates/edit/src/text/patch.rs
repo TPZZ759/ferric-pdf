@@ -14,6 +14,7 @@ use std::ops::Range;
 use pdfcraft_content::Op;
 use pdfcraft_cos::{Object, PdfString};
 
+use super::spacing::{self, Spacing};
 use super::{Shown, TextLine, own_encode};
 use crate::geometry::{self, Frame};
 
@@ -46,9 +47,23 @@ struct Unit {
     text: String,
     /// Advance in text space (scaled horizontally), for glyphs and numbers.
     adv: f64,
+    /// Where it starts along the line's baseline (user-space length from the line's start), for
+    /// the units the line showed.
+    x: f64,
+    /// Drawn inside an `/ActualText` span: what it reads comes from the span, so its glyphs can't
+    /// change and new text can't go into its operator.
+    locked: bool,
+    /// The edit (a run of deleted and inserted words between kept ones) it belongs to.
+    region: Option<usize>,
+    /// Its index in the line's units, for units the line showed.
+    src: Option<usize>,
 }
 
 impl Unit {
+    fn new(op: usize, kind: Kind, text: String, adv: f64) -> Unit {
+        Unit { op, kind, text, adv, x: 0.0, locked: false, region: None, src: None }
+    }
+
     fn is_space(&self) -> bool {
         matches!(self.kind, Kind::Join) || !self.text.is_empty() && self.text.chars().all(char::is_whitespace)
     }
@@ -76,12 +91,23 @@ impl Run<'_> {
     fn number_advance(&self, n: f64) -> f64 {
         -n / 1000.0 * self.shown.state.size * self.shown.state.scale
     }
+
+    /// The `TJ` number that moves the text position by `user` along the baseline (user space).
+    fn number_for(&self, user: f64) -> Option<f64> {
+        let d = self.shown.state.size * self.shown.state.scale * self.shown.frame.kx;
+        let n = -user * 1000.0 / d;
+        (d.abs() > 1e-9 && n.is_finite()).then_some(n)
+    }
 }
 
 /// Operators that move the text position to a new place (the operators after them don't flow on
 /// from the ones before).
 fn positions(op: &Op) -> bool {
     matches!(op.op.as_slice(), b"Td" | b"TD" | b"Tm" | b"T*" | b"'" | b"\"" | b"BT" | b"ET")
+}
+
+fn marked_content(op: &Op) -> bool {
+    matches!(op.op.as_slice(), b"BDC" | b"BMC" | b"EMC")
 }
 
 /// Glyphs and numbers of one show operator, as `interpret` reads them: a TJ number that moves
@@ -107,7 +133,7 @@ fn op_units(oi: usize, op: &Op, run: &Run, out: &mut Vec<Unit>) -> Option<()> {
                     let t = m.text_of(code).map(|t| crate::bidi::normalize(&t)).unwrap_or_default();
                     text.push_str(&t);
                     let adv = run.advance(&bytes);
-                    out.push(Unit { op: oi, kind: Kind::Glyph(bytes), text: t, adv });
+                    out.push(Unit::new(oi, Kind::Glyph(bytes), t, adv));
                 }
             }
             other => {
@@ -117,11 +143,38 @@ fn op_units(oi: usize, op: &Op, run: &Run, out: &mut Vec<Unit>) -> Option<()> {
                 if space {
                     text.push(' ');
                 }
-                out.push(Unit { op: oi, kind: Kind::Number(other.clone()), text: if space { " ".into() } else { String::new() }, adv });
+                out.push(Unit::new(oi, Kind::Number(other.clone()), if space { " ".into() } else { String::new() }, adv));
             }
         }
     }
     Some(())
+}
+
+/// The line's show operators inside an `/ActualText` span (between a marked-content operator the
+/// line took in and its `EMC`), with the span's text for the first of them.
+fn actual_text_ops(line: &TextLine, ops: &[Op]) -> HashMap<usize, Option<String>> {
+    let mut marks: Vec<usize> = line.ops.iter().copied().filter(|i| ops.get(*i).is_some_and(marked_content)).collect();
+    marks.sort_unstable();
+    let mut out = HashMap::new();
+    let mut open: Option<usize> = None;
+    for i in marks {
+        if ops.get(i).is_some_and(|o| o.is("EMC")) {
+            let Some(o) = open.take() else { continue };
+            let actual = ops.get(o).and_then(|op| op.operands.get(1)).and_then(Object::as_dict).and_then(|d| match d.get(b"ActualText") {
+                Some(Object::String(t)) => Some(t.to_text()),
+                _ => None,
+            });
+            let mut inside: Vec<usize> =
+                line.ops.iter().copied().filter(|k| *k > o && *k < i && ops.get(*k).is_some_and(|op| !marked_content(op))).collect();
+            inside.sort_unstable();
+            for (n, k) in inside.into_iter().enumerate() {
+                out.insert(k, if n == 0 { Some(actual.clone().unwrap_or_default()) } else { None });
+            }
+        } else {
+            open = Some(i);
+        }
+    }
+    out
 }
 
 /// A line's units, in order, with the gaps `text_lines` reads as spaces between its operators.
@@ -129,25 +182,47 @@ fn line_units(line: &TextLine, ops: &[Op], shown: &HashMap<usize, &Shown>) -> Op
     let mut units = Vec::new();
     let mut text = String::new();
     let mut last: Option<(Frame, f64)> = None; // the previous run's frame and size
+    let locked = actual_text_ops(line, ops);
     // As text_lines reads it: recognised (invisible) text draws a word per operator, so any gap is
     // a space there.
     let space = if line.invisible { line.size * 0.05 } else { line.size * 0.2 };
     for &oi in &line.ops {
-        let s = *shown.get(&oi)?;
         let op = ops.get(oi)?;
+        let Some(s) = shown.get(&oi).copied() else {
+            // The marked-content operators of an `/ActualText` span the line was read through.
+            if marked_content(op) {
+                continue;
+            }
+            return None;
+        };
         if let Some((prev, size)) = last {
             let gap = geometry::continues(&prev, &s.frame, size).unwrap_or(0.0);
             if gap > space && !text.ends_with(' ') && !s.text.starts_with(' ') {
-                units.push(Unit { op: oi, kind: Kind::Join, text: " ".into(), adv: 0.0 });
+                units.push(Unit::new(oi, Kind::Join, " ".into(), 0.0));
                 text.push(' ');
             }
         }
         let before = units.len();
         op_units(oi, op, &Run { shown: s }, &mut units)?;
-        for u in units.get(before..).unwrap_or_default() {
+        let mut x = line.origin.frame.coords(s.frame.origin).0;
+        // An /ActualText span reads as its text (on its first operator), not as its glyphs.
+        let span = locked.get(&oi);
+        for (n, u) in units.get_mut(before..).unwrap_or_default().iter_mut().enumerate() {
+            if let Some(actual) = span {
+                u.text = match actual {
+                    Some(t) if n == 0 => t.clone(),
+                    _ => String::new(),
+                };
+                u.locked = true;
+            }
             text.push_str(&u.text);
+            u.x = x;
+            x += u.adv * s.frame.kx;
         }
         last = Some((s.frame, s.size.max(1.0)));
+    }
+    for (i, u) in units.iter_mut().enumerate() {
+        u.src = Some(i);
     }
     Some(units)
 }
@@ -158,8 +233,9 @@ fn unit_tokens(units: &[Unit]) -> Vec<(Range<usize>, bool, String)> {
     for (i, u) in units.iter().enumerate() {
         let space = u.is_space();
         match out.last_mut() {
-            // Kerning joins whatever it follows.
-            Some(t) if u.is_kern() || t.1 == space => {
+            // Kerning joins whatever it follows, and so do the rest of an /ActualText span's glyphs
+            // (the span reads as its first one).
+            Some(t) if u.is_kern() || u.locked && u.text.is_empty() || t.1 == space => {
                 t.0.end = i + 1;
                 t.2.push_str(&u.text);
             }
@@ -235,9 +311,19 @@ fn diff(a: &[(bool, &str)], b: &[(bool, &str)]) -> Vec<Step> {
     steps
 }
 
+/// Pair kerning of the page's fonts by resource name: codes → adjustment in em (see
+/// [`pdfcraft_fonts::kerning`]).
+pub(super) type Kerning = HashMap<Vec<u8>, Box<dyn Fn(u32, u32) -> f64>>;
+
+/// What a patch sets new glyphs by: the page's own spacing and its fonts' kerning.
+pub(super) struct Context<'a> {
+    pub(super) spacing: &'a Spacing,
+    pub(super) kerning: &'a Kerning,
+}
+
 /// Patch `line` (one of `text_lines`) to read `new`. `ops` are the page's operators (its streams
 /// parsed joined) and `shown` what `interpret` read from them. `Err` says why it can't be patched.
-pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]) -> Result<Patch, &'static str> {
+pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown], cx: &Context) -> Result<Patch, &'static str> {
     if line.rtl || line.vertical || new.chars().any(crate::bidi::is_rtl) {
         return Err("right-to-left or vertical text");
     }
@@ -258,15 +344,25 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     // The units the line will show, in order.
     let mut seq: Vec<Unit> = Vec::new();
     let mut deleted: Vec<Range<usize>> = Vec::new();
+    // Which edit (a run of deleted and inserted tokens between kept ones) each deleted unit was in.
+    let mut deleted_region: HashMap<usize, usize> = HashMap::new();
     // Where the words being replaced started: text typed in their place goes there.
     let mut replaced: Option<usize> = None;
     // Adjustments after the last glyph of a replaced word: they place what follows, so they go
     // after the text typed in its place.
     let mut trail: Vec<Unit> = Vec::new();
+    let mut region = 0usize;
+    let mut in_region = false;
     for step in &steps {
         if matches!(step, Step::Keep(_)) {
             replaced = None;
             seq.append(&mut trail);
+            if in_region {
+                region += 1;
+                in_region = false;
+            }
+        } else {
+            in_region = true;
         }
         match *step {
             Step::Keep(i) => seq.extend(old_tokens.get(i).map(|t| t.0.clone()).into_iter().flatten().filter_map(|u| units.get(u).cloned())),
@@ -283,6 +379,10 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
                     seq.extend(token.iter().cloned());
                     continue;
                 }
+                // What an /ActualText span reads can't be changed glyph by glyph.
+                if token.iter().any(|u| u.locked && matches!(u.kind, Kind::Glyph(_))) {
+                    return Err("an /ActualText span would change");
+                }
                 if replaced.is_none() {
                     replaced = token.iter().find(|u| matches!(u.kind, Kind::Glyph(_))).map(|u| u.op);
                 }
@@ -291,25 +391,44 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
                 let last = token.iter().rposition(|u| !u.is_kern()).map_or(token.len(), |l| l + 1);
                 seq.extend(token.get(..first).unwrap_or_default().iter().cloned());
                 trail.extend(token.get(last..).unwrap_or_default().iter().cloned());
-                deleted.push(range);
+                let gone = range.start + first..range.start + last.max(first);
+                deleted_region.extend(gone.clone().map(|u| (u, region)));
+                deleted.push(gone);
             }
             Step::Insert(j) => {
                 let text = new_tokens.get(j).ok_or("bad edit script")?.1.clone();
-                seq.push(Unit { op: replaced.unwrap_or(usize::MAX), kind: Kind::New, text, adv: 0.0 });
+                let mut u = Unit::new(replaced.unwrap_or(usize::MAX), Kind::New, text, 0.0);
+                u.region = Some(region);
+                seq.push(u);
             }
         }
     }
     seq.append(&mut trail);
+    // Text typed before the words it replaces are deleted goes where they started too.
+    let mut region_host: HashMap<usize, usize> = HashMap::new();
+    let mut gone: Vec<(usize, usize)> = deleted_region.iter().map(|(u, r)| (*u, *r)).collect();
+    gone.sort_unstable();
+    for (u, r) in gone {
+        if let Some(unit) = units.get(u).filter(|x| matches!(x.kind, Kind::Glyph(_))) {
+            region_host.entry(r).or_insert(unit.op);
+        }
+    }
+    for u in seq.iter_mut().filter(|u| matches!(u.kind, Kind::New) && u.op == usize::MAX) {
+        if let Some(h) = u.region.and_then(|r| region_host.get(&r)) {
+            u.op = *h;
+        }
+    }
     // New text goes where the words it replaces started, else in the run it is typed after (after a
-    // gap between operators, the run that starts there); at the very start, the first run.
-    let mut host = *line.ops.first().ok_or("an empty line")?;
+    // gap between operators, the run that starts there); at the very start, the first run. Never into
+    // an /ActualText span.
+    let mut host = units.iter().find(|u| !u.locked).map(|u| u.op).ok_or("every run of the line is an /ActualText span")?;
     for u in &mut seq {
         if matches!(u.kind, Kind::New) {
             if u.op == usize::MAX {
                 u.op = host;
             }
             host = u.op;
-        } else {
+        } else if !u.locked {
             host = u.op;
         }
     }
@@ -320,78 +439,156 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     gaps.sort_by(f64::total_cmp);
     let gap = gaps.get(gaps.len() / 2).copied();
     // Letters typed in are tracked like the words they replace (else like the line's words): the
-    // average TJ adjustment between two glyphs of a word. Pair kerning can't be known without the
-    // font program, but tracking (an adjustment between every pair) is common and kept this way.
+    // average TJ adjustment between two glyphs of a word, when the page's own spacing and the
+    // font's kerning say nothing about the pair.
     let word_ranges: Vec<Range<usize>> = old_tokens
         .iter()
         .filter(|t| !t.1 && t.2.chars().any(char::is_alphabetic) && t.2.chars().all(char::is_alphanumeric))
         .map(|t| t.0.clone())
         .collect();
     let tracking = average_tracking(&units, &deleted).or_else(|| average_tracking(&units, &word_ranges)).unwrap_or(0.0);
+    // Line operators that don't flow on from the one before (placed with Td, Tm, ...).
+    let mut placed: Vec<usize> = Vec::new();
+    let mut prev_op: Option<usize> = None;
+    for &oi in line.ops.iter().filter(|oi| by_op.contains_key(oi)) {
+        if prev_op.is_some_and(|p| ops.get(p + 1..oi).unwrap_or_default().iter().any(positions)) {
+            placed.push(oi);
+        }
+        prev_op = Some(oi);
+    }
     // Encode the new text in its run's font.
     let by_font = used_codes(ops, shown);
     let used: HashMap<usize, &HashMap<char, Vec<u8>>> = line.ops.iter().filter_map(|oi| Some((*oi, by_font.get(&by_op.get(oi)?.font)?))).collect();
-    let mut encoded: Vec<Unit> = Vec::with_capacity(seq.len());
-    for u in seq {
-        if !matches!(u.kind, Kind::New) {
-            encoded.push(u);
-            continue;
-        }
-        let run = Run { shown: by_op.get(&u.op).ok_or("a run without its state")? };
-        let (_, m) = run.shown.state.font.as_ref().ok_or("a run without a font")?;
-        if u.text.chars().all(char::is_whitespace) {
-            let as_glyph = (glyph_spaces || gap.is_none()).then(|| encode(m, used.get(&u.op), " ")).flatten();
-            match as_glyph {
-                Some(bytes) => {
-                    for _ in u.text.chars() {
-                        let adv = run.advance(&bytes);
-                        encoded.push(Unit { op: u.op, kind: Kind::Glyph(bytes.clone()), text: " ".into(), adv });
+    // Extra adjustment between the new glyphs of an operator, to make a word fit before text placed
+    // after it (another attempt, once per operator).
+    let mut squeeze: HashMap<usize, f64> = HashMap::new();
+    for _ in 0..8 {
+        let mut encoded: Vec<Unit> = Vec::with_capacity(seq.len());
+        // New glyph pairs per operator (what a squeeze is spread over).
+        let mut new_pairs: HashMap<usize, usize> = HashMap::new();
+        for u in &seq {
+            if !matches!(u.kind, Kind::New) {
+                encoded.push(u.clone());
+                continue;
+            }
+            let run = Run { shown: by_op.get(&u.op).ok_or("a run without its state")? };
+            let (_, m) = run.shown.state.font.as_ref().ok_or("a run without a font")?;
+            let mut push = |kind: Kind, text: String, adv: f64| {
+                let mut n = Unit::new(u.op, kind, text, adv);
+                n.region = u.region;
+                encoded.push(n);
+            };
+            if u.text.chars().all(char::is_whitespace) {
+                let as_glyph = (glyph_spaces || gap.is_none()).then(|| encode(m, used.get(&u.op), " ")).flatten();
+                match as_glyph {
+                    Some(bytes) => {
+                        for _ in u.text.chars() {
+                            push(Kind::Glyph(bytes.clone()), " ".into(), run.advance(&bytes));
+                        }
+                    }
+                    None => {
+                        let n = gap.unwrap_or(-250.0);
+                        push(Kind::Number(pdfcraft_content::num(n)), " ".into(), run.number_advance(n));
                     }
                 }
-                None => {
-                    let n = gap.unwrap_or(-250.0);
-                    encoded.push(Unit { op: u.op, kind: Kind::Number(pdfcraft_content::num(n)), text: " ".into(), adv: run.number_advance(n) });
-                }
+                continue;
             }
-        } else {
             let bytes = encode(m, used.get(&u.op), &u.text).ok_or("the run's font lacks a glyph")?;
+            let key = spacing::font_size(run.shown);
+            let kern = cx.kerning.get(&run.shown.font);
+            let kern_tracking = kern.and_then(|k| cx.spacing.follows_kerning(&key, &|a, b| k(a, b)));
+            let extra = squeeze.get(&u.op).copied().unwrap_or(0.0);
             // One unit per code, so advances add up per run.
             let mut at = 0usize;
-            for (i, (_, len)) in m.codes(&bytes).into_iter().enumerate() {
+            let mut prev: Option<u32> = None;
+            for (code, len) in m.codes(&bytes) {
                 let g = bytes.get(at..at + len).ok_or("bad encoding")?.to_vec();
                 at += len;
-                if i > 0 && tracking.abs() >= 0.5 {
-                    let n = pdfcraft_content::num(tracking);
-                    encoded.push(Unit { op: u.op, kind: Kind::Number(n), text: String::new(), adv: run.number_advance(tracking) });
+                if let Some(a) = prev {
+                    let kerned = || Some(-kern?(a, code) * 1000.0 + kern_tracking?);
+                    let n = cx.spacing.adjust(&key, a, code).or_else(kerned).unwrap_or(tracking) + extra;
+                    *new_pairs.entry(u.op).or_insert(0) += 1;
+                    if n.abs() >= 0.5 {
+                        push(Kind::Number(pdfcraft_content::num(n)), String::new(), run.number_advance(n));
+                    }
                 }
-                let adv = run.advance(&g);
-                encoded.push(Unit { op: u.op, kind: Kind::Glyph(g), text: String::new(), adv });
+                prev = Some(code);
+                push(Kind::Glyph(g.clone()), String::new(), run.advance(&g));
+            }
+        }
+        // A word replacing glyphs at the start of an operator placed after the one its new text went
+        // into (a word drawn in two pieces, "T", a move, then "ypography is the art"): what is left of
+        // that operator would stay where the word's second piece was, so the move placing it goes
+        // to the new word's end (user space, along the line).
+        let mut moves: Vec<(usize, f64)> = Vec::new();
+        for &b_op in &placed {
+            let Some(first) = units.iter().find(|u| u.op == b_op && u.src.is_some_and(|s| deleted_region.contains_key(&s))) else { continue };
+            let (Some(src), Some(r)) = (first.src, first.src.and_then(|s| deleted_region.get(&s)).copied()) else { continue };
+            let new_text: Vec<&Unit> = encoded.iter().filter(|u| u.region == Some(r) && u.src.is_none()).collect();
+            if new_text.is_empty() || new_text.iter().any(|u| u.op == b_op) {
+                continue;
+            }
+            // Only glyphs at the operator's start went (the move shifts all of it), and some are left.
+            let glyph = |u: &&Unit| u.op == b_op && matches!(u.kind, Kind::Glyph(_));
+            if units.iter().filter(glyph).any(|u| u.src.is_some_and(|s| s < src))
+                || !units.iter().filter(glyph).any(|u| u.src.is_some_and(|s| s > src && !deleted_region.contains_key(&s)))
+            {
+                continue;
+            }
+            let Some(start) = units.iter().find(|u| u.src.and_then(|s| deleted_region.get(&s)) == Some(&r)) else { continue };
+            let host_kx = new_text.first().and_then(|u| by_op.get(&u.op)).map_or(1.0, |s| s.frame.kx);
+            let new_end = start.x + new_text.iter().map(|u| u.adv).sum::<f64>() * host_kx;
+            if (new_end - first.x).abs() > 1e-3 {
+                moves.push((b_op, new_end - first.x));
+            }
+        }
+        // Rebuild each operator whose units changed.
+        let mut per_op: HashMap<usize, Vec<&Unit>> = HashMap::new();
+        for u in &encoded {
+            if !matches!(u.kind, Kind::Join) {
+                per_op.entry(u.op).or_default().push(u);
+            }
+        }
+        let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
+        let mut advances: HashMap<usize, Option<f64>> = HashMap::new();
+        let mut leads: HashMap<usize, f64> = HashMap::new();
+        for &oi in line.ops.iter().filter(|oi| by_op.contains_key(oi)) {
+            let now: Vec<&Unit> = per_op.remove(&oi).unwrap_or_default();
+            leads.insert(oi, now.iter().take_while(|u| matches!(u.kind, Kind::Number(_))).map(|u| u.adv).sum());
+            let before: Vec<&Unit> = units.iter().filter(|u| u.op == oi && !matches!(u.kind, Kind::Join)).collect();
+            advances.insert(oi, (!now.is_empty()).then(|| now.iter().map(|u| u.adv).sum()));
+            if same_units(&before, &now) {
+                continue;
+            }
+            edits.insert(oi, rebuild(ops.get(oi).ok_or("an operator went missing")?, &now));
+        }
+        if !per_op.is_empty() {
+            return Err("text went to a run outside the line");
+        }
+        let mut moved: HashMap<usize, f64> = HashMap::new();
+        for (b_op, by) in moves {
+            if move_run(ops, &by_op, b_op, by, &mut edits).is_some() {
+                moved.insert(b_op, by);
+            }
+        }
+        match fits(line, ops, &by_op, &advances, &leads, &moved) {
+            Ok(right) => return Ok(Patch::Ops { edits, right: Some(right) }),
+            Err((grown, overflow)) => {
+                // A word a little too long for its place (rounded advances, kerning the page doesn't
+                // show) is set a little tighter: at most a twentieth of an em per pair, a quarter of
+                // an em in all.
+                let pairs = new_pairs.get(&grown).copied().unwrap_or(0);
+                let per_pair = by_op.get(&grown).and_then(|s| Run { shown: s }.number_for(-overflow)).map(|n| n / pairs.max(1) as f64);
+                match per_pair {
+                    Some(n) if !squeeze.contains_key(&grown) && pairs > 0 && n <= 50.0 && overflow <= line.size * 0.25 => {
+                        squeeze.insert(grown, n + 0.01);
+                    }
+                    _ => return Err("a run would grow into text placed after it"),
+                }
             }
         }
     }
-    // Rebuild each operator whose units changed.
-    let mut per_op: HashMap<usize, Vec<&Unit>> = HashMap::new();
-    for u in &encoded {
-        if !matches!(u.kind, Kind::Join) {
-            per_op.entry(u.op).or_default().push(u);
-        }
-    }
-    let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
-    let mut advances: HashMap<usize, Option<f64>> = HashMap::new();
-    for &oi in &line.ops {
-        let now: Vec<&Unit> = per_op.remove(&oi).unwrap_or_default();
-        let before: Vec<&Unit> = units.iter().filter(|u| u.op == oi && !matches!(u.kind, Kind::Join)).collect();
-        advances.insert(oi, (!now.is_empty()).then(|| now.iter().map(|u| u.adv).sum()));
-        if same_units(&before, &now) {
-            continue;
-        }
-        edits.insert(oi, rebuild(ops.get(oi).ok_or("an operator went missing")?, &now));
-    }
-    if !per_op.is_empty() {
-        return Err("text went to a run outside the line");
-    }
-    let right = Some(fits(line, ops, &by_op, &advances).ok_or("a run would grow into text placed after it")?);
-    Ok(Patch::Ops { edits, right })
+    Err("a run would grow into text placed after it")
 }
 
 /// The average TJ adjustment between two neighbouring glyphs inside `ranges` of `units` when most
@@ -533,44 +730,114 @@ fn rebuild(op: &Op, units: &[&Unit]) -> Vec<Op> {
     out
 }
 
+/// Move the run of show operator `b_op` by `by` along its baseline (user space) by changing the
+/// operator that places it (`Td`, `TD` or `Tm`; a new `Td` before it after `BT`), and keep the text
+/// placed after it in the same text object where it was: the next operator that places text from
+/// the line matrix (`Td`, `TD`, `T*`, `'`, `"`) moves back by as much. `None` (changing nothing)
+/// when that can't be done.
+fn move_run(ops: &[Op], by_op: &HashMap<usize, &Shown>, b_op: usize, by: f64, edits: &mut HashMap<usize, Vec<Op>>) -> Option<()> {
+    let s = by_op.get(&b_op)?;
+    let dx = by / s.frame.kx;
+    if !dx.is_finite() || s.frame.kx < 1e-9 {
+        return None;
+    }
+    let num = pdfcraft_content::num;
+    // The operator that placed the run: the last positioning operator before it.
+    let p = (0..b_op).rev().find(|i| ops.get(*i).is_some_and(positions))?;
+    let place = ops.get(p)?;
+    let placing: Vec<Op> = match place.op.as_slice() {
+        b"Td" | b"TD" => {
+            let [x, y] = place.nums::<2>()?;
+            vec![Op::new(std::str::from_utf8(&place.op).ok()?, vec![num(x + dx), num(y)])]
+        }
+        b"Tm" => {
+            let [a, b, c, d, e, f] = place.nums::<6>()?;
+            vec![Op::new("Tm", vec![num(a), num(b), num(c), num(d), num(e + dx * a), num(f + dx * b)])]
+        }
+        _ => return None,
+    };
+    // The next operator placing text from the line matrix, before the text object ends or a Tm.
+    let q = (b_op + 1..ops.len()).find(|i| ops.get(*i).is_some_and(positions));
+    let mut back: Option<(usize, Vec<Op>)> = None;
+    if let Some(q) = q
+        && let Some(next) = ops.get(q)
+    {
+        match next.op.as_slice() {
+            b"Td" | b"TD" => {
+                let [x, y] = next.nums::<2>()?;
+                back = Some((q, vec![Op::new(std::str::from_utf8(&next.op).ok()?, vec![num(x - dx), num(y)])]));
+            }
+            b"T*" | b"'" | b"\"" => {
+                let mut v = vec![Op::new("Td", vec![num(-dx), num(0.0)])];
+                v.extend(edits.get(&q).cloned().unwrap_or_else(|| vec![next.clone()]));
+                back = Some((q, v));
+            }
+            _ => {}
+        }
+    }
+    if edits.contains_key(&p) || back.as_ref().is_some_and(|(q, _)| edits.contains_key(q) && !ops.get(*q).is_some_and(|o| o.is("'") || o.is("\""))) {
+        return None;
+    }
+    edits.insert(p, placing);
+    if let Some((q, v)) = back {
+        edits.insert(q, v);
+    }
+    Some(())
+}
+
 /// Where the patched line ends, along its own baseline from where it starts (user-space lengths,
-/// see [`geometry::Frame`]: rotated and mirrored lines are measured in their frame), or `None` when a run that grew would run into text
-/// placed after it. Runs that flow on from the one before move with it; runs placed where they are
-/// (Td, Tm, …) stay; runs left empty take no room.
-fn fits(line: &TextLine, ops: &[Op], by_op: &HashMap<usize, &Shown>, advances: &HashMap<usize, Option<f64>>) -> Option<f64> {
+/// see [`geometry::Frame`]: rotated and mirrored lines are measured in their frame). Runs that flow
+/// on from the one before move with it; runs placed where they are (Td, Tm, …) stay; runs left
+/// empty take no room. `Err((op, by))` when the run of operator `op` grew into text placed after it,
+/// by `by` (user space).
+fn fits(
+    line: &TextLine,
+    ops: &[Op],
+    by_op: &HashMap<usize, &Shown>,
+    advances: &HashMap<usize, Option<f64>>,
+    leads: &HashMap<usize, f64>,
+    moved: &HashMap<usize, f64>,
+) -> Result<f64, (usize, f64)> {
     let tol = line.size.max(1.0) * 0.05;
     let mut right = f64::MIN;
     let mut prev_op: Option<usize> = None;
     // How far the text position has moved from where it was, and the last run with glyphs (its
-    // old and new end).
+    // operator, old and new end).
     let mut shift = 0.0;
-    let mut last: Option<(f64, f64)> = None;
+    let mut last: Option<(usize, f64, f64)> = None;
     for &oi in &line.ops {
-        let s = *by_op.get(&oi)?;
+        // Marked-content operators of an /ActualText span show nothing.
+        let Some(s) = by_op.get(&oi).copied() else { continue };
         let k = s.frame.kx;
         // The run's start and end along the line's baseline.
         let at = line.origin.frame.coords(s.frame.origin).0;
         let (start_x, end_x) = (at + s.frame.u[0], at + s.frame.u[1]);
         let flows = prev_op.is_some_and(|p| !ops.get(p + 1..oi).unwrap_or_default().iter().any(positions));
         prev_op = Some(oi);
+        // A run whose placing move the patch changed starts where it now goes.
+        let start_x = start_x + moved.get(&oi).copied().unwrap_or(0.0);
         let start = if flows { start_x + shift } else { start_x };
         let Some(adv) = advances.get(&oi).copied().flatten() else {
             shift = start - end_x;
             continue;
         };
+        // A run that grew past the start of one placed after it (one that already reached past it
+        // may keep doing so, by as much).
+        // Where its first glyph is drawn (after the adjustments it starts with).
+        let glyphs_at = start_x + leads.get(&oi).copied().unwrap_or(0.0) * k;
         if !flows
-            && let Some((old_end, new_end)) = last
-            && new_end > start_x + tol
-            && old_end <= start_x + tol
+            && let Some((grown, old_end, new_end)) = last
+            && new_end > glyphs_at + tol
+            && new_end > old_end + tol
         {
-            return None;
+            return Err((grown, new_end - glyphs_at.max(old_end)));
         }
         let new_end = start + adv * k;
         right = right.max(new_end);
         shift = new_end - end_x;
-        last = Some((end_x, new_end));
+        last = Some((oi, end_x, new_end));
     }
-    Some(if right == f64::MIN { line.origin.frame.u[0] } else { right })
+    Ok(if right == f64::MIN { line.origin.frame.u[0] } else { right })
 }
 
 #[cfg(test)]
@@ -588,15 +855,18 @@ mod tests {
         let lines = super::super::text_lines(&doc, page).unwrap();
         let p = super::super::page_dict(&doc, page).unwrap();
         let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-        let fonts = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+        let fonts = super::super::font_resources(&doc, &res);
         let streams = super::super::content_streams(&doc, &p.dict);
         let pieces = pdfcraft_content::Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
         let ops = pieces.parse().ops;
         let shown = super::super::interpret(&doc, &ops, &fonts, &mut HashMap::new(), &mut super::super::Carry::new(), None, false);
+        let spacing = Spacing::observe(&ops, &shown);
+        let kerning = super::super::page_kerning(&doc, &fonts, shown.iter().map(|s| s.font.clone()));
+        let cx = Context { spacing: &spacing, kerning: &kerning };
         for (i, l) in lines.iter().enumerate() {
             let words: Vec<String> =
                 l.text.split(' ').map(|w| if w.chars().count() >= 3 { w.chars().rev().collect() } else { w.to_string() }).collect();
-            let r = match patch_line(l, &words.join(" "), &ops, &shown) {
+            let r = match patch_line(l, &words.join(" "), &ops, &shown, &cx) {
                 Ok(Patch::Same) => "same".to_string(),
                 Ok(Patch::Ops { edits, right }) => format!("patched {} ops, right {right:?} (was {})", edits.len(), l.rect[2]),
                 Err(e) => format!("REFUSED: {e}"),
@@ -615,7 +885,7 @@ mod tests {
                 let mut copy = doc.clone();
                 let done = super::super::patched_line(&mut copy, page, &lines, li, &t, Some(limit));
                 println!("    patched: {:?}", done.map(|e| e.is_some()));
-                let why = match patch_line(&lines[li], &t, &ops, &shown) {
+                let why = match patch_line(&lines[li], &t, &ops, &shown, &cx) {
                     Ok(Patch::Same) => "same".to_string(),
                     Ok(Patch::Ops { right, .. }) => format!("ops right {right:?}"),
                     Err(e) => e.to_string(),
