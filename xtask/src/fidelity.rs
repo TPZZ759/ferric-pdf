@@ -8,9 +8,13 @@
 //!   item's box (padded 2 pt) and on the whole page. Ideal: 0.
 //! - **retype**: one word of a paragraph replaced by another made only of its own characters (a
 //!   word reversed, or two words swapped). The paragraph must read the new text, keep its fonts (no
-//!   fallback font appears in its box), and leave the page outside its box unchanged.
-//!   Retypes are also summarised for rotated lines and for styled paragraphs (whose lines are
-//!   in more than one font).
+//!   fallback font appears in its box), and leave the page outside its box unchanged. The box is
+//!   the glyphs' advances, so ink of the paragraph's own changed glyphs that sticks out of it
+//!   (italic tails, swashes; connected to changes inside the box and at most 0.3 em past it) is
+//!   reported apart (`overhang_px`) and not counted as a change outside.
+//!   Retypes are also summarised for rotated lines, for styled paragraphs (whose lines are
+//!   in more than one font) and for recognised text over scans (whose look is the scan's: there
+//!   "keeps its fonts" means no visible text in another font appeared over it).
 //! - **coverage**: words a reader extracts (`text_extract`) against words Edit text can reach
 //!   (`text_lines`); words inside Form XObjects (`page_images` kind form) are their own category.
 //! - **errors**: tool errors, timeouts and crashes.
@@ -34,6 +38,9 @@ use crate::gates;
 
 /// Padding around a paragraph's box, in points.
 const PAD_PT: f64 = 2.0;
+/// How far (in ems of the paragraph's size) the ink of its own glyphs may reach past its box: the
+/// box is the glyphs' advances, and italic tails, swashes and accents stick out of it.
+const OVERHANG_EM: f64 = 0.3;
 /// A pixel counts as changed when a channel moved by more than this (out of 255).
 const DIFF_THRESHOLD: u8 = 16;
 /// Identity diffs below this share of the box count as faithful (0.1 %).
@@ -281,6 +288,9 @@ struct Retype {
     angle: f64,
     /// Whether the paragraph mixes styles (its lines are in more than one font).
     styled: bool,
+    /// Whether the paragraph is recognised text over a scan: its look is the scan's, repainted
+    /// by the edit, and its invisible words are written again in the editor's own invisible font.
+    scanned: bool,
     from: String,
     to: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -291,6 +301,10 @@ struct Retype {
     outside_changed_px: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     outside_diff: Option<f64>,
+    /// Changed pixels outside the box that are the paragraph's own glyph ink sticking out of it
+    /// (not counted in `outside_changed_px`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overhang_px: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -507,6 +521,55 @@ fn changed(a: &Image, b: &Image, area: Option<[usize; 4]>, outside: bool) -> (u6
     (n, total)
 }
 
+/// Changed pixels outside `area` that belong to glyphs changed inside it: reached from a changed
+/// pixel inside through changed neighbours (8-connected), at most `reach` pixels outside `area`.
+fn overhang(a: &Image, b: &Image, area: [usize; 4], reach: f64) -> u64 {
+    if a.w != b.w || a.h != b.h || !reach.is_finite() || reach <= 0.0 {
+        return 0;
+    }
+    let reach = reach.ceil() as usize;
+    let [x0, y0, x1, y1] = area;
+    let differs = |x: usize, y: usize| {
+        let i = (y * a.w + x) * 4;
+        a.rgba[i..i + 4].iter().zip(&b.rgba[i..i + 4]).any(|(u, v)| u.abs_diff(*v) > DIFF_THRESHOLD)
+    };
+    // The window the overhang may lie in.
+    let (wx0, wy0) = (x0.saturating_sub(reach), y0.saturating_sub(reach));
+    let (wx1, wy1) = ((x1 + reach).min(a.w), (y1 + reach).min(a.h));
+    let (ww, wh) = (wx1.saturating_sub(wx0), wy1.saturating_sub(wy0));
+    let inside = |x: usize, y: usize| x >= x0 && x < x1 && y >= y0 && y < y1;
+    let mut seen = vec![false; ww * wh];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for y in y0..y1.min(a.h) {
+        for x in x0..x1.min(a.w) {
+            if differs(x, y) {
+                seen[(y - wy0) * ww + (x - wx0)] = true;
+                stack.push((x, y));
+            }
+        }
+    }
+    let mut n = 0u64;
+    while let Some((x, y)) = stack.pop() {
+        for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+            let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+            if nx < wx0 as i64 || ny < wy0 as i64 || nx >= wx1 as i64 || ny >= wy1 as i64 {
+                continue;
+            }
+            let (nx, ny) = (nx as usize, ny as usize);
+            let k = (ny - wy0) * ww + (nx - wx0);
+            if seen[k] || !differs(nx, ny) {
+                continue;
+            }
+            seen[k] = true;
+            if !inside(nx, ny) {
+                n += 1;
+            }
+            stack.push((nx, ny));
+        }
+    }
+    n
+}
+
 fn share((n, total): (u64, u64)) -> f64 {
     if total == 0 { 0.0 } else { n as f64 / total as f64 }
 }
@@ -591,6 +654,10 @@ struct Item {
     angle: f64,
     /// A paragraph's lines (`text_lines` numbers).
     lines: Vec<u64>,
+    /// Recognised text over a scan (invisible words over the page image).
+    scanned: bool,
+    /// The font size (points).
+    size: f64,
 }
 
 fn items(v: &Value, key: &str, index: &str) -> Vec<Item> {
@@ -605,6 +672,8 @@ fn items(v: &Value, key: &str, index: &str) -> Vec<Item> {
                     rect: rect(&x["rect"]),
                     angle: x["angle"].as_f64().unwrap_or(0.0),
                     lines: x["lines"].as_array().map(|l| l.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
+                    scanned: x["scanned"].as_bool().unwrap_or(false),
+                    size: x["size"].as_f64().unwrap_or(0.0),
                 })
                 .collect()
         })
@@ -635,6 +704,16 @@ fn fonts_kept(before: &[Item], after: &[Item], r: [f64; 4]) -> bool {
     let old: Vec<&str> = before.iter().filter(|l| overlaps(l.rect, r, 0.5)).map(|l| l.font.as_str()).collect();
     let mut new = after.iter().filter(|l| overlaps(l.rect, r, 0.5)).peekable();
     new.peek().is_some() && new.all(|l| old.contains(&l.font.as_str()))
+}
+
+/// [`fonts_kept`] for recognised text over a scan: the new letters are drawn into the scan (or as
+/// outlines over it) in its measured look, and the words are written again as recognised text in
+/// the editor's invisible font, so what matters is that every line drawn over `r` afterwards is
+/// still recognised text (no visible text in a substitute font appeared), or in a font from before.
+fn scan_fonts_kept(before: &[Item], after: &[Item], r: [f64; 4]) -> bool {
+    let old: Vec<&str> = before.iter().filter(|l| overlaps(l.rect, r, 0.5)).map(|l| l.font.as_str()).collect();
+    let mut new = after.iter().filter(|l| overlaps(l.rect, r, 0.5)).peekable();
+    new.peek().is_some() && new.all(|l| l.scanned || old.contains(&l.font.as_str()))
 }
 
 /// The page back as it was; `false` when undo failed (the rest of the page is then skipped).
@@ -723,7 +802,8 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageRepo
         let p = &paras[*i];
         let fonts: std::collections::BTreeSet<&str> = lines.iter().filter(|l| p.lines.contains(&l.index)).map(|l| l.font.as_str()).collect();
         let styled = fonts.len() > 1;
-        let mut rec = Retype { paragraph: p.index, angle: p.angle, styled, from: from.clone(), to: to.clone(), ..Default::default() };
+        let mut rec =
+            Retype { paragraph: p.index, angle: p.angle, styled, scanned: p.scanned, from: from.clone(), to: to.clone(), ..Default::default() };
         match m.tool("text_edit", json!({ "doc": doc, "page": page, "paragraph": p.index, "text": text }))? {
             Err(e) => rec.error = Some(e),
             Ok(_) => {
@@ -731,12 +811,16 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageRepo
                     .tool("text_paragraphs", at.clone())?
                     .ok()
                     .map(|v| items(&v, "paragraphs", "paragraph").iter().any(|q| normalized(&q.text) == normalized(text)));
-                rec.fonts_kept = m.tool("text_lines", at.clone())?.ok().map(|v| fonts_kept(&lines, &items(&v, "lines", "line"), p.rect));
+                let kept = if p.scanned { scan_fonts_kept } else { fonts_kept };
+                rec.fonts_kept = m.tool("text_lines", at.clone())?.ok().map(|v| kept(&lines, &items(&v, "lines", "line"), p.rect));
                 match m.render(doc, page, o.dpi)? {
                     Ok(img) => {
-                        let c = changed(&base, &img, Some(pixel_box(p.rect, PAD_PT, o.dpi, &base)), true);
-                        rec.outside_changed_px = Some(c.0);
-                        rec.outside_diff = Some(share(c));
+                        let area = pixel_box(p.rect, PAD_PT, o.dpi, &base);
+                        let c = changed(&base, &img, Some(area), true);
+                        let overhang = overhang(&base, &img, area, p.size * OVERHANG_EM * o.dpi / 72.0);
+                        rec.outside_changed_px = Some(c.0.saturating_sub(overhang));
+                        rec.outside_diff = Some(share((c.0.saturating_sub(overhang), c.1)));
+                        rec.overhang_px = Some(overhang);
                     }
                     Err(e) => rec.error = Some(format!("page_render: {e}")),
                 }
@@ -1157,6 +1241,7 @@ fn summarize(files: &[FileReport], found: usize, too_big: usize, skipped_budget:
         "retype": retype_summary(&retypes),
         "retype_rotated": retype_summary(&retypes.iter().copied().filter(|r| rotated(r.angle)).collect::<Vec<_>>()),
         "retype_styled": retype_summary(&retypes.iter().copied().filter(|r| r.styled).collect::<Vec<_>>()),
+        "retype_scanned": retype_summary(&retypes.iter().copied().filter(|r| r.scanned).collect::<Vec<_>>()),
         "coverage": {
             "words_extracted": cov.extracted,
             "words_editable": cov.editable,
@@ -1216,7 +1301,12 @@ fn markdown(o: &Options, cli: &Path, s: &Value, files: &[FileReport]) -> String 
             pct(&v["page"]["median"])
         ));
     }
-    for (name, key) in [("Retype", "retype"), ("Retype, rotated lines", "retype_rotated"), ("Retype, styled paragraphs", "retype_styled")] {
+    for (name, key) in [
+        ("Retype", "retype"),
+        ("Retype, rotated lines", "retype_rotated"),
+        ("Retype, styled paragraphs", "retype_styled"),
+        ("Retype, scanned paragraphs", "retype_scanned"),
+    ] {
         let r = &s[key];
         line(format!(
             "- {name}: {} attempted, {} errors; reads the new text {}, keeps its fonts {}, page outside the box unchanged {}; all three {}",
@@ -1310,6 +1400,26 @@ mod tests {
         let (_, _, text) = retype_word("a 12 bb").unwrap();
         assert_eq!(text, "12 a bb");
         assert!(retype_word("x").is_none());
+    }
+
+    #[test]
+    fn overhang_is_ink_connected_to_the_box_and_near_it() {
+        let blank = Image { w: 40, h: 20, rgba: vec![255; 40 * 20 * 4] };
+        let mut ink = Image { w: 40, h: 20, rgba: blank.rgba.clone() };
+        let mut dot = |x: usize, y: usize| ink.rgba[(y * 40 + x) * 4..(y * 40 + x) * 4 + 3].fill(0);
+        // A stroke from inside the box (x 5..15) to 3 px past its right edge, then on to x 25.
+        for x in 10..26 {
+            dot(x, 10);
+        }
+        // Something changed elsewhere, not touching the box.
+        dot(35, 2);
+        let area = [5, 5, 15, 15];
+        assert_eq!(changed(&blank, &ink, Some(area), true).0, 12);
+        // Within 3 px of the box: x 15, 16, 17.
+        assert_eq!(overhang(&blank, &ink, area, 3.0), 3);
+        assert_eq!(overhang(&blank, &ink, area, 0.0), 0);
+        // The detached change never counts.
+        assert_eq!(overhang(&blank, &ink, area, 30.0), 11);
     }
 
     #[test]
