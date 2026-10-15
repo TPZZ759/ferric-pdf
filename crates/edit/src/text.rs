@@ -1668,6 +1668,10 @@ fn type3_font(
     bold: bool,
     max_glyphs: usize,
 ) -> Result<Type3Fallback, EditError> {
+    // An embedded TrueType subset of the bundled face where one can be built (crate::fallback).
+    if let Some(embedded) = crate::fallback::craft_subset(doc, fonts_res, text, family == crate::added::Family::Times, bold, max_glyphs)? {
+        return Ok(embedded);
+    }
     let (faces, hebrew) = type3_faces(text, family, bold)?;
     // Each unique character once, in order of first appearance.
     let mut chars = Vec::new();

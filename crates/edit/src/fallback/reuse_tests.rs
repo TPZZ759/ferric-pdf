@@ -342,3 +342,54 @@ fn every_way_of_editing_text_embeds_fonts_that_pass_the_pdf_a_checks_and_never_t
         .collect();
     assert_eq!(objects.len(), 1, "one embedded font serves the whole document: {objects:?}");
 }
+
+/// Edits line `line` with no installed font or look-alike (so the bundled faces are the fallback).
+fn edit_bundled(doc: &mut Document, line: usize, text_in: &str) -> Result<Option<String>, crate::EditError> {
+    faces::override_on_this_thread(None);
+    text::replace_line(doc, 0, line, text_in).map(|e| e.substituted)
+}
+
+#[test]
+fn text_the_standard_fonts_lack_uses_an_embedded_subset_of_the_bundled_face_through_the_edit_path() {
+    if pdfcraft_fonts::document_japanese_font().is_none() {
+        eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR)");
+        return;
+    }
+    let mut doc = document(1, 3);
+    let label = edit_bundled(&mut doc, 0, "こんにちは世界 2.3").unwrap().unwrap();
+    assert!(label.ends_with("(bundled)"), "{label}");
+    assert_clean(&doc);
+    let embedded = embedded_of(&doc, 0);
+    assert_eq!(embedded.len(), 1);
+    assert_eq!(embedded[0].0, b"PCEdGlyphs".to_vec());
+    assert!(!fonts_of(&doc, 0).keys().any(|k| k.starts_with(b"PCJp")), "no Type 3 font");
+    // A second edit and one on another line add to the same font; the text reads back.
+    edit_bundled(&mut doc, 1, "世界こんにちは 45").unwrap();
+    assert_eq!(embedded_of(&doc, 0).len(), 1);
+    assert_clean(&doc);
+    let bytes = write_incremental(&doc, &SaveOptions::default()).expect("saves");
+    let doc = Document::open(Arc::new(bytes)).unwrap();
+    let read = read_back(&doc);
+    assert!(read.contains("こんにちは世界 2.3") && read.contains("世界こんにちは 45"), "{read}");
+    // Forced to Type 3 (as before), the font is a Type 3 font again.
+    let mut doc = document(1, 1);
+    {
+        let _type3 = crate::fallback::force_type3_on_this_thread();
+        edit_bundled(&mut doc, 0, "こんにちは").unwrap();
+    }
+    assert!(fonts_of(&doc, 0).keys().any(|k| k.starts_with(b"PCJp")));
+}
+
+#[test]
+fn hebrew_the_page_font_lacks_uses_an_embedded_subset_of_the_bundled_hebrew_face() {
+    if pdfcraft_fonts::document_hebrew_font(false).is_none() {
+        eprintln!("skipped: no craft-fonts Hebrew face (set CRAFT_FONTS_DIR)");
+        return;
+    }
+    let mut doc = document(1, 1);
+    let label = edit_bundled(&mut doc, 0, "שלום עולם").unwrap().unwrap();
+    assert!(label.ends_with("(bundled)"), "{label}");
+    assert_clean(&doc);
+    assert_eq!(embedded_of(&doc, 0).len(), 1);
+    assert_eq!(read_back(&doc), "שלום עולם");
+}

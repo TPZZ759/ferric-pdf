@@ -56,6 +56,34 @@ pub(crate) fn face_for(base_font: &str, original: Option<&Metrics>, bold: bool, 
     }
 }
 
+/// Whether Type 3 outlines are forced (`PDFCRAFT_TYPE3_FALLBACK=1`; in tests also
+/// [`force_type3_on_this_thread`]).
+fn type3_forced() -> bool {
+    #[cfg(test)]
+    if FORCE_TYPE3.with(std::cell::Cell::get) {
+        return true;
+    }
+    std::env::var_os("PDFCRAFT_TYPE3_FALLBACK").is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_TYPE3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Forces the Type 3 fallback on this thread until the guard drops: the tests of that route.
+#[cfg(test)]
+pub(crate) fn force_type3_on_this_thread() -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCE_TYPE3.with(|f| f.set(false));
+        }
+    }
+    FORCE_TYPE3.with(|f| f.set(true));
+    Guard
+}
+
 /// An embedded subset of the design `key` identifies, found in the document.
 struct Candidate {
     embedded: Embedded,
@@ -156,7 +184,7 @@ pub(crate) fn embedded_subset(
     text: &str,
     original: Option<&Metrics>,
 ) -> Result<Option<Type3Fallback>, EditError> {
-    if std::env::var_os("PDFCRAFT_TYPE3_FALLBACK").is_some_and(|v| v == "1") {
+    if type3_forced() {
         return Ok(None);
     }
     let fitter = original.map(|m| Fitter::new(face, &m.advance_samples()));
@@ -294,9 +322,6 @@ fn proportional(ch: char, glyph: &pdfcraft_fonts::GlyphOutline) -> (f64, f64) {
 /// that has Hebrew, each character taken from the first face that has it. `Ok(None)` when a subset
 /// can't be built (no craft-fonts in this build, Hebrew points, a character no face has): the
 /// caller draws Type 3 glyphs and reports what is wrong.
-// Not called yet: `text::type3_font` begins with a call to this (see the report of the M7 embed2
-// work); until then it is exercised by its tests.
-#[allow(dead_code)]
 pub(crate) fn craft_subset(
     doc: &mut Document,
     fonts_res: &mut Dict,
@@ -324,7 +349,7 @@ fn craft_subset_with(
     text: &str,
     max_glyphs: usize,
 ) -> Result<Option<Type3Fallback>, EditError> {
-    if std::env::var_os("PDFCRAFT_TYPE3_FALLBACK").is_some_and(|v| v == "1") || fonts.is_empty() {
+    if type3_forced() || fonts.is_empty() {
         return Ok(None);
     }
     let mut chars: Vec<char> = Vec::new();
