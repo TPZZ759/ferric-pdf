@@ -216,6 +216,7 @@ pub(crate) fn panel(ctx: &egui::Context, view: &mut DocView, doc: &Document, are
                     ui.add_space(4.0);
                     let find_id = egui::Id::new("replace-find-input");
                     let f = ui.add(widgets::line(&mut r.find).id(find_id).hint_text(tl!("Find text")).desired_width(f32::INFINITY));
+                    f.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, tl!("Find text")));
                     if r.focus {
                         f.request_focus();
                         r.focus = false;
@@ -235,6 +236,7 @@ pub(crate) fn panel(ctx: &egui::Context, view: &mut DocView, doc: &Document, are
                             .hint_text(tl!("Replace with"))
                             .desired_width(f32::INFINITY),
                     );
+                    w.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, tl!("Replace with")));
                     if w.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         replace_one = true;
                     }

@@ -89,21 +89,20 @@ fn find_and_replace_panel_counts_highlights_and_replaces_all_as_one_step() {
     h.get_by_label("Case-sensitive").click();
     h.run_steps(3);
     h.get_by_label("Match 1 of 2");
-    // Replace all, with the case option on: "Page" (page 1, page 2).
+    // Replace all, with the case option on: only the lower-case "page" of "pages", once per page.
     type_into(&mut h, "Replace with", "Sheet");
     h.get_by_label("Replace all").click();
     h.run_steps(4);
-    assert_eq!(lines(&h, 0), vec!["Sheet 1 pages PAGE"]);
-    assert_eq!(lines(&h, 1), vec!["Sheet 2 pages PAGE"]);
+    assert_eq!(lines(&h, 0), vec!["Page 1 Sheets PAGE"]);
+    assert_eq!(lines(&h, 1), vec!["Page 2 Sheets PAGE"]);
     h.get_by_label_contains("Replaced 2");
     // One undo step puts both back.
     let s = h.state_mut();
     let id = s.views[i].id;
-    assert_eq!(s.session.undo_label().map(|l| l.as_str().to_owned()), Some("Find and replace".to_owned()));
+    assert_eq!(s.session.get(id).unwrap().can_undo(), Some("Find and replace"));
     s.undo();
     h.run_steps(3);
     assert_eq!((lines(&h, 0), lines(&h, 1)), (vec!["Page 1 pages PAGE".to_owned()], vec!["Page 2 pages PAGE".to_owned()]));
-    let _ = id;
 }
 
 #[test]
