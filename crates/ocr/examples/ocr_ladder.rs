@@ -6,8 +6,8 @@
 //! the time taken in milliseconds, the mean word confidence and the number of low-confidence words.
 //!
 //! `OCR_FLAGS` (comma-separated) changes the options, to measure each step: `noflatten`,
-//! `nobleed`, `nodespeckle`, `nodeskew`, `noupscale`, `noprep` (all of those),
-//! `nosecond`, `accurate`, `auto` (detect the language instead of using the list's).
+//! `nobleed`, `nodespeckle`, `nodeskew`, `noupscale`, `noorient`, `noprep` (all of those),
+//! `nosecond`, `nomixed`, `accurate`, `auto` (detect the language instead of using the list's).
 
 use std::io::Write;
 
@@ -37,7 +37,9 @@ fn main() {
     p.despeckle &= !flag("nodespeckle");
     p.deskew &= !flag("nodeskew");
     p.upscale &= !flag("noupscale");
+    p.orient &= !flag("noorient");
     base.second_opinion = !flag("nosecond");
+    base.mixed_scripts = !flag("nomixed");
     base.accurate = flag("accurate");
     eprintln!("options: {base:?}");
     let mut out = match std::fs::File::create(out) {

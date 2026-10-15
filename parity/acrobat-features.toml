@@ -6696,9 +6696,9 @@ tier = "P2"
 milestone = "M10"
 status = "partial"
 commands = ["ocr.recognize"]
-tools = ["ocr_recognize"]
-evidence = ["crates/ocr/src/lib.rs::detects_the_script_and_reports_confidence", "crates/automation/tests/automation.rs::ocr_tools_make_a_scan_searchable"]
-notes = "Every word carries a confidence; ocr_recognize reports each page's mean confidence and how many words fall below 0.8 (Acrobat's suspects). Missing: a UI to review and correct them."
+tools = ["ocr_recognize", "ocr_suspects"]
+evidence = ["crates/ocr/src/lib.rs::detects_the_script_and_reports_confidence", "crates/automation/tests/automation.rs::ocr_tools_make_a_scan_searchable", "crates/engine/src/tests.rs::recognised_word_confidences_survive_saving_and_reopening", "crates/edit/src/recognized.rs::reads_back_the_confidence_of_each_recognised_word"]
+notes = "Every word carries a confidence, kept in the text layer (marked content /Span << /PCConf c >> around each word), so a saved and reopened document still knows its suspects; ocr_recognize reports each page's mean confidence and how many words fall below 0.8, ocr_suspects lists them (text, box, confidence, worst first). Words edited since count as checked. Missing: a UI to review and correct them."
 
 [[feature]]
 id = "ocr.adaptive-compression"

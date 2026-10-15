@@ -11,7 +11,7 @@ use crate::Word;
 use crate::image::Rgb;
 
 /// The model's input height.
-const HEIGHT: usize = 48;
+pub(crate) const HEIGHT: usize = 48;
 /// The narrowest input: short words are padded to the width the model was trained at.
 const MIN_WIDTH: usize = 320;
 /// The widest line cut out (longer lines are squeezed).
@@ -45,6 +45,16 @@ pub(crate) fn parse_dict(yml: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// A character list given as plain text, one character a line (a trailing newline ends the
+/// list).
+pub(crate) fn parse_list(text: &str) -> Result<Vec<String>, String> {
+    let out: Vec<String> = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
+    if out.is_empty() || out.iter().all(String::is_empty) {
+        return Err("the model's character list is empty".into());
+    }
+    Ok(out)
+}
+
 /// Where a line box is cut from: its centre, the unit axes along (`u`, the reading direction)
 /// and across (`v`, top to bottom) the text, their lengths, and the width it is scaled to.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +83,42 @@ impl Crop {
         };
         let width = ((HEIGHT as f32 * lu / lv).round() as usize).clamp(8, MAX_WIDTH);
         Crop { center: Vec2::from_xy(c.x, c.y), u, v, lu, lv, width }
+    }
+
+    /// The cut for `rect` read as text on a page turned `quarter_turns` quarter turns
+    /// counter-clockwise (so that turning the page that many quarter turns clockwise makes it
+    /// upright): 0 reads left to right, 1 bottom to top, 2 right to left upside down, 3 top to
+    /// bottom.
+    pub fn turned(rect: &RotatedRect, quarter_turns: u8) -> Crop {
+        let want = match quarter_turns % 4 {
+            1 => Vec2::from_xy(0.0, -1.0),
+            2 => Vec2::from_xy(-1.0, 0.0),
+            3 => Vec2::from_xy(0.0, 1.0),
+            _ => Vec2::from_xy(1.0, 0.0),
+        };
+        // Along the box's own side nearest that direction (a crooked line stays one line).
+        let up = rect.up_axis();
+        let right = Vec2::from_xy(-up.y, up.x);
+        let (w, h) = (rect.width().max(1.0), rect.height().max(1.0));
+        let sides = [(right, w, h), (Vec2::from_xy(-right.x, -right.y), w, h), (up, h, w), (Vec2::from_xy(-up.x, -up.y), h, w)];
+        let dot = |a: Vec2| a.x * want.x + a.y * want.y;
+        let (u, lu, lv) = sides.into_iter().fold(sides[0], |best, s| if dot(s.0) > dot(best.0) { s } else { best });
+        // Down the letters: a quarter turn clockwise from the reading direction (y down).
+        let v = Vec2::from_xy(-u.y, u.x);
+        let c = rect.center();
+        let width = ((HEIGHT as f32 * lu / lv).round() as usize).clamp(8, MAX_WIDTH);
+        Crop { center: Vec2::from_xy(c.x, c.y), u, v, lu, lv, width }
+    }
+
+    /// The middle of the cut, at most `heights` times as long as it is high.
+    pub fn middle(&self, heights: f32) -> Crop {
+        let keep = (heights * self.lv / self.lu.max(1.0)).min(1.0);
+        if keep >= 1.0 || !keep.is_finite() { *self } else { self.sub(0.5 - keep / 2.0, 0.5 + keep / 2.0) }
+    }
+
+    /// Whether the cut is at least as long along its reading direction as it is high.
+    pub fn along_text(&self) -> bool {
+        self.lu >= self.lv
     }
 
     /// The part of the cut from `fu0` to `fu1` (fractions along it), as a cut of its own.
@@ -210,17 +256,42 @@ pub(crate) fn confidence(glyphs: &[Glyph]) -> f32 {
     if shown.is_empty() { 0.0 } else { shown.iter().sum::<f32>() / shown.len() as f32 }
 }
 
+/// Which way a word reads: right to left (it has Hebrew or Arabic letters), left to right (other
+/// letters), or neither (digits and punctuation, which take the direction around them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dir {
+    Rtl,
+    Ltr,
+    Neutral,
+}
+
 /// Group glyphs into words (split at spaces), each placed along the cut by where its glyphs were
-/// read. A right-to-left line's words come out in reading order, each in logical order.
-pub(crate) fn words(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> Vec<Word> {
-    let mut out = Vec::new();
-    let mut flush = |group: &mut Vec<&Glyph>| {
+/// read, in reading order. Glyphs are in order along the cut (left to right in the image), as
+/// every model reads. A line reads right to left when most of its letters are Hebrew or Arabic
+/// (or, with no letters at all, when `rtl` says so); within it, runs of left-to-right words keep
+/// their order, and in a left-to-right line runs of right-to-left words are turned around.
+/// Right-to-left words (and digits among them) are turned into logical order. Also returns
+/// whether the line reads right to left.
+pub(crate) fn words_dir(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> (Vec<Word>, bool) {
+    // Words in visual order: text as read, box, confidence, direction.
+    let mut raw: Vec<(String, [f32; 4], f32, Dir)> = Vec::new();
+    let (mut r_letters, mut l_letters) = (0usize, 0usize);
+    let mut flush = |group: &mut Vec<&Glyph>, raw: &mut Vec<(String, [f32; 4], f32, Dir)>| {
         if let (Some(first), Some(last)) = (group.first(), group.last()) {
             let text: String = group.iter().map(|g| g.text.as_str()).collect();
-            let text = if rtl { visual_to_logical(&text) } else { text };
             let confidence = group.iter().map(|g| g.prob).sum::<f32>() / group.len().max(1) as f32;
+            let r = text.chars().filter(|c| crate::is_rtl(*c) && c.is_alphabetic()).count();
+            let l = text.chars().filter(|c| c.is_alphabetic() && !crate::is_rtl(*c)).count();
+            (r_letters, l_letters) = (r_letters + r, l_letters + l);
+            let dir = if r > 0 && r >= l {
+                Dir::Rtl
+            } else if l > 0 {
+                Dir::Ltr
+            } else {
+                Dir::Neutral
+            };
             if !text.trim().is_empty() {
-                out.push(Word { text, rect: crop.span(first.fu0, last.fu1.max(first.fu0)), confidence });
+                raw.push((text, crop.span(first.fu0, last.fu1.max(first.fu0)), confidence, dir));
             }
         }
         group.clear();
@@ -228,16 +299,58 @@ pub(crate) fn words(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> Vec<Word> {
     let mut group: Vec<&Glyph> = Vec::new();
     for g in glyphs {
         if g.is_space() {
-            flush(&mut group);
+            flush(&mut group, &mut raw);
         } else {
             group.push(g);
         }
     }
-    flush(&mut group);
-    if rtl {
-        out.reverse();
+    flush(&mut group, &mut raw);
+    let base_rtl = if r_letters == 0 && l_letters == 0 { rtl } else { r_letters > l_letters };
+    let base = if base_rtl { Dir::Rtl } else { Dir::Ltr };
+    // Neutral words take the direction of the words either side when they agree, else the line's.
+    let strong: Vec<Dir> = raw.iter().map(|w| w.3).collect();
+    let resolved: Vec<Dir> = (0..raw.len())
+        .map(|i| match strong.get(i) {
+            Some(Dir::Neutral) | None => {
+                let before = strong.get(..i).unwrap_or(&[]).iter().rev().find(|d| **d != Dir::Neutral);
+                let after = strong.get(i + 1..).unwrap_or(&[]).iter().find(|d| **d != Dir::Neutral);
+                match (before, after) {
+                    (Some(a), Some(b)) if a == b => *a,
+                    _ => base,
+                }
+            }
+            Some(d) => *d,
+        })
+        .collect();
+    // Runs of one direction, in visual order.
+    let mut runs: Vec<(Dir, Vec<Word>)> = Vec::new();
+    for ((text, rect, confidence, _), dir) in raw.into_iter().zip(resolved) {
+        let text = if dir == Dir::Rtl { visual_to_logical(&text) } else { text };
+        let word = Word { text, rect, confidence };
+        match runs.last_mut() {
+            Some((d, run)) if *d == dir => run.push(word),
+            _ => runs.push((dir, vec![word])),
+        }
     }
-    out
+    if base_rtl {
+        runs.reverse();
+    }
+    let out = runs
+        .into_iter()
+        .flat_map(|(dir, mut run)| {
+            if dir == Dir::Rtl {
+                run.reverse();
+            }
+            run
+        })
+        .collect();
+    (out, base_rtl)
+}
+
+/// [`words_dir`] without the direction.
+#[cfg(test)]
+pub(crate) fn words(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> Vec<Word> {
+    words_dir(glyphs, crop, rtl).0
 }
 
 /// What one model read in one line.
@@ -265,19 +378,20 @@ fn column_ink(cols: &[f32], paper: f32) -> Vec<f32> {
 /// second look.
 const UNREAD: f32 = 0.3;
 
-/// The parts of a line (fractions along its cut) worth a second look by the main model: ink
-/// where nothing was read (more than about a digit's width of it: digits or Latin words a
-/// script's model skipped), and words in which Latin letters or digits were read. Each part has
-/// a little margin, and parts that touch are joined.
-pub(crate) fn second_look(line: &LineRead) -> Vec<(f32, f32)> {
+/// Ink in a line (fractions along its cut, with a little margin) where nothing was read: more
+/// than about a digit's width of it (digits or Latin words a script's model skipped, words in a
+/// script the model doesn't read).
+pub(crate) fn unread_ink(line: &LineRead) -> Vec<(f32, f32)> {
+    merge(unread_px(line), line.ink.len())
+}
+
+/// [`unread_ink`] in pixels of the cut.
+fn unread_px(line: &LineRead) -> Vec<(f32, f32)> {
     let width = line.ink.len();
-    if width == 0 {
-        return Vec::new();
-    }
-    let w = width as f32;
     let h = HEIGHT as f32;
     // A glyph is read at one time step (8 pixels) somewhere within its character.
     let margin = 0.3 * h;
+    let w = width as f32;
     let shown: Vec<(f32, f32)> = line.glyphs.iter().filter(|g| !g.is_space()).map(|g| (g.fu0 * w - margin, g.fu1 * w + margin)).collect();
     let unread = |x: usize| line.ink.get(x).is_some_and(|d| *d > 0.5) && !shown.iter().any(|(a, b)| (*a..=*b).contains(&(x as f32 + 0.5)));
     let mut spans: Vec<(f32, f32)> = Vec::new();
@@ -300,12 +414,17 @@ pub(crate) fn second_look(line: &LineRead) -> Vec<(f32, f32)> {
             spans.push((start.unwrap_or(0) as f32, last as f32 + 1.0));
         }
     }
-    for r in runs(&line.glyphs) {
-        if r.text.chars().any(|c| c.is_ascii_alphanumeric()) {
-            spans.push((r.fu0 * w, r.fu1 * w));
-        }
+    spans
+}
+
+/// Spans in pixels of a cut `width` wide as fractions of it, each with a little margin, joined
+/// where they touch.
+fn merge(spans: Vec<(f32, f32)>, width: usize) -> Vec<(f32, f32)> {
+    if width == 0 {
+        return Vec::new();
     }
-    let pad = 0.25 * h;
+    let w = width as f32;
+    let pad = 0.25 * HEIGHT as f32;
     let mut spans: Vec<(f32, f32)> = spans.into_iter().map(|(a, b)| (((a - pad) / w).clamp(0.0, 1.0), ((b + pad) / w).clamp(0.0, 1.0))).collect();
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<(f32, f32)> = Vec::new();
@@ -316,6 +435,24 @@ pub(crate) fn second_look(line: &LineRead) -> Vec<(f32, f32)> {
         }
     }
     out
+}
+
+/// The parts of a line (fractions along its cut) worth a second look by the main model: ink
+/// where nothing was read ([`unread_ink`]), and words in which Latin letters or digits were read.
+/// Each part has a little margin, and parts that touch are joined.
+pub(crate) fn second_look(line: &LineRead) -> Vec<(f32, f32)> {
+    let width = line.ink.len();
+    if width == 0 {
+        return Vec::new();
+    }
+    let w = width as f32;
+    let mut spans = unread_px(line);
+    for r in runs(&line.glyphs) {
+        if r.text.chars().any(|c| c.is_ascii_alphanumeric()) {
+            spans.push((r.fu0 * w, r.fu1 * w));
+        }
+    }
+    merge(spans, width)
 }
 
 /// A part of a line read on its own: its span (fractions of the line's cut) and the reading of
@@ -472,15 +609,94 @@ pub(crate) fn kept(line: &LineRead) -> bool {
 pub(crate) struct Recognizer {
     model: rten::Model,
     dict: Vec<String>,
+    /// Reads single words, in logical order ([`Recognizer::word_by_word`]).
+    words: bool,
+}
+
+/// A gap in a line wider than this (pixels of the cut, which is [`HEIGHT`] high) separates words.
+const WORD_GAP: usize = 10;
+/// Most words read in one line by a word-by-word model.
+const MAX_WORDS: usize = 256;
+
+/// The words of a line, from its ink profile: runs of inked columns between gaps wider than
+/// [`WORD_GAP`], with a little paper either side (pixels of the cut).
+fn word_spans(ink: &[f32]) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let (mut start, mut last) = (None::<usize>, 0usize);
+    for (x, d) in ink.iter().enumerate() {
+        if *d <= 0.3 {
+            continue;
+        }
+        if let Some(s) = start
+            && x - last > WORD_GAP
+        {
+            spans.push((s, last));
+            start = None;
+        }
+        start.get_or_insert(x);
+        last = x;
+    }
+    if let Some(s) = start {
+        spans.push((s, last));
+    }
+    spans.into_iter().take(MAX_WORDS).map(|(a, b)| (a.saturating_sub(4), (b + 5).min(ink.len()))).collect()
 }
 
 impl Recognizer {
     pub fn new(model: rten::Model, dict: Vec<String>) -> Recognizer {
-        Recognizer { model, dict }
+        Recognizer { model, dict, words: false }
+    }
+
+    /// The model reads one word at a time and gives it in logical order (the Hebrew pack): each
+    /// line is cut into words at the gaps in its ink, each word read on its own, and its letters
+    /// spread over the word in visual order, as the other models give them.
+    pub fn word_by_word(mut self) -> Recognizer {
+        self.words = true;
+        self
     }
 
     /// Read each cut of `img`.
     pub fn read(&self, img: &Rgb, crops: &[Crop]) -> Result<Vec<LineRead>, String> {
+        let lines = self.read_cuts(img, crops)?;
+        if !self.words {
+            return Ok(lines);
+        }
+        // Each line's words, as cuts of their own.
+        let mut words: Vec<(usize, (f32, f32))> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let w = l.ink.len().max(1) as f32;
+            words.extend(word_spans(&l.ink).into_iter().map(|(a, b)| (i, (a as f32 / w, b as f32 / w))));
+        }
+        let cuts: Vec<Crop> = words.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
+        let reads = self.read_cuts(img, &cuts)?;
+        let mut out: Vec<LineRead> = lines.into_iter().map(|l| LineRead { glyphs: Vec::new(), confidence: 0.0, ink: l.ink }).collect();
+        for ((i, (a, b)), read) in words.into_iter().zip(reads) {
+            let shown: Vec<&Glyph> = read.glyphs.iter().filter(|g| !g.is_space()).collect();
+            if shown.is_empty() {
+                continue;
+            }
+            let text: String = shown.iter().map(|g| g.text.as_str()).collect();
+            let prob = shown.iter().map(|g| g.prob).sum::<f32>() / shown.len() as f32;
+            // Logical order to visual (the same turn takes either to the other).
+            let visual: Vec<char> = visual_to_logical(&text).chars().collect();
+            let Some(line) = out.get_mut(i) else { continue };
+            if !line.glyphs.is_empty() {
+                line.glyphs.push(Glyph { text: " ".into(), fu0: a, fu1: a, prob: 1.0 });
+            }
+            let step = (b - a) / visual.len().max(1) as f32;
+            for (k, c) in visual.iter().enumerate() {
+                let fu0 = a + k as f32 * step;
+                line.glyphs.push(Glyph { text: c.to_string(), fu0, fu1: fu0 + step, prob });
+            }
+        }
+        for l in &mut out {
+            l.confidence = confidence(&l.glyphs);
+        }
+        Ok(out)
+    }
+
+    /// Read each cut of `img` as a whole.
+    fn read_cuts(&self, img: &Rgb, crops: &[Crop]) -> Result<Vec<LineRead>, String> {
         let mut order: Vec<usize> = (0..crops.len()).collect();
         order.sort_by_key(|&i| crops.get(i).map_or(0, |c| c.width));
         let mut out: Vec<LineRead> = vec![LineRead::default(); crops.len()];
@@ -554,6 +770,21 @@ mod tests {
     use rten_imageproc::PointF;
 
     #[test]
+    fn plain_character_lists_and_word_gaps() {
+        assert_eq!(parse_list("א\nב\n'\n").unwrap(), ["א", "ב", "'"]);
+        assert_eq!(parse_list("a\r\nb").unwrap(), ["a", "b"]);
+        assert!(parse_list("").is_err() && parse_list("\n\n").is_err());
+        // Ink: a word of 20 columns, a gap of 15, a word of 6 with a 3-column gap inside.
+        let mut ink = vec![0.0f32; 60];
+        ink[5..25].iter_mut().for_each(|d| *d = 1.0);
+        ink[40..43].iter_mut().for_each(|d| *d = 1.0);
+        ink[46..49].iter_mut().for_each(|d| *d = 1.0);
+        assert_eq!(word_spans(&ink), [(1, 29), (36, 53)]);
+        assert!(word_spans(&[0.0; 10]).is_empty());
+        assert_eq!(word_spans(&[1.0; 3]), [(0, 3)]);
+    }
+
+    #[test]
     fn parses_plain_and_quoted_items_up_to_the_end_of_the_list() {
         let yml = "PostProcess:\n  name: CTCLabelDecode\n  character_dict:\n  - '!'\n  - ''''\n  - a\n  - é\n  - \\\n  - '0'\nOther: 1\n";
         assert_eq!(parse_dict(yml).unwrap(), ["!", "'", "a", "é", "\\", "0"]);
@@ -620,9 +851,12 @@ mod tests {
         let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
         assert!(near(w[0].rect, [0.0, 0.0, 24.0, 48.0]), "{:?}", w[0].rect);
         assert!(near(w[1].rect, [80.0, 0.0, 104.0, 48.0]), "{:?}", w[1].rect);
-        // Right to left: the rightmost word comes first.
-        let w = words(&g, &crop, true);
-        assert_eq!(w[0].text, "yo");
+        // Latin words read left to right whatever the hint; a line of digits only follows it.
+        assert_eq!(words(&g, &crop, true)[0].text, "Hi");
+        let digits = [r("1", 0), r(" ", 5), r("2", 10)];
+        let d = glyphs(&digits, crop.width, 60, 480);
+        assert_eq!(words(&d, &crop, true).iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["2", "1"]);
+        assert_eq!(words(&d, &crop, false)[0].text, "1");
     }
 
     /// Glyphs at pixel positions (x, as a fraction of `width`) along a cut.
@@ -729,6 +963,36 @@ mod tests {
         let digits = join_parts(&[((0.0, 1.0), read(line(&[("4", 0.0, 0.99), ("5", 10.0, 0.99)], 600.0), Vec::new()))]);
         assert!(matches!(settle(&empty, &digits), Settled::Main(l) if text(&l) == "45"));
         assert_eq!(settle(&empty, &join_parts(&[])), Settled::Script(empty.clone()));
+    }
+
+    #[test]
+    fn a_turned_cut_reads_along_the_turned_direction() {
+        // A tall box: a line on a page turned a quarter turn.
+        let r = upright(100.0, 100.0, 20.0, 200.0);
+        let up = Crop::turned(&r, 1);
+        assert!(up.along_text() && up.width == 480, "{up:?}");
+        // Bottom to top: the cut starts at the bottom.
+        let (x0, y0) = up.point(0.0, 0.5);
+        assert!((x0 - 100.0).abs() < 1e-3 && (y0 - 200.0).abs() < 1e-3, "{x0} {y0}");
+        let down = Crop::turned(&r, 3);
+        assert!((down.point(0.0, 0.5).1 - 0.0).abs() < 1e-3);
+        // Its middle, at most four heights of it.
+        let mid = up.middle(4.0);
+        assert!((mid.point(0.0, 0.5).1 - 140.0).abs() < 1e-3 && mid.width == 192, "{mid:?}");
+        assert_eq!(up.middle(20.0), up);
+        // Read across the line it is shorter than high.
+        assert!(!Crop::turned(&r, 0).along_text());
+        // A crooked line is cut along its own slope, either way round.
+        let (sn, cs) = 8f32.to_radians().sin_cos();
+        let crooked = RotatedRect::new(PointF::from_yx(50.0, 100.0), Vec2::from_xy(sn, -cs), 200.0, 20.0);
+        for k in [0, 2] {
+            let c = Crop::turned(&crooked, k);
+            let (x0, y0) = c.point(0.0, 0.5);
+            let (x1, y1) = c.point(1.0, 0.5);
+            assert!(c.along_text() && ((y1 - y0) / (x1 - x0) - 8f32.to_radians().tan()).abs() < 1e-3, "{k}: {c:?}");
+        }
+        let flipped = Crop::turned(&upright(100.0, 50.0, 200.0, 20.0), 2);
+        assert_eq!(flipped.point(0.0, 0.0), (200.0, 60.0));
     }
 
     #[test]

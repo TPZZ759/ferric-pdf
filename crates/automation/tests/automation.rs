@@ -3942,6 +3942,19 @@ fn ocr_tools_make_a_scan_searchable() {
     assert!(confidence > 0.8 && confidence <= 1.0, "{r}");
     assert!(r["pages"][0]["low_confidence_words"].as_u64().is_some(), "{r}");
     assert_eq!(r["pages"][0]["language"], "en", "{r}");
+    // The words recognition was unsure of, from the confidences the text layer keeps.
+    let suspects = ok(&mut a, "ocr_suspects", json!({ "doc": scan, "page": 1, "below": 1 }));
+    let list = suspects["suspects"].as_array().unwrap();
+    assert_eq!(suspects["count"].as_u64(), Some(list.len() as u64), "{suspects}");
+    assert!(list.len() <= r["words"].as_u64().unwrap() as usize, "{suspects}");
+    for w in list {
+        let c = w["confidence"].as_f64().unwrap();
+        assert!((0.0..1.0).contains(&c) && w["text"].is_string() && w["rect"].as_array().map(Vec::len) == Some(4), "{w}");
+    }
+    let low = ok(&mut a, "ocr_suspects", json!({ "doc": scan, "page": 1 }));
+    assert_eq!(low["count"], r["pages"][0]["low_confidence_words"], "{low} {r}");
+    assert!(matches!(a.call("ocr_suspects", &json!({ "doc": scan, "page": 9 })), Err(ToolError::InvalidArgs(_))));
+    assert!(matches!(a.call("ocr_suspects", &json!({ "doc": scan, "page": 1, "below": 2 })), Err(ToolError::InvalidArgs(_))));
     let again = ok(&mut a, "ocr_recognize", json!({ "doc": scan, "pages": [1] }));
     assert!(again["pages"][0]["skipped"].is_string(), "{again}");
     assert!(matches!(a.call("ocr_recognize", &json!({ "doc": scan, "language": "xx" })), Err(ToolError::InvalidArgs(_))));

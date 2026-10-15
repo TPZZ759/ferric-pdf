@@ -10,12 +10,14 @@
 //!
 //! One recognition model reads Chinese, Japanese and the Latin alphabet with its accents (French,
 //! German, Polish, Czech, Turkish, …); optional script packs read Korean, Cyrillic, Arabic,
-//! Devanagari, Thai, Tamil, Telugu and Greek ([`Script`]).
+//! Devanagari, Thai, Tamil, Telugu, Greek and Hebrew ([`Script`]).
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod det;
 mod image;
+mod mixed;
+mod order;
 mod prep;
 mod rec;
 
@@ -56,10 +58,12 @@ pub enum Script {
     Tamil,
     Telugu,
     Greek,
+    /// Hebrew (and Latin words in Hebrew text); read word by word.
+    Hebrew,
 }
 
 impl Script {
-    pub const ALL: [Script; 10] = [
+    pub const ALL: [Script; 11] = [
         Script::Main,
         Script::Korean,
         Script::Cyrillic,
@@ -70,9 +74,11 @@ impl Script {
         Script::Tamil,
         Script::Telugu,
         Script::Greek,
+        Script::Hebrew,
     ];
 
-    /// The model's file name without extension: `<stem>.onnx` and its `<stem>.yml`.
+    /// The model's file name without extension: `<stem>.onnx` and its character list,
+    /// `<stem>.yml` (PaddleOCR's `inference.yml`) or `<stem>.txt` (one character a line).
     pub fn stem(self) -> &'static str {
         match self {
             Script::Main => "ppocr-rec",
@@ -85,12 +91,19 @@ impl Script {
             Script::Tamil => "ppocr-rec-tamil",
             Script::Telugu => "ppocr-rec-telugu",
             Script::Greek => "ppocr-rec-greek",
+            Script::Hebrew => "ppocr-rec-hebrew",
         }
     }
 
     /// Whether lines are read right to left.
     pub fn rtl(self) -> bool {
-        self == Script::Arabic
+        matches!(self, Script::Arabic | Script::Hebrew)
+    }
+
+    /// Whether the model reads single words (cut out of a line at the gaps between them) rather
+    /// than whole lines, and gives each in logical order.
+    fn word_by_word(self) -> bool {
+        self == Script::Hebrew
     }
 }
 
@@ -122,6 +135,7 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("gl", "Galician"),
     ("de", "German"),
     ("el", "Greek"),
+    ("he", "Hebrew"),
     ("hi", "Hindi"),
     ("hu", "Hungarian"),
     ("is", "Icelandic"),
@@ -182,6 +196,7 @@ pub fn script(language: &str) -> Option<Script> {
         "ta" => Script::Tamil,
         "te" => Script::Telugu,
         "el" => Script::Greek,
+        "he" => Script::Hebrew,
         l if LANGUAGES.iter().any(|x| x.0 == l) => Script::Main,
         _ => return None,
     })
@@ -239,8 +254,8 @@ impl Models {
     /// The recognition model and character list for `script`, if installed.
     pub fn recognizer(&self, script: Script) -> Option<(PathBuf, PathBuf)> {
         let onnx = self.dir.join(format!("{}.onnx", script.stem()));
-        let yml = self.dir.join(format!("{}.yml", script.stem()));
-        (onnx.is_file() && yml.is_file()).then_some((onnx, yml))
+        let list = ["yml", "txt"].iter().map(|e| self.dir.join(format!("{}.{e}", script.stem()))).find(|p| p.is_file())?;
+        onnx.is_file().then_some((onnx, list))
     }
 
     /// The accurate setting's models that are installed: detection, and recognition with its
@@ -336,41 +351,12 @@ fn skew(lines: &[Line]) -> f32 {
     slopes.get(slopes.len() / 2).copied().unwrap_or(0.0).clamp(-0.2, 0.2)
 }
 
-/// Put lines in reading order: top to bottom, and lines side by side on the page (at the same
-/// height, within half a line) left to right, or right to left. Positions are measured along and
-/// across the page's text direction ([`skew`]), so a crooked scan reads in the same order.
+/// Put lines in reading order ([`order`]), measured along and across the page's text direction
+/// ([`skew`]), so a crooked scan reads in the same order.
 fn reading_order(mut lines: Vec<Line>, rtl: bool) -> Vec<Line> {
     lines.retain(|l| !l.words.is_empty());
     let slope = skew(&lines);
-    let norm = (1.0 + slope * slope).sqrt();
-    /// A line's centre along the lines and down the page, and its height, deskewed.
-    struct Place {
-        along: f32,
-        down: f32,
-        height: f32,
-    }
-    let place = |l: &Line| {
-        let b = l.bounds();
-        let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-        let height = l.words.iter().map(|w| w.rect[3] - w.rect[1]).fold(0f32, f32::max) / norm;
-        Place { along: (cx + cy * slope) / norm, down: (cy - cx * slope) / norm, height }
-    };
-    let mut placed: Vec<(Place, Line)> = lines.into_iter().map(|l| (place(&l), l)).collect();
-    placed.sort_by(|a, b| a.0.down.total_cmp(&b.0.down));
-    let mut rows: Vec<Vec<(Place, Line)>> = Vec::new();
-    for item in placed {
-        let joins = rows.last().and_then(|row| row.first()).is_some_and(|(f, _)| (item.0.down - f.down).abs() <= 0.5 * f.height.min(item.0.height));
-        match rows.last_mut() {
-            Some(row) if joins => row.push(item),
-            _ => rows.push(vec![item]),
-        }
-    }
-    rows.into_iter()
-        .flat_map(|mut row| {
-            row.sort_by(|a, b| if rtl { b.0.along.total_cmp(&a.0.along) } else { a.0.along.total_cmp(&b.0.along) });
-            row.into_iter().map(|(_, l)| l)
-        })
-        .collect()
+    order::reading_order(lines, slope, rtl)
 }
 
 /// How a scan is cleaned up before it is read. Each step looks at the page first and leaves it
@@ -387,17 +373,20 @@ pub struct Preprocess {
     pub deskew: bool,
     /// Look for lines in small print at twice the size.
     pub upscale: bool,
+    /// Tell a page turned a quarter turn, a half turn or three quarters from its lines, and read
+    /// it the right way up.
+    pub orient: bool,
 }
 
 impl Default for Preprocess {
     fn default() -> Self {
-        Preprocess { flatten: true, remove_bleed: true, despeckle: true, deskew: true, upscale: true }
+        Preprocess { flatten: true, remove_bleed: true, despeckle: true, deskew: true, upscale: true, orient: true }
     }
 }
 
 impl Preprocess {
     /// Every step off: the page is read exactly as given.
-    pub const NONE: Preprocess = Preprocess { flatten: false, remove_bleed: false, despeckle: false, deskew: false, upscale: false };
+    pub const NONE: Preprocess = Preprocess { flatten: false, remove_bleed: false, despeckle: false, deskew: false, upscale: false, orient: false };
 }
 
 /// How recognition reads a page.
@@ -412,11 +401,15 @@ pub struct Options {
     /// Read with the larger, slower models ([`Models::accurate`]); an error when they aren't
     /// installed.
     pub accurate: bool,
+    /// Let the other installed models re-read the parts of lines the page's model is unsure of or
+    /// reads in a script it doesn't own (a Korean or Arabic word in an English line, a Polish line
+    /// on a Greek page), and keep the reading by the model that owns the script.
+    pub mixed_scripts: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { language: "en".into(), preprocess: Preprocess::default(), second_opinion: true, accurate: false }
+        Options { language: "en".into(), preprocess: Preprocess::default(), second_opinion: true, accurate: false, mixed_scripts: true }
     }
 }
 
@@ -435,6 +428,9 @@ pub struct Page {
     pub script: Option<Script>,
     /// How crooked the page was, in degrees (lines running down to the right are positive).
     pub skew: f32,
+    /// How many quarter turns clockwise the image had to be turned to read it upright (0 to 3).
+    /// Word boxes are in the image as given; [`PlacedWord::place_turned`] places them.
+    pub orientation: u8,
 }
 
 impl Page {
@@ -474,9 +470,12 @@ fn load_model(p: &Path) -> Result<rten::Model, OcrError> {
     rten::Model::load_file(p).map_err(|e| OcrError::Load(p.display().to_string(), e.to_string()))
 }
 
-fn load_recognizer(onnx: &Path, yml: &Path) -> Result<rec::Recognizer, OcrError> {
-    let text = std::fs::read_to_string(yml).map_err(|e| OcrError::Load(yml.display().to_string(), e.to_string()))?;
-    let dict = rec::parse_dict(&text).map_err(|e| OcrError::Load(yml.display().to_string(), e))?;
+/// A recognition model and its character list: PaddleOCR's `inference.yml`, or a `.txt` list of
+/// one character a line.
+fn load_recognizer(onnx: &Path, list: &Path) -> Result<rec::Recognizer, OcrError> {
+    let text = std::fs::read_to_string(list).map_err(|e| OcrError::Load(list.display().to_string(), e.to_string()))?;
+    let dict = if list.extension().is_some_and(|e| e == "txt") { rec::parse_list(&text) } else { rec::parse_dict(&text) };
+    let dict = dict.map_err(|e| OcrError::Load(list.display().to_string(), e))?;
     Ok(rec::Recognizer::new(load_model(onnx)?, dict))
 }
 
@@ -489,11 +488,17 @@ fn median_height(boxes: &[rten_imageproc::RotatedRect]) -> f32 {
 
 /// Lines whose boxes are shorter than this (pixels) are looked for again at twice the size.
 const SMALL_PRINT: f32 = 16.0;
+/// A part of a line: the line's number and the part's span (fractions along its cut).
+type Part = (usize, (f32, f32));
+
+/// Doubtful parts of lines every other model reads before the rest are read only by those that
+/// won some ([`Ocr::mix`]).
+const MIX_SAMPLE: usize = 4;
 /// Lines [`AUTO`] reads with every model to tell which script a page is in.
 const AUTO_SAMPLE: usize = 10;
 /// The script packs [`AUTO`] tries, in order: on a tie the earlier wins, so Russian, Ukrainian
 /// and Belarusian come before the other Cyrillic alphabets.
-const AUTO_ORDER: [Script; 9] = [
+const AUTO_ORDER: [Script; 10] = [
     Script::EastSlavic,
     Script::Cyrillic,
     Script::Korean,
@@ -503,6 +508,7 @@ const AUTO_ORDER: [Script; 9] = [
     Script::Tamil,
     Script::Telugu,
     Script::Greek,
+    Script::Hebrew,
 ];
 
 impl Ocr {
@@ -531,7 +537,11 @@ impl Ocr {
         }
         let name = LANGUAGES.iter().find(|(c, _)| self::script(c) == Some(script)).map_or("this language", |l| l.1);
         let (onnx, yml) = self.models.recognizer(script).ok_or_else(|| OcrError::NoLanguageModel(name.to_string()))?;
-        let r = Arc::new(load_recognizer(&onnx, &yml)?);
+        let mut r = load_recognizer(&onnx, &yml)?;
+        if script.word_by_word() {
+            r = r.word_by_word();
+        }
+        let r = Arc::new(r);
         packs.insert(script, r.clone());
         Ok(r)
     }
@@ -571,7 +581,25 @@ impl Ocr {
         let accurate = if options.accurate { Some(self.accurate()?) } else { None };
         let detector = accurate.as_ref().and_then(|a| a.detector.as_ref()).unwrap_or(&self.detector);
         let main = accurate.as_ref().and_then(|a| a.main.clone()).unwrap_or_else(|| self.main.clone());
-        let original = image::Rgb::new(pixels, width, height).ok_or(OcrError::EmptyImage)?;
+        let given = image::Rgb::new(pixels, width, height).ok_or(OcrError::EmptyImage)?;
+        let orientation = if options.preprocess.orient {
+            let reader = match chosen {
+                Some(s) if s != Script::Main => self.recognizer(s)?,
+                _ => main.clone(),
+            };
+            let others = || -> Result<Vec<Arc<rec::Recognizer>>, OcrError> {
+                if chosen.is_some() {
+                    return Ok(Vec::new());
+                }
+                AUTO_ORDER.into_iter().filter(|s| self.models.recognizer(*s).is_some()).map(|s| self.recognizer(s)).collect()
+            };
+            orientation(&given, detector, &reader, others)?
+        } else {
+            0
+        };
+        let turned = if orientation == 0 { None } else { given.turned(orientation, prep::MAX_PIXELS) };
+        let orientation = if turned.is_some() { orientation } else { 0 };
+        let original = turned.unwrap_or(given);
         let (img, rotation, skew) = cleaned(&original, &options.preprocess);
         let img = img.as_ref().unwrap_or(&original);
         let mut boxes = detector.detect(img, 1.0).map_err(OcrError::Recognize)?;
@@ -610,30 +638,159 @@ impl Ocr {
                 }
             }
         }
-        let lines = reads
-            .iter()
-            .zip(&crops)
-            .filter_map(|(r, crop)| {
-                let (line, rtl) = match r {
-                    rec::Settled::Script(l) => (l, script.rtl()),
-                    rec::Settled::Main(l) => (l, false),
-                };
-                rec::kept(line).then(|| Line { words: rec::words(&line.glyphs, crop, rtl) })
+        let mut reads: Vec<rec::LineRead> = reads
+            .into_iter()
+            .map(|r| match r {
+                rec::Settled::Script(l) | rec::Settled::Main(l) => l,
             })
             .collect();
+        if options.mixed_scripts {
+            self.mix(img, &crops, &mut reads, script, &main, auto)?;
+        }
+        let (mut rtl_lines, mut ltr_lines) = (0usize, 0usize);
+        let lines: Vec<Line> = reads
+            .iter()
+            .zip(&crops)
+            .filter(|(line, _)| rec::kept(line))
+            .map(|(line, crop)| {
+                let (words, rtl) = rec::words_dir(&line.glyphs, crop, script.rtl());
+                if rtl {
+                    rtl_lines += 1;
+                } else {
+                    ltr_lines += 1;
+                }
+                Line { words }
+            })
+            .collect();
+        let rtl = if rtl_lines == ltr_lines { script.rtl() } else { rtl_lines > ltr_lines };
         // Ordered on the straightened page, then placed back on the original.
-        let mut lines = reading_order(lines, script.rtl());
+        let mut lines = reading_order(lines, rtl);
         if let Some(rot) = rotation {
             for w in lines.iter_mut().flat_map(|l| &mut l.words) {
                 w.rect = rot.source_rect(w.rect);
             }
         }
-        Ok(Page { lines, script: Some(script), skew })
+        // Back onto the image as given.
+        if orientation != 0 {
+            let (tw, th) = (original.width() as f32, original.height() as f32);
+            for w in lines.iter_mut().flat_map(|l| &mut l.words) {
+                w.rect = unturn(w.rect, orientation, tw, th);
+            }
+        }
+        Ok(Page { lines, script: Some(script), skew, orientation })
     }
 
-    /// The script of a page, from a sample of its lines read with the main model and every
-    /// installed script pack: the reading with the highest mean confidence wins. A pack that reads
-    /// the lines mostly as Latin letters stands down (the main model reads Latin best).
+    /// The models installed: the main one and the script packs.
+    fn installed(&self) -> Vec<Script> {
+        Script::ALL.into_iter().filter(|s| *s == Script::Main || self.models.recognizer(*s).is_some()).collect()
+    }
+
+    /// Re-read the doubtful parts of `lines` (read by `model`) with the other installed models and
+    /// keep, part by part, the reading by the model that owns its script ([`mixed`]). When there are
+    /// many parts, every model reads a sample of the widest first, and only the models that won
+    /// any of them read the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn mix(
+        &self,
+        img: &image::Rgb,
+        crops: &[rec::Crop],
+        lines: &mut [rec::LineRead],
+        model: Script,
+        main: &Arc<rec::Recognizer>,
+        eager: bool,
+    ) -> Result<(), OcrError> {
+        let installed = self.installed();
+        let mut parts: Vec<(usize, (f32, f32))> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let unread = rec::unread_ink(l);
+            parts.extend(mixed::suspects(l, &unread, model, &installed, eager).into_iter().map(|span| (i, span)));
+        }
+        let others: Vec<Script> = installed.iter().copied().filter(|s| *s != model).collect();
+        let changed = self.merge_parts(img, crops, lines, &parts, model, &others, main, &installed)?;
+        // Where another model's words went into part of a line, the rest of the part is looked at
+        // again word by word: a part with words in several scripts reads worse, with every model,
+        // than each word on its own. (A line replaced as a whole is in one script.)
+        let mut closer: Vec<(usize, (f32, f32))> = Vec::new();
+        for (i, span) in changed.into_iter().filter(|(_, (a, b))| *a > 0.0 || *b < 1.0) {
+            if let Some(l) = lines.get(i) {
+                let unread = rec::unread_ink(l);
+                closer.extend(mixed::holes(l, &unread, span).into_iter().filter(|(a, b)| (b - a) * l.ink.len() as f32 >= 8.0).map(|s| (i, s)));
+            }
+        }
+        // The page's own model reads those parts again too: a character it skipped in a whole
+        // line it may read on its own.
+        self.merge_parts(img, crops, lines, &closer, model, &installed, main, &installed)?;
+        Ok(())
+    }
+
+    /// Read `parts` of `lines` with the other installed models and merge in the readings that win
+    /// ([`mixed::merge_span`]). With many parts, every model reads a sample of the widest first and
+    /// only those whose words were used read the rest. Returns the parts that changed.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_parts(
+        &self,
+        img: &image::Rgb,
+        crops: &[rec::Crop],
+        lines: &mut [rec::LineRead],
+        parts: &[Part],
+        model: Script,
+        others: &[Script],
+        main: &Arc<rec::Recognizer>,
+        installed: &[Script],
+    ) -> Result<Vec<Part>, OcrError> {
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cuts: Vec<rec::Crop> = parts.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
+        let mut candidates: Vec<Vec<mixed::Candidate>> = vec![Vec::new(); cuts.len()];
+        let read_with = |m: Script, which: &[usize], candidates: &mut Vec<Vec<mixed::Candidate>>| -> Result<(), OcrError> {
+            let r = if m == Script::Main { main.clone() } else { self.recognizer(m)? };
+            let sub: Vec<rec::Crop> = which.iter().filter_map(|&k| cuts.get(k).copied()).collect();
+            for (&k, read) in which.iter().zip(r.read(img, &sub).map_err(OcrError::Recognize)?) {
+                if let Some(c) = candidates.get_mut(k) {
+                    c.push(mixed::Candidate { model: m, read });
+                }
+            }
+            Ok(())
+        };
+        let all: Vec<usize> = (0..cuts.len()).collect();
+        if cuts.len() <= MIX_SAMPLE {
+            for &m in others {
+                read_with(m, &all, &mut candidates)?;
+            }
+        } else {
+            let mut order = all.clone();
+            order.sort_by_key(|&k| std::cmp::Reverse(cuts.get(k).map_or(0, |c| c.width)));
+            let (sample, rest) = order.split_at(MIX_SAMPLE);
+            for &m in others {
+                read_with(m, sample, &mut candidates)?;
+            }
+            let mut winners: Vec<Script> = Vec::new();
+            for &k in sample {
+                let (Some((i, span)), Some(c)) = (parts.get(k), candidates.get(k)) else { continue };
+                let Some(line) = lines.get(*i) else { continue };
+                if let Some((_, used)) = mixed::merge_span(model, line, *span, c, installed) {
+                    winners.extend(used.into_iter().filter(|m| !winners.contains(m)).collect::<Vec<_>>());
+                }
+            }
+            for &m in &winners {
+                read_with(m, rest, &mut candidates)?;
+            }
+        }
+        let mut changed = Vec::new();
+        for (k, (i, span)) in parts.iter().enumerate() {
+            let (Some(c), Some(line)) = (candidates.get(k), lines.get_mut(*i)) else { continue };
+            if let Some((merged, _)) = mixed::merge_span(model, line, *span, c, installed) {
+                *line = merged;
+                changed.push((*i, *span));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The script of a page, from a sample of its widest lines read with the main model and every
+    /// installed script pack: the model that reads most of them (by width) surest, in a script it
+    /// owns. Lines in other scripts are then read by their own models ([`Ocr::mix`]).
     fn detect_script(&self, img: &image::Rgb, crops: &[rec::Crop], main: &Arc<rec::Recognizer>) -> Result<Script, OcrError> {
         let mut order: Vec<usize> = (0..crops.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(crops.get(i).map_or(0, |c| c.width)));
@@ -641,26 +798,103 @@ impl Ocr {
         if sample.is_empty() {
             return Ok(Script::Main);
         }
-        let score = |r: &rec::Recognizer| -> Result<(f32, f32), OcrError> {
-            let lines = r.read(img, &sample).map_err(OcrError::Recognize)?;
-            let glyphs: Vec<&rec::Glyph> = lines.iter().flat_map(|l| &l.glyphs).filter(|g| !g.text.trim().is_empty()).collect();
-            if glyphs.is_empty() {
-                return Ok((0.0, 0.0));
+        let installed = self.installed();
+        let mut readings: Vec<(Script, Vec<rec::LineRead>)> = vec![(Script::Main, main.read(img, &sample).map_err(OcrError::Recognize)?)];
+        for s in AUTO_ORDER.into_iter().filter(|s| installed.contains(s)) {
+            readings.push((s, self.recognizer(s)?.read(img, &sample).map_err(OcrError::Recognize)?));
+        }
+        // Each line votes (by its width) for the model that reads it surest in a script it owns;
+        // the main model wins near ties.
+        let mut votes: Vec<(Script, usize)> = readings.iter().map(|(s, _)| (*s, 0)).collect();
+        for (j, crop) in sample.iter().enumerate() {
+            let mut best: Option<(Script, f32)> = None;
+            for (s, lines) in &readings {
+                let Some(l) = lines.get(j) else { continue };
+                let text: Vec<&str> = l.glyphs.iter().map(|g| g.text.as_str()).collect();
+                let own = mixed::writing_of(text.iter().copied()).is_some_and(|w| mixed::owners(w, &installed).contains(s));
+                if !own || l.confidence < 0.5 {
+                    continue;
+                }
+                let margin = if best.is_some_and(|b| b.0 == Script::Main) { 0.02 } else { 0.0 };
+                if best.is_none_or(|b| l.confidence > b.1 + margin) {
+                    best = Some((*s, l.confidence));
+                }
             }
-            let conf = glyphs.iter().map(|g| g.prob).sum::<f32>() / glyphs.len() as f32;
-            let ascii = glyphs.iter().filter(|g| g.text.is_ascii()).count() as f32 / glyphs.len() as f32;
-            Ok((conf, ascii))
-        };
-        let (mut best, mut best_conf) = (Script::Main, score(main)?.0);
-        for s in AUTO_ORDER.into_iter().filter(|s| self.models.recognizer(*s).is_some()) {
-            let (conf, ascii) = score(&*self.recognizer(s)?)?;
-            // Main wins ties: a pack must be clearly surer.
-            if ascii < 0.5 && conf > best_conf + 0.02 {
-                (best, best_conf) = (s, conf);
+            if let Some((s, _)) = best
+                && let Some(v) = votes.iter_mut().find(|v| v.0 == s)
+            {
+                v.1 += crop.width;
             }
         }
-        Ok(best)
+        // The first with the most votes: the main model on a tie.
+        Ok(votes.iter().fold((Script::Main, 0usize), |best, &(s, v)| if v > best.1 { (s, v) } else { best }).0)
     }
+}
+
+/// Lines looked at to tell which way up a page is…
+const ORIENT_SAMPLE: usize = 4;
+/// …found on a copy at most this many pixels on its longer side.
+const ORIENT_SIDE: f32 = 1600.0;
+/// How much surer the reading of a turned page must be than the upright one's.
+const ORIENT_MARGIN: f32 = 0.1;
+
+/// How many quarter turns clockwise `img` needs to read upright: its lines are found at reduced
+/// size ([`ORIENT_SIDE`]); when most are taller than wide the page is turned a quarter turn one way or the other,
+/// else it is upright or upside down; the longest few lines are read both ways and the surer
+/// reading wins (upright, or top to bottom as vertical writing reads, unless the other is surer
+/// by [`ORIENT_MARGIN`]).
+fn orientation(
+    img: &image::Rgb,
+    detector: &det::Detector,
+    reader: &rec::Recognizer,
+    others: impl FnOnce() -> Result<Vec<Arc<rec::Recognizer>>, OcrError>,
+) -> Result<u8, OcrError> {
+    let side = img.width().max(img.height()).max(1) as f32;
+    let boxes = detector.detect(img, (ORIENT_SIDE / side).min(1.0)).map_err(OcrError::Recognize)?;
+    let tall = |b: &rten_imageproc::RotatedRect| b.height() >= 1.5 * b.width();
+    let n_tall = boxes.iter().filter(|b| tall(b)).count();
+    if boxes.is_empty() {
+        return Ok(0);
+    }
+    let sideways = 2 * n_tall > boxes.len();
+    let (usual, other) = if sideways { (3u8, 1u8) } else { (0, 2) };
+    let mut sample: Vec<&rten_imageproc::RotatedRect> = boxes.iter().filter(|b| tall(b) == sideways).collect();
+    sample.sort_by(|a, b| b.width().max(b.height()).total_cmp(&a.width().max(a.height())));
+    sample.truncate(ORIENT_SAMPLE);
+    let score = |reader: &rec::Recognizer, k: u8| -> Result<f32, OcrError> {
+        // The middle of each line, at most a dozen line heights of it, is enough to tell.
+        let crops: Vec<rec::Crop> = sample.iter().map(|b| rec::Crop::turned(b, k)).filter(|c| c.along_text()).map(|c| c.middle(12.0)).collect();
+        let reads = reader.read(img, &crops).map_err(OcrError::Recognize)?;
+        let glyphs: Vec<&rec::Glyph> = reads.iter().flat_map(|l| &l.glyphs).filter(|g| !g.text.trim().is_empty()).collect();
+        Ok(if glyphs.is_empty() { 0.0 } else { glyphs.iter().map(|g| g.prob).sum::<f32>() / glyphs.len() as f32 })
+    };
+    let first = score(reader, usual)?;
+    // An upright page read surely needs no second reading.
+    if !sideways && first >= 0.95 {
+        return Ok(0);
+    }
+    // Otherwise each way up is read by every model at hand (with the language detected, the
+    // page may be in any script), and the surest reading counts.
+    let (mut up, mut turned) = (first, score(reader, other)?);
+    for r in others()? {
+        up = up.max(score(&r, usual)?);
+        turned = turned.max(score(&r, other)?);
+    }
+    Ok(if turned > up + ORIENT_MARGIN { other } else { usual })
+}
+
+/// A box `[left, top, right, bottom]` of an image turned `quarter_turns` clockwise (`w` × `h`
+/// pixels, turned) as the box of the image as given.
+fn unturn(r: [f32; 4], quarter_turns: u8, w: f32, h: f32) -> [f32; 4] {
+    let back = |x: f32, y: f32| match quarter_turns % 4 {
+        // Turned clockwise: the given image's (x, y) is at (H - y, x), H its height (= w here).
+        1 => (y, w - x),
+        2 => (w - x, h - y),
+        3 => (h - y, x),
+        _ => (x, y),
+    };
+    let (a, b) = (back(r[0], r[1]), back(r[2], r[3]));
+    [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
 }
 
 /// The page cleaned up as `p` says: a grey copy (or `None` when no step applies or the page is
@@ -696,16 +930,39 @@ fn cleaned(img: &image::Rgb, p: &Preprocess) -> (Option<image::Rgb>, Option<prep
 }
 
 /// A word placed on a page, in PDF user space: the bottom-left corner of its box, and the
-/// vectors along its bottom edge (`across`, left → right as read) and its left edge (`up`).
+/// vectors along its bottom edge (`across`, left → right as read) and its left edge (`up`); and
+/// how sure recognition was of it (0 to 1), kept in the text layer ([`text_layer`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlacedWord {
     pub text: String,
     pub origin: [f64; 2],
     pub across: [f64; 2],
     pub up: [f64; 2],
+    pub confidence: f32,
 }
 
 impl PlacedWord {
+    /// Place a word of a page read turned ([`Page::orientation`] quarter turns clockwise): its
+    /// box is in the image as given, its text runs as the turned page reads.
+    pub fn place_turned(word: &Word, to_user: impl Fn(f32, f32) -> [f64; 2], quarter_turns: u8) -> PlacedWord {
+        let [l, t, r, b] = word.rect;
+        // The upright box's bottom-left, bottom-right and top-left corners in the given image.
+        let (o, br, tl) = match quarter_turns % 4 {
+            1 => ((r, b), (r, t), (l, b)),
+            2 => ((r, t), (l, t), (r, b)),
+            3 => ((l, t), (l, b), (r, t)),
+            _ => ((l, b), (r, b), (l, t)),
+        };
+        let (o, br, tl) = (to_user(o.0, o.1), to_user(br.0, br.1), to_user(tl.0, tl.1));
+        PlacedWord {
+            text: word.text.clone(),
+            origin: o,
+            across: [br[0] - o[0], br[1] - o[1]],
+            up: [tl[0] - o[0], tl[1] - o[1]],
+            confidence: word.confidence,
+        }
+    }
+
     /// Place a pixel-space word with `to_user`, which maps an image pixel (x right, y down) to
     /// user space.
     pub fn place(word: &Word, to_user: impl Fn(f32, f32) -> [f64; 2]) -> PlacedWord {
@@ -713,7 +970,13 @@ impl PlacedWord {
         let o = to_user(l, b);
         let br = to_user(r, b);
         let tl = to_user(l, t);
-        PlacedWord { text: word.text.clone(), origin: o, across: [br[0] - o[0], br[1] - o[1]], up: [tl[0] - o[0], tl[1] - o[1]] }
+        PlacedWord {
+            text: word.text.clone(),
+            origin: o,
+            across: [br[0] - o[0], br[1] - o[1]],
+            up: [tl[0] - o[0], tl[1] - o[1]],
+            confidence: word.confidence,
+        }
     }
 }
 
@@ -721,6 +984,11 @@ impl PlacedWord {
 /// invisible fonts use the same proportions, so highlights look the same in either.
 const BOX_EM: f64 = 0.93;
 const DESCENT: f64 = 0.21;
+
+/// The key of the property list around each word of the text layer that holds how sure
+/// recognition was of it (`/Span << /PCConf 0.62 >> BDC … EMC`): a second-class name, which
+/// readers that don't know it ignore (ISO 32000-2 §14.6.2).
+pub const CONFIDENCE_KEY: &str = "PCConf";
 
 /// Glyphs in one invisible font (one-byte codes, 0 unused).
 const GLYPHS_PER_FONT: usize = 255;
@@ -761,7 +1029,7 @@ fn font_name(glyphs: &[String]) -> String {
 }
 
 /// Whether `c` belongs to a right-to-left script (Hebrew, Arabic and their presentation forms).
-fn is_rtl(c: char) -> bool {
+pub(crate) fn is_rtl(c: char) -> bool {
     matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
 }
 
@@ -807,7 +1075,9 @@ fn gap_between(a: &PlacedWord, b: &PlacedWord) -> Option<([f64; 2], f64)> {
 /// character. Those carry an explicit space to the next word on their line (text extraction
 /// doesn't guess spaces between Korean, Indic or Arabic words), and right-to-left words are
 /// written in visual order, as PDF writers store shaped right-to-left text. Marked content `/OCR`
-/// so it can be told apart from the page's own text.
+/// so it can be told apart from the page's own text; each word in marked content
+/// `/Span << /PCConf c >>` holding its confidence ([`CONFIDENCE_KEY`]), so a reopened document
+/// still knows which words are doubtful (other readers ignore the property).
 pub fn text_layer(words: &[PlacedWord]) -> TextLayer {
     let invisible: Vec<bool> = words.iter().map(|w| pdfcraft_fonts::first_non_win_ansi(&w.text).is_some()).collect();
     let spaces: Vec<Option<([f64; 2], f64)>> = (0..words.len())
@@ -881,6 +1151,8 @@ pub fn text_layer(words: &[PlacedWord]) -> TextLayer {
             continue;
         }
         let m = matrix(w.across, width, w.up, w.origin);
+        let confidence = if w.confidence.is_finite() { w.confidence.clamp(0.0, 1.0) } else { 0.0 };
+        out.extend_from_slice(format!("/Span <</{CONFIDENCE_KEY} {}>> BDC\n", num(f64::from((confidence * 100.0).round() / 100.0))).as_bytes());
         if inv {
             out.extend_from_slice(format!("{m} Tm\n").as_bytes());
             let text = if w.text.chars().any(is_rtl) { rec::visual_to_logical(&w.text) } else { w.text.clone() };
@@ -891,6 +1163,7 @@ pub fn text_layer(words: &[PlacedWord]) -> TextLayer {
             out.extend(pdfcraft_fonts::literal(&pdfcraft_fonts::win_ansi(&w.text)));
             out.extend_from_slice(b" Tj\n");
         }
+        out.extend_from_slice(b"EMC\n");
         if let Some(Some((start, gap))) = spaces.get(i) {
             let len = w.across[0].hypot(w.across[1]).max(1e-9);
             let u = [w.across[0] / len * gap, w.across[1] / len * gap];
@@ -921,7 +1194,7 @@ mod tests {
     /// ToUnicode meanings, so none is ever saved as `?`.
     #[test]
     fn the_model_alphabet_fits_the_text_layer_font() {
-        let at = |text: &str| PlacedWord { text: text.into(), origin: [0.0, 0.0], across: [30.0, 0.0], up: [0.0, 9.3] };
+        let at = |text: &str| PlacedWord { text: text.into(), origin: [0.0, 0.0], across: [30.0, 0.0], up: [0.0, 9.3], confidence: 1.0 };
         let words: Vec<PlacedWord> =
             ["Ünïcödé", "Ελληνικά", "Кириллица", "中文", "日本語", "한국어", "العربية", "हिन्दी", "ไทย"].iter().map(|t| at(t)).collect();
         let layer = text_layer(&words);
@@ -934,9 +1207,13 @@ mod tests {
         assert!(!String::from_utf8_lossy(&layer.content).contains('?'), "nothing is written as ?");
     }
 
+    fn at_hi() -> PlacedWord {
+        PlacedWord { text: "Hi".into(), origin: [10.0, 20.0], across: [30.0, 0.0], up: [0.0, 9.3], confidence: 0.618 }
+    }
+
     #[test]
     fn text_layer_is_invisible_text_fitted_to_each_box() {
-        let w = PlacedWord { text: "Hi".into(), origin: [10.0, 20.0], across: [30.0, 0.0], up: [0.0, 9.3] };
+        let w = at_hi();
         let layer = text_layer(&[w]);
         let s = String::from_utf8(layer.content).unwrap();
         assert!(s.contains("3 Tr") && s.contains("/PCHelv 1 Tf"), "{s}");
@@ -944,11 +1221,19 @@ mod tests {
         assert!(s.contains(&format!("{} 0 0 10 10 22.1 Tm (Hi) Tj", num(30.0 / width))), "{s}");
         assert!(s.starts_with("/OCR BMC") && s.ends_with("EMC\n"));
         assert!(layer.fonts.is_empty(), "Latin text needs only Helvetica");
+        // The word's confidence, rounded, in a property list around it.
+        assert!(s.contains("/Span <</PCConf 0.62>> BDC\n/PCHelv 1 Tf\n"), "{s}");
+        assert!(s.contains("(Hi) Tj\nEMC\nET\nEMC\n"), "{s}");
+        // Out-of-range and non-finite confidences are written in range.
+        for (c, want) in [(f32::NAN, "0"), (-3.0, "0"), (7.0, "1")] {
+            let layer = text_layer(&[PlacedWord { confidence: c, ..at_hi() }]);
+            assert!(String::from_utf8(layer.content).unwrap().contains(&format!("/PCConf {want}>>")), "{c}");
+        }
     }
 
     #[test]
     fn text_helvetica_cannot_encode_uses_invisible_fonts_one_em_per_character() {
-        let at = |text: &str| PlacedWord { text: text.into(), origin: [0.0, 0.0], across: [30.0, 0.0], up: [0.0, 9.3] };
+        let at = |text: &str| PlacedWord { text: text.into(), origin: [0.0, 0.0], across: [30.0, 0.0], up: [0.0, 9.3], confidence: 1.0 };
         let layer = text_layer(&[at("Café"), at("Łódź"), at("日本語")]);
         // Helvetica text is WinAnsi bytes, not UTF-8.
         let s = String::from_utf8_lossy(&layer.content).into_owned();
@@ -966,7 +1251,7 @@ mod tests {
 
     #[test]
     fn invisible_words_on_one_line_get_a_space_between_them_and_rtl_is_stored_visually() {
-        let at = |text: &str, x: f64, y: f64| PlacedWord { text: text.into(), origin: [x, y], across: [30.0, 0.0], up: [0.0, 9.3] };
+        let at = |text: &str, x: f64, y: f64| PlacedWord { text: text.into(), origin: [x, y], across: [30.0, 0.0], up: [0.0, 9.3], confidence: 1.0 };
         // Two Korean words 5 apart on a line, then one on the next line.
         let layer = text_layer(&[at("한국", 0.0, 100.0), at("어", 35.0, 100.0), at("다음", 0.0, 80.0)]);
         let s = String::from_utf8(layer.content.clone()).unwrap();
@@ -990,7 +1275,7 @@ mod tests {
     #[test]
     fn many_different_characters_spread_over_several_fonts() {
         let text: String = (0..600u32).filter_map(|i| char::from_u32(0x4E00 + i)).collect();
-        let w = PlacedWord { text, origin: [0.0, 0.0], across: [600.0, 0.0], up: [0.0, 9.3] };
+        let w = PlacedWord { text, origin: [0.0, 0.0], across: [600.0, 0.0], up: [0.0, 9.3], confidence: 1.0 };
         let layer = text_layer(&[w]);
         assert_eq!(layer.fonts.iter().map(|f| f.glyphs.len()).collect::<Vec<_>>(), [255, 255, 90]);
         let s = String::from_utf8(layer.content).unwrap();
@@ -1000,6 +1285,27 @@ mod tests {
         // Distinct glyph lists, distinct names.
         assert_ne!(layer.fonts[0].name, layer.fonts[1].name);
         assert_eq!(font_name(&layer.fonts[0].glyphs), layer.fonts[0].name);
+    }
+
+    #[test]
+    fn words_of_a_turned_page_are_placed_as_it_reads() {
+        // The image as given, y down; user space = pixels, y up from 1000.
+        let to_user = |x: f32, y: f32| [x as f64, 1000.0 - y as f64];
+        let word = Word { text: "Up".into(), rect: [100.0, 200.0, 120.0, 300.0], confidence: 1.0 };
+        // A page turned a quarter turn anticlockwise reads bottom to top, letters' tops to the left.
+        let w = PlacedWord::place_turned(&word, to_user, 1);
+        assert_eq!((w.origin, w.across, w.up), ([120.0, 700.0], [0.0, 100.0], [-20.0, 0.0]));
+        // Turned the other way: top to bottom, tops to the right.
+        let w = PlacedWord::place_turned(&word, to_user, 3);
+        assert_eq!((w.origin, w.across, w.up), ([100.0, 800.0], [0.0, -100.0], [20.0, 0.0]));
+        // Upside down: right to left.
+        let w = PlacedWord::place_turned(&word, to_user, 2);
+        assert_eq!((w.origin, w.across), ([120.0, 800.0], [-20.0, 0.0]));
+        assert_eq!(PlacedWord::place_turned(&word, to_user, 0), PlacedWord::place(&word, to_user));
+        // Boxes of a turned image map back onto the image as given (here 400 × 300, turned).
+        assert_eq!(unturn([10.0, 20.0, 30.0, 60.0], 1, 400.0, 300.0), [20.0, 370.0, 60.0, 390.0]);
+        assert_eq!(unturn([10.0, 20.0, 30.0, 60.0], 2, 400.0, 300.0), [370.0, 240.0, 390.0, 280.0]);
+        assert_eq!(unturn([10.0, 20.0, 30.0, 60.0], 3, 400.0, 300.0), [240.0, 10.0, 280.0, 30.0]);
     }
 
     #[test]
@@ -1053,7 +1359,7 @@ mod tests {
     fn lines_side_by_side_read_in_the_script_direction() {
         let a = line(&[("left", [0.0, 100.0, 50.0, 120.0])]);
         let b = line(&[("right", [100.0, 102.0, 150.0, 121.0])]);
-        let c = line(&[("below", [0.0, 140.0, 50.0, 160.0])]);
+        let c = line(&[("below", [0.0, 140.0, 150.0, 160.0])]);
         let text = |ls: Vec<Line>| ls.iter().map(Line::text).collect::<Vec<_>>();
         assert_eq!(text(reading_order(vec![c.clone(), b.clone(), a.clone()], false)), ["left", "right", "below"]);
         assert_eq!(text(reading_order(vec![c, b, a], true)), ["right", "left", "below"]);
