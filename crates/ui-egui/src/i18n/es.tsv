@@ -2483,3 +2483,28 @@ animation effects	Off	Desactivados
 	This page is a scan. Recognize its text to edit it.	Esta página es un escaneado. Reconoce su texto para editarlo.
 	Not now	Ahora no
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Una palabra o línea de un escaneado conserva las letras del escaneado. Haz clic una vez en su párrafo para darle formato.
+	Object	Objeto
+	Fill color	Color de relleno
+	Line width	Grosor de línea
+	Rotate by (degrees)	Girar en (grados)
+	Arrange	Ordenar
+	Middle	Medio
+	Distribute horizontally	Distribuir horizontalmente
+	Distribute vertically	Distribuir verticalmente
+	Crop image	Recortar imagen
+	Crop	Recortar
+	Crop and discard hidden pixels	Recortar y descartar los píxeles ocultos
+	Align objects	Alinear objetos
+	Distribute objects	Distribuir objetos
+	Bring to front	Traer al frente
+	Bring forward	Traer adelante
+	Send backward	Enviar atrás
+	Send to back	Enviar al fondo
+	Delete objects	Eliminar objetos
+	Delete shape	Eliminar forma
+	Transform shape	Transformar forma
+	Change shape style	Cambiar estilo de forma
+	Hides the rest. The pixels stay in the file.	Oculta el resto. Los píxeles siguen en el archivo.
+	The objects are already in place.	Los objetos ya están en su sitio.
+	Text cannot be deleted with the selection; select only shapes and images.	No se puede eliminar texto con esta selección; seleccione solo formas e imágenes.
+	Select an object to delete.	Seleccione un objeto para eliminarlo.

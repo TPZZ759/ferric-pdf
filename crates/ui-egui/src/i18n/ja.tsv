@@ -2353,3 +2353,28 @@ animation effects	Off	オフ
 	This page is a scan. Recognize its text to edit it.	このページはスキャン画像です。編集するにはテキストを認識してください。
 	Not now	後で
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	スキャンの単語や行はスキャンの字形のままです。書式を変えるには段落を 1 回クリックしてください。
+	Object	オブジェクト
+	Fill color	塗りつぶしの色
+	Line width	線の太さ
+	Rotate by (degrees)	回転角度（度）
+	Arrange	重ね順
+	Middle	上下中央
+	Distribute horizontally	水平方向に等間隔に配置
+	Distribute vertically	垂直方向に等間隔に配置
+	Crop image	画像をトリミング
+	Crop	トリミング
+	Crop and discard hidden pixels	トリミングして非表示のピクセルを破棄
+	Align objects	オブジェクトを整列
+	Distribute objects	オブジェクトを等間隔に配置
+	Bring to front	最前面へ移動
+	Bring forward	前面へ移動
+	Send backward	背面へ移動
+	Send to back	最背面へ移動
+	Delete objects	オブジェクトを削除
+	Delete shape	図形を削除
+	Transform shape	図形を変形
+	Change shape style	図形のスタイルを変更
+	Hides the rest. The pixels stay in the file.	残りを非表示にします。ピクセルはファイルに残ります。
+	The objects are already in place.	オブジェクトはすでに整列しています。
+	Text cannot be deleted with the selection; select only shapes and images.	この選択ではテキストを削除できません。図形と画像だけを選択してください。
+	Select an object to delete.	削除するオブジェクトを選択してください。

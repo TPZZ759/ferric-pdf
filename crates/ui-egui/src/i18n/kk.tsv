@@ -2351,3 +2351,28 @@ animation effects	Off	Өшірулі
 	This page is a scan. Recognize its text to edit it.	Бұл бет — сканерленген сурет. Өңдеу үшін оның мәтінін таныңыз.
 	Not now	Қазір емес
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Сканердің сөзі немесе жолы сканердің әріптерін сақтайды. Пішімдеу үшін оның абзацын бір рет басыңыз.
+	Object	Нысан
+	Fill color	Толтыру түсі
+	Line width	Сызық қалыңдығы
+	Rotate by (degrees)	Бұру бұрышы (градус)
+	Arrange	Реттеу
+	Middle	Ортасы
+	Distribute horizontally	Көлденеңінен тарату
+	Distribute vertically	Тігінен тарату
+	Crop image	Суретті қию
+	Crop	Қию
+	Crop and discard hidden pixels	Қию және жасырын пиксельдерді жою
+	Align objects	Нысандарды туралау
+	Distribute objects	Нысандарды тарату
+	Bring to front	Ең алдыға шығару
+	Bring forward	Бір қадам алға
+	Send backward	Бір қадам артқа
+	Send to back	Ең артқа жіберу
+	Delete objects	Нысандарды жою
+	Delete shape	Пішінді жою
+	Transform shape	Пішінді түрлендіру
+	Change shape style	Пішін мәнерін өзгерту
+	Hides the rest. The pixels stay in the file.	Қалғанын жасырады. Пикселдер файлда қалады.
+	The objects are already in place.	Нысандар әлдеқашан орнында.
+	Text cannot be deleted with the selection; select only shapes and images.	Таңдаумен мәтінді жою мүмкін емес; тек пішіндер мен суреттерді таңдаңыз.
+	Select an object to delete.	Жою үшін нысанды таңдаңыз.

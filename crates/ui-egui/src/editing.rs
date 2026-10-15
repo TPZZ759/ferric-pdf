@@ -854,6 +854,9 @@ impl PdfCraftApp {
 fn content_page(edit: &Edit) -> Option<usize> {
     match edit {
         Edit::MoveObjects { page, .. }
+        | Edit::MoveObjectsEach { page, .. }
+        | Edit::ArrangeObjects { page, .. }
+        | Edit::EditPageShape { page, .. }
         | Edit::EditTextLine { page, .. }
         | Edit::EditTextWord { page, .. }
         | Edit::EditTextBlock { page, .. }

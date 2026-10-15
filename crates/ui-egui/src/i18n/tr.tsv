@@ -2349,3 +2349,28 @@ animation effects	Off	Kapalı
 	This page is a scan. Recognize its text to edit it.	Bu sayfa bir tarama. Düzenlemek için metnini tanıyın.
 	Not now	Şimdi değil
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Taramadaki bir sözcük veya satır taramanın harflerini korur. Biçimlendirmek için paragrafına bir kez tıklayın.
+	Object	Nesne
+	Fill color	Dolgu rengi
+	Line width	Çizgi kalınlığı
+	Rotate by (degrees)	Döndür (derece)
+	Arrange	Düzenle
+	Middle	Orta
+	Distribute horizontally	Yatay dağıt
+	Distribute vertically	Dikey dağıt
+	Crop image	Görüntüyü kırp
+	Crop	Kırp
+	Crop and discard hidden pixels	Kırp ve gizli pikselleri at
+	Align objects	Nesneleri hizala
+	Distribute objects	Nesneleri dağıt
+	Bring to front	En öne getir
+	Bring forward	Öne getir
+	Send backward	Geri gönder
+	Send to back	En alta gönder
+	Delete objects	Nesneleri sil
+	Delete shape	Şekli sil
+	Transform shape	Şekli dönüştür
+	Change shape style	Şekil stilini değiştir
+	Hides the rest. The pixels stay in the file.	Geri kalanı gizler. Pikseller dosyada kalır.
+	The objects are already in place.	Nesneler zaten yerinde.
+	Text cannot be deleted with the selection; select only shapes and images.	Metin bu seçimle silinemez; yalnızca şekilleri ve görüntüleri seçin.
+	Select an object to delete.	Silmek için bir nesne seçin.
