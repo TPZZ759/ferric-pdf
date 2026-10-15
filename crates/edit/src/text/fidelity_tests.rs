@@ -121,6 +121,33 @@ fn dump_edit_from_env() {
     dump(&doc, "after");
 }
 
+/// [`dump_edit_from_env`] through [`crate::forms`] (text drawn by Form XObjects included, numbered
+/// as the automation tools number it): `cargo test -p pdfcraft-edit dump_form_edit -- --ignored --nocapture`.
+#[test]
+#[ignore = "diagnostic for real files"]
+fn dump_form_edit_from_env() {
+    let Ok(path) = std::env::var("FIDELITY_PDF") else { return };
+    let page: usize = std::env::var("FIDELITY_PAGE").ok().and_then(|p| p.parse().ok()).unwrap_or(1) - 1;
+    let para: usize = std::env::var("FIDELITY_PARA").ok().and_then(|p| p.parse().ok()).unwrap_or(1) - 1;
+    let mut doc = Document::open(Arc::new(std::fs::read(path).unwrap())).unwrap();
+    let dump = |doc: &Document, label: &str| {
+        let lines = crate::forms::text_lines(doc, page).unwrap();
+        println!("--- {label}: lines");
+        for (i, l) in lines.iter().enumerate() {
+            println!("{i:>3} {:?} font={} {} size={:.2} rect={:?}", l.text.chars().take(60).collect::<String>(), l.font, l.base_font, l.size, l.rect);
+        }
+        println!("--- {label}: paragraphs");
+        for (i, b) in crate::forms::text_blocks(doc, page).unwrap().iter().enumerate() {
+            println!("{:>3} lines={:?} {:?}", i + 1, b.lines, b.text.chars().take(80).collect::<String>());
+        }
+    };
+    dump(&doc, "before");
+    let text = std::env::var("FIDELITY_TEXT").unwrap_or_default();
+    println!("new text: {text:?}");
+    println!("result: {:?}", crate::forms::replace_block(&mut doc, page, para, &text));
+    dump(&doc, "after");
+}
+
 #[test]
 fn an_operator_that_draws_only_a_space_separates_two_words() {
     let doc = helvetica_page("BT /F1 12 Tf 72 700 Td (Hello) Tj ( ) Tj (World) Tj ET");
@@ -507,4 +534,23 @@ fn two_words_swapped_between_placed_runs_are_set_in_place() {
     assert_eq!(text_lines(&doc, 0).unwrap()[0].text.trim_end(), "de ab ef");
     let c = content(&doc).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(c.contains("(de ) Tj 10 0 Td (ab ) Tj 10 0 Td (ef ) Tj"), "{c}");
+}
+
+#[test]
+fn two_words_of_different_runs_swapped_are_patched_each_in_its_run() {
+    // "x" in a symbol run, "on" in the text run: swapping them keeps both runs and their fonts.
+    let mut doc = page_with(
+        "BT /F1 12 Tf 72 700 Td (defined on ) Tj /F2 12 Tf (R) Tj /F1 12 Tf ( here) Tj ET",
+        "<< /Font << /F1 5 0 R /F2 6 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".into(),
+        ],
+    );
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "defined on R here");
+    replace_block(&mut doc, 0, 0, "defined R on here").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "defined R on here");
+    let c = content(&doc).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(c.contains("(defined R ) Tj /F2 12 Tf (on) Tj /F1 12 Tf ( here) Tj"), "{c}");
 }
