@@ -571,15 +571,30 @@ fn installed() -> &'static [Entry] {
 /// Loaded font files, so a face used for many edits is read once.
 fn load(path: &Path) -> Option<Arc<Vec<u8>>> {
     static CACHE: Mutex<Vec<(PathBuf, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+    // Every file still held by a face, cached or not: a file the cache let go of while a face has
+    // it is the same `Arc` when read again, so faces of one file stay `same_font` (they are
+    // compared by pointer) however many other fonts were loaded in between.
+    static LIVE: Mutex<Vec<(PathBuf, std::sync::Weak<Vec<u8>>)>> = Mutex::new(Vec::new());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, b)) = cache.iter().find(|(p, _)| p == path) {
         return Some(b.clone());
     }
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return None;
-    }
-    let bytes = Arc::new(std::fs::read(path).ok()?);
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.retain(|(_, w)| w.strong_count() > 0);
+    let held = live.iter().find(|(p, _)| p == path).and_then(|(_, w)| w.upgrade());
+    let bytes = match held {
+        Some(b) => b,
+        None => {
+            let meta = std::fs::metadata(path).ok()?;
+            if !meta.is_file() || meta.len() > MAX_BYTES {
+                return None;
+            }
+            let b = Arc::new(std::fs::read(path).ok()?);
+            live.push((path.to_path_buf(), Arc::downgrade(&b)));
+            b
+        }
+    };
+    drop(live);
     // Oldest first out: at most 16 files and MAX_CACHED_BYTES in all.
     while !cache.is_empty() && (cache.len() >= 16 || cache.iter().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > MAX_CACHED_BYTES) {
         cache.remove(0);
@@ -2070,6 +2085,32 @@ mod tests {
         let runs = faces_for_runs("ABCDEF+Mystery", 400.0, 0.0, 32, "漢字とひらがな, カタカナ");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].1.family, "BIZ UDPGothic");
+    }
+
+    #[test]
+    fn a_file_the_cache_let_go_of_is_the_same_font_for_a_face_that_still_holds_it() {
+        // The cache keeps 16 files. Faces of one file are told apart by their bytes' `Arc`, so
+        // reading a file again after the cache dropped it must not make a second copy while a face
+        // holds the first (runs of one font were split in two when other tests loaded many fonts).
+        let dir = std::env::temp_dir().join(format!("pdfcraft-faces-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/Inter-Regular.ttf");
+        let paths: Vec<PathBuf> = (0..20)
+            .map(|i| {
+                let p = dir.join(format!("copy{i}.ttf"));
+                std::fs::copy(&source, &p).unwrap();
+                p
+            })
+            .collect();
+        let first = Face::from_file(&paths[0], "Inter", Source::LookAlike).unwrap();
+        for p in &paths[1..] {
+            Face::from_file(p, "Inter", Source::LookAlike).unwrap();
+        }
+        let again = Face::from_file(&paths[0], "Inter", Source::LookAlike).unwrap();
+        assert!(first.same_font(&again), "one file, one set of bytes while a face holds it");
+        let other = Face::from_file(&paths[1], "Inter", Source::LookAlike).unwrap();
+        assert!(!first.same_font(&other), "another file is another font");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

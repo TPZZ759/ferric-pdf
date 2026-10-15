@@ -393,3 +393,34 @@ fn hebrew_the_page_font_lacks_uses_an_embedded_subset_of_the_bundled_hebrew_face
     assert_eq!(embedded_of(&doc, 0).len(), 1);
     assert_eq!(read_back(&doc), "שלום עולם");
 }
+
+#[test]
+fn a_font_the_file_already_holds_is_not_rewritten_but_serves_its_characters() {
+    let mut doc = document(1, 4);
+    edit(&mut doc, 0, 0, "abcd", Source::Installed).unwrap();
+    // Saved and reopened: the font is in the file now, so an incremental save would write all of
+    // it again if it grew.
+    let bytes = write_incremental(&doc, &SaveOptions::default()).expect("saves");
+    let mut doc = Document::open(Arc::new(bytes)).unwrap();
+    let saved = embedded_of(&doc, 0);
+    assert_eq!(saved.len(), 1);
+    let saved_ref = doc.dict(pdfcraft_model::pages(&doc)[0].dict.get(b"Resources").unwrap()).unwrap();
+    let saved_ref = doc.dict(saved_ref.get(b"Font").unwrap()).unwrap().get(b"PCEdGlyphs").and_then(Object::as_ref).unwrap();
+    // Characters it has reuse its codes and change nothing.
+    edit(&mut doc, 0, 1, "abdc", Source::Installed).unwrap();
+    assert!(!doc.is_modified() || !doc.is_edited(saved_ref.num), "the saved font is untouched");
+    assert_eq!(embedded_of(&doc, 0).len(), 1);
+    // New characters go into a new font; the saved one stays as it was.
+    edit(&mut doc, 0, 2, "abxyz", Source::Installed).unwrap();
+    assert!(!doc.is_edited(saved_ref.num));
+    assert_eq!(embedded_of(&doc, 0).len(), 2);
+    // That new font is this session's, so further edits grow it rather than adding a third.
+    edit(&mut doc, 0, 3, "abpqr", Source::Installed).unwrap();
+    assert_eq!(embedded_of(&doc, 0).len(), 2);
+    assert!(!doc.is_edited(saved_ref.num));
+    assert_clean(&doc);
+    let read = read_back(&doc);
+    for t in ["abcd", "abdc", "abxyz", "abpqr"] {
+        assert!(read.contains(t), "{t} in {read}");
+    }
+}

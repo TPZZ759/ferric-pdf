@@ -19,7 +19,10 @@
 //! add their characters to the subset an earlier edit embedded, on this page or another, rewriting
 //! that font in place with the codes it already has kept as they are
 //! ([`pdfcraft_fonts::subset::extend`]), so a document that is edited again and again carries one
-//! growing font rather than one per edit. A character the subset has at another advance (a
+//! growing font rather than one per edit. Only a font the current, unsaved revision holds is grown
+//! (an incremental save would write the whole of a saved one again); a saved font still serves the
+//! characters it has, and the new ones go into a new subset, which later edits of the session grow.
+//! A character the subset has at another advance (a
 //! look-alike fitted to another original) gets a second code. More characters than one simple font
 //! holds (254) go into further simple fonts, because the callers show text one byte a character:
 //! the same [`Type3Fallback`] shape names every font and gives each character its font and code.
@@ -89,6 +92,10 @@ struct Candidate {
     embedded: Embedded,
     /// Its resource name in the edited page's fonts, if it has one.
     name: Option<String>,
+    /// Whether the font object is new or changed since the file was opened or last saved. Only
+    /// such a font is grown: rewriting one the file already holds appends all of it again to an
+    /// incremental save, where a new font costs only its own glyphs.
+    editable: bool,
 }
 
 /// The embedded subsets of design `key` in `fonts_res`, else (when the page has none) on the
@@ -101,7 +108,8 @@ fn candidates(doc: &Document, fonts_res: &Dict, key: u64) -> Vec<Candidate> {
             return;
         }
         if let Some(embedded) = subset::open_embedded(doc, font).filter(|e| e.existing.key() == key) {
-            found.push(Candidate { embedded, name });
+            let editable = doc.is_edited(font.num);
+            found.push(Candidate { embedded, name, editable });
         }
     };
     for (name, value) in fonts_res.iter() {
@@ -447,7 +455,7 @@ fn arrange(
     let mut work: Vec<Work> = Vec::new();
     let mut rest = pending.as_slice();
     for (ci, c) in found.iter().enumerate() {
-        let take = c.embedded.existing.room().min(rest.len());
+        let take = if c.editable { c.embedded.existing.room().min(rest.len()) } else { 0 };
         if take == 0 {
             continue;
         }
