@@ -90,18 +90,22 @@ impl Crop {
     /// upright): 0 reads left to right, 1 bottom to top, 2 right to left upside down, 3 top to
     /// bottom.
     pub fn turned(rect: &RotatedRect, quarter_turns: u8) -> Crop {
-        let (u, v) = match quarter_turns % 4 {
-            1 => (Vec2::from_xy(0.0, -1.0), Vec2::from_xy(1.0, 0.0)),
-            2 => (Vec2::from_xy(-1.0, 0.0), Vec2::from_xy(0.0, -1.0)),
-            3 => (Vec2::from_xy(0.0, 1.0), Vec2::from_xy(-1.0, 0.0)),
-            _ => (Vec2::from_xy(1.0, 0.0), Vec2::from_xy(0.0, 1.0)),
+        let want = match quarter_turns % 4 {
+            1 => Vec2::from_xy(0.0, -1.0),
+            2 => Vec2::from_xy(-1.0, 0.0),
+            3 => Vec2::from_xy(0.0, 1.0),
+            _ => Vec2::from_xy(1.0, 0.0),
         };
+        // Along the box's own side nearest that direction (a crooked line stays one line).
+        let up = rect.up_axis();
+        let right = Vec2::from_xy(-up.y, up.x);
+        let (w, h) = (rect.width().max(1.0), rect.height().max(1.0));
+        let sides = [(right, w, h), (Vec2::from_xy(-right.x, -right.y), w, h), (up, h, w), (Vec2::from_xy(-up.x, -up.y), h, w)];
+        let dot = |a: Vec2| a.x * want.x + a.y * want.y;
+        let (u, lu, lv) = sides.into_iter().fold(sides[0], |best, s| if dot(s.0) > dot(best.0) { s } else { best });
+        // Down the letters: a quarter turn clockwise from the reading direction (y down).
+        let v = Vec2::from_xy(-u.y, u.x);
         let c = rect.center();
-        let extent = |axis: Vec2| {
-            let d: Vec<f32> = rect.corners().iter().map(|p| (p.x - c.x) * axis.x + (p.y - c.y) * axis.y).collect();
-            (d.iter().copied().fold(f32::NEG_INFINITY, f32::max) - d.iter().copied().fold(f32::INFINITY, f32::min)).max(1.0)
-        };
-        let (lu, lv) = (extent(u), extent(v));
         let width = ((HEIGHT as f32 * lu / lv).round() as usize).clamp(8, MAX_WIDTH);
         Crop { center: Vec2::from_xy(c.x, c.y), u, v, lu, lv, width }
     }
@@ -978,6 +982,15 @@ mod tests {
         assert_eq!(up.middle(20.0), up);
         // Read across the line it is shorter than high.
         assert!(!Crop::turned(&r, 0).along_text());
+        // A crooked line is cut along its own slope, either way round.
+        let (sn, cs) = 8f32.to_radians().sin_cos();
+        let crooked = RotatedRect::new(PointF::from_yx(50.0, 100.0), Vec2::from_xy(sn, -cs), 200.0, 20.0);
+        for k in [0, 2] {
+            let c = Crop::turned(&crooked, k);
+            let (x0, y0) = c.point(0.0, 0.5);
+            let (x1, y1) = c.point(1.0, 0.5);
+            assert!(c.along_text() && ((y1 - y0) / (x1 - x0) - 8f32.to_radians().tan()).abs() < 1e-3, "{k}: {c:?}");
+        }
         let flipped = Crop::turned(&upright(100.0, 50.0, 200.0, 20.0), 2);
         assert_eq!(flipped.point(0.0, 0.0), (200.0, 60.0));
     }
