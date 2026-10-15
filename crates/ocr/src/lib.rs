@@ -17,6 +17,7 @@
 mod det;
 mod image;
 mod mixed;
+mod order;
 mod prep;
 mod rec;
 
@@ -337,41 +338,12 @@ fn skew(lines: &[Line]) -> f32 {
     slopes.get(slopes.len() / 2).copied().unwrap_or(0.0).clamp(-0.2, 0.2)
 }
 
-/// Put lines in reading order: top to bottom, and lines side by side on the page (at the same
-/// height, within half a line) left to right, or right to left. Positions are measured along and
-/// across the page's text direction ([`skew`]), so a crooked scan reads in the same order.
+/// Put lines in reading order ([`order`]), measured along and across the page's text direction
+/// ([`skew`]), so a crooked scan reads in the same order.
 fn reading_order(mut lines: Vec<Line>, rtl: bool) -> Vec<Line> {
     lines.retain(|l| !l.words.is_empty());
     let slope = skew(&lines);
-    let norm = (1.0 + slope * slope).sqrt();
-    /// A line's centre along the lines and down the page, and its height, deskewed.
-    struct Place {
-        along: f32,
-        down: f32,
-        height: f32,
-    }
-    let place = |l: &Line| {
-        let b = l.bounds();
-        let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-        let height = l.words.iter().map(|w| w.rect[3] - w.rect[1]).fold(0f32, f32::max) / norm;
-        Place { along: (cx + cy * slope) / norm, down: (cy - cx * slope) / norm, height }
-    };
-    let mut placed: Vec<(Place, Line)> = lines.into_iter().map(|l| (place(&l), l)).collect();
-    placed.sort_by(|a, b| a.0.down.total_cmp(&b.0.down));
-    let mut rows: Vec<Vec<(Place, Line)>> = Vec::new();
-    for item in placed {
-        let joins = rows.last().and_then(|row| row.first()).is_some_and(|(f, _)| (item.0.down - f.down).abs() <= 0.5 * f.height.min(item.0.height));
-        match rows.last_mut() {
-            Some(row) if joins => row.push(item),
-            _ => rows.push(vec![item]),
-        }
-    }
-    rows.into_iter()
-        .flat_map(|mut row| {
-            row.sort_by(|a, b| if rtl { b.0.along.total_cmp(&a.0.along) } else { a.0.along.total_cmp(&b.0.along) });
-            row.into_iter().map(|(_, l)| l)
-        })
-        .collect()
+    order::reading_order(lines, slope, rtl)
 }
 
 /// How a scan is cleaned up before it is read. Each step looks at the page first and leaves it
