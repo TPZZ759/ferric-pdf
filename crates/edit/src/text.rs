@@ -2156,8 +2156,9 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
 
 /// Edit line `index` of `lines` (the page's [`text_lines`]) to read `text` by patching the
 /// operators that show it ([`patch::patch_line`]): `None` when it can't be patched, or would then
-/// end past `limit` (along the line's baseline from where it starts, see [`geometry::Frame`]). A copy of the line drawn over it (fake bold, a hidden text
-/// layer) would still show the old text, so such lines aren't patched.
+/// end past `limit` (along the line's baseline from where it starts, see [`geometry::Frame`]).
+/// Copies of the line drawn over it with the same text (fake bold, a shadow, an outline) are
+/// patched the same way; when one of them can't be, nothing is.
 fn patched_line(
     doc: &mut Document,
     page: usize,
@@ -2168,10 +2169,9 @@ fn patched_line(
 ) -> Result<Option<LineEdit>, EditError> {
     // Recognised text over a scan is edited by repainting the scan (crate::scan), never patched.
     let Some(target) = lines.get(index).filter(|l| !l.scanned) else { return Ok(None) };
-    let copies: Vec<TextLine> = lines.iter().filter(|l| l.text.trim() == target.text.trim()).cloned().collect();
-    if copies.len() > 1 && coincident_ops(&copies, &[target]).iter().any(|op| !target.ops.contains(op)) {
-        return Ok(None);
-    }
+    // Other copies of the line drawn over it (fake bold, a shadow or an outline in another colour or
+    // font): each is patched the same way, so they still read and look as one line.
+    let copies = line_copies(lines, index);
     let p = page_dict(doc, page)?;
     let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     let fonts_res = font_resources(doc, &res);
@@ -2216,21 +2216,39 @@ fn patched_line(
             substituted = Some(made.label.clone());
             Some(patch::WordFont { name: name.clone(), size: s.state.size, glyphs })
         };
-        patch::patch_line(target, text, &ops, &shown, &cx, &mut fallback)
+        let mut all = Vec::with_capacity(copies.len() + 1);
+        for line in std::iter::once(target).chain(copies.iter().filter_map(|i| lines.get(*i))) {
+            all.push((line, patch::patch_line(line, text, &ops, &shown, &cx, &mut fallback)));
+        }
+        all
     };
     let refuse = |doc: &mut Document| {
         *doc = before.clone();
         Ok(None)
     };
-    let (mut edits, right) = match outcome {
-        Err(_) => return refuse(doc),
-        Ok(patch::Patch::Same) => return Ok(Some(LineEdit { substituted: None })),
-        Ok(patch::Patch::Ops { edits, right }) => (edits, right),
-    };
-    if let (Some(limit), Some(right)) = (limit, right)
-        && right > limit
-    {
-        return refuse(doc);
+    let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
+    for (line, result) in outcome {
+        let (line_edits, right) = match result {
+            Err(_) => return refuse(doc),
+            Ok(patch::Patch::Same) => continue,
+            Ok(patch::Patch::Ops { edits, right }) => (edits, right),
+        };
+        // A copy may grow as far past its own end as the line may past its end.
+        let limit = limit.map(|l| l - target.origin.frame.u[1] + line.origin.frame.u[1]);
+        if let (Some(limit), Some(right)) = (limit, right)
+            && right > limit
+        {
+            return refuse(doc);
+        }
+        for (op, v) in line_edits {
+            if edits.insert(op, v).is_some() {
+                // Two copies drawn by one operator can't be patched one by one.
+                return refuse(doc);
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Ok(Some(LineEdit { substituted: None }));
     }
     let new_data = splice(&pieces, &ops, |i| match edits.remove(&i) {
         Some(v) => (v, false),
@@ -2476,6 +2494,20 @@ fn coincident_ops(lines: &[TextLine], members: &[&TextLine]) -> std::collections
         }
     }
     drop
+}
+
+/// The other lines drawn over line `index` with the same text: a fake-bold second copy, a shadow,
+/// an outline in another colour or font. Their own boxes cover more than half of the smaller one,
+/// as in [`coincident_ops`].
+fn line_copies(lines: &[TextLine], index: usize) -> Vec<usize> {
+    let Some(target) = lines.get(index) else { return Vec::new() };
+    let text = target.text.trim();
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| *i != index && !l.scanned && l.text.trim() == text && geometry::overlap(&target.origin.frame, &l.origin.frame) > 0.5)
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// The paragraphs on a page (0-based).

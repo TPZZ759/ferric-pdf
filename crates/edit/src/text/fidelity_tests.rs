@@ -407,3 +407,24 @@ fn only_the_word_its_font_lacks_goes_to_the_fallback_face() {
     assert!(c.starts_with("BT /F2 12 Tf 72 700 Td") && c.contains("/PCEdGlyphs 12 Tf") && c.contains("/F2 12 Tf"), "{c}");
     assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "ab bay");
 }
+
+#[test]
+fn every_copy_of_a_line_drawn_over_itself_is_patched_alike() {
+    // Fake bold: the line drawn twice, the second copy a third of a point to the right, and a
+    // shadow copy in another colour. A retyped word changes every copy, each where it was.
+    let mut doc = helvetica_page(
+        "BT /F1 12 Tf 72 700 Td (Hello world) Tj ET BT /F1 12 Tf 72.3 700 Td (Hello world) Tj ET 0 0 1 rg BT /F1 12 Tf 72.6 699.7 Td (Hello world) Tj ET",
+    );
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "Hello world");
+    replace_block(&mut doc, 0, 0, "Hello dlrow").unwrap();
+    let doc = reopen(&doc);
+    let lines = text_lines(&doc, 0).unwrap();
+    let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, ["Hello dlrow"; 3]);
+    let starts: Vec<f64> = lines.iter().map(|l| l.rect[0]).collect();
+    assert!((starts[1] - starts[0] - 0.3).abs() < 1e-3 && (starts[2] - starts[0] - 0.6).abs() < 1e-3, "{starts:?}");
+    assert_eq!(lines[2].color, [0.0, 0.0, 1.0]);
+    // Patched, not rewritten: every copy keeps its own text object.
+    let c = content(&doc);
+    assert_eq!(c.matches("BT").count(), 3, "{c}");
+}
