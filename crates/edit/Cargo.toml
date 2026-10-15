@@ -32,6 +32,8 @@ zune-core = { version = "0.5", default-features = false, features = ["std"] }
 unicode-bidi = "0.3"
 # Reading back characters fonts map glyphs to (presentation forms, radicals); already in the tree.
 unicode-normalization = "0.1"
+# Find & Replace with a regular expression (linear-time matching, size-limited patterns). MIT OR Apache-2.0.
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 
 [dev-dependencies]
 hayro-syntax = { workspace = true }

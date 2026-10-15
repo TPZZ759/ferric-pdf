@@ -721,6 +721,8 @@ mod forms;
 // Edit text over the page's own content and the forms it draws (`forms` numbers the page's own
 // lines first, exactly as `text` does).
 pub use forms::{clear_block, replace_block, replace_line, replace_word, rewrite_block, text_blocks, text_edit_layout, text_lines};
+pub mod find_replace;
+pub use find_replace::{FindOptions, Found, Occurrence, ReplaceReport};
 pub mod scan;
 pub use scan::{ScanInk, ScanLook, Weight, edit_scanned, scan_look};
 mod words;
