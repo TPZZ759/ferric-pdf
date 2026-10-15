@@ -31,6 +31,30 @@ impl Rgb {
         (width.checked_mul(height).filter(|n| *n > 0) == Some(px.len())).then_some(Rgb { width, height, channels: 1, px })
     }
 
+    /// The image turned `quarter_turns` quarter turns clockwise (`None` when it holds more than
+    /// `max_pixels` pixels).
+    pub fn turned(&self, quarter_turns: u8, max_pixels: usize) -> Option<Rgb> {
+        let (w, h, c) = (self.width, self.height, self.channels);
+        let n = w.checked_mul(h).filter(|n| *n <= max_pixels)?;
+        let k = quarter_turns % 4;
+        let (nw, nh) = if k % 2 == 1 { (h, w) } else { (w, h) };
+        let mut px = Vec::with_capacity(n.checked_mul(c)?);
+        for y in 0..nh {
+            for x in 0..nw {
+                // The source pixel under (x, y) of the turned image.
+                let (sx, sy) = match k {
+                    1 => (y, h - 1 - x),
+                    2 => (w - 1 - x, h - 1 - y),
+                    3 => (w - 1 - y, x),
+                    _ => (x, y),
+                };
+                let i = (sy * w + sx) * c;
+                px.extend_from_slice(self.px.get(i..i + c).unwrap_or(&[255, 255, 255][..c.min(3)]));
+            }
+        }
+        Some(Rgb { width: nw, height: nh, channels: c, px })
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }
@@ -82,6 +106,22 @@ mod tests {
         assert!(Rgb::grey(vec![0; 4], 2, 2).is_some());
         assert!(Rgb::grey(vec![0; 5], 2, 2).is_none());
         assert!(Rgb::grey(Vec::new(), 0, 0).is_none());
+    }
+
+    #[test]
+    fn turns_by_quarter_turns_clockwise() {
+        // 2 × 1: black, white.
+        let img = Rgb::new(&[0, 255], 2, 1).unwrap();
+        let cw = img.turned(1, 100).unwrap();
+        assert_eq!((cw.width(), cw.height()), (1, 2));
+        // Turned clockwise, the left (black) pixel is on top.
+        assert_eq!((cw.pixel(0, 0), cw.pixel(0, 1)), ([0.0; 3], [255.0; 3]));
+        let ccw = img.turned(3, 100).unwrap();
+        assert_eq!((ccw.pixel(0, 0), ccw.pixel(0, 1)), ([255.0; 3], [0.0; 3]));
+        let half = img.turned(2, 100).unwrap();
+        assert_eq!((half.pixel(0, 0), half.pixel(1, 0)), ([255.0; 3], [0.0; 3]));
+        assert_eq!(img.turned(4, 100).unwrap().pixel(0, 0), [0.0; 3]);
+        assert!(img.turned(1, 1).is_none(), "too large");
     }
 
     #[test]

@@ -725,6 +725,8 @@ pub mod find_replace;
 pub use find_replace::{FindOptions, Found, Occurrence, ReplaceReport};
 pub mod scan;
 pub use scan::{ScanInk, ScanLook, Weight, edit_scanned, scan_look};
+pub mod recognized;
+pub use recognized::{RecognizedWord, ocr_suspects, recognized_words};
 mod words;
 pub use words::{WordBox, word_boxes};
 pub mod added;

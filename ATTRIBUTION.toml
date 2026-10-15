@@ -3456,6 +3456,32 @@ usage = "Scan & OCR: the characters it reads: Thai text (cargo xtask models)"
 sha256 = "f6ba7fefc38ca1ff398ddafa75d67d16e0b3757c4e6c833adffee98a981766c9"
 
 [[fetched]]
+file = "ppocr-rec-hebrew.onnx"
+url = "https://huggingface.co/Rivok/paddleocr-hebrew/resolve/5086059bc0475771e86d2020d82710e634e44caa/mobile-word/rec.onnx"
+title = "paddleocr-hebrew mobile word recognition model (PP-OCRv5 mobile PPLCNetV3, fine-tuned for Hebrew)"
+author = "Rivok Labs (paddleocr-hebrew contributors); base model by the PaddlePaddle Authors (PaddleOCR)"
+source = "https://huggingface.co/Rivok/paddleocr-hebrew (mobile-word/, revision 5086059bc0475771e86d2020d82710e634e44caa; code and NOTICE: https://github.com/RivoksLab/paddleocr-hebrew at 849c4725e03c202101ddae569e1e9be9f7b9d47c)"
+licence = "Apache-2.0"
+licence_url = "https://www.apache.org/licenses/LICENSE-2.0.txt"
+licence_sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+kind = "model"
+usage = "Scan & OCR: reads Hebrew text, word by word (cargo xtask models)"
+sha256 = "f4018b7f6d1a87cd09ef7184286898186036c06dd9c90edb3971dda0f0aba4f9"
+
+[[fetched]]
+file = "ppocr-rec-hebrew.txt"
+url = "https://huggingface.co/Rivok/paddleocr-hebrew/resolve/5086059bc0475771e86d2020d82710e634e44caa/charset_v2f.txt"
+title = "paddleocr-hebrew character list (120 characters)"
+author = "Rivok Labs (paddleocr-hebrew contributors)"
+source = "https://huggingface.co/Rivok/paddleocr-hebrew (revision 5086059bc0475771e86d2020d82710e634e44caa)"
+licence = "Apache-2.0"
+licence_url = "https://www.apache.org/licenses/LICENSE-2.0.txt"
+licence_sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+kind = "model"
+usage = "Scan & OCR: the characters the Hebrew model reads (cargo xtask models)"
+sha256 = "1bdb9e6baaf155ba0661c1a0687bd84ad2bb140a912e0a7c8e5c10eb496b4766"
+
+[[fetched]]
 file = "ppocr-rec-tamil.onnx"
 url = "https://huggingface.co/PaddlePaddle/ta_PP-OCRv5_mobile_rec_onnx/resolve/0db89798af0d5218fad9ea7ace0557526e9077f1/inference.onnx"
 title = "PP-OCRv5 Tamil text recognition model"

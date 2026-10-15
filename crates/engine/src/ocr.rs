@@ -171,7 +171,8 @@ impl OcrJob {
             };
             // Words the page's own text already has are not added a second time.
             let (fresh, already): (Vec<_>, Vec<_>) = read.words().partition(|w| covered(w.rect.map(|v| v / scale), &existing) < ALREADY_ON_PAGE);
-            let words = fresh.into_iter().map(|w| PlacedWord::place(w, to_user)).collect();
+            // A page scanned sideways or upside down reads as it was turned to read it.
+            let words = fresh.into_iter().map(|w| PlacedWord::place_turned(w, to_user, read.orientation)).collect();
             out.push(OcrPage {
                 page,
                 words,

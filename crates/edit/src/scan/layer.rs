@@ -81,7 +81,12 @@ pub(crate) fn rewrite(old: &[&ShownWord], ops: &[Op], lines: &[Vec<LayerWord>]) 
         })
         .collect();
     let inverse = Matrix(first.ctm).invert()?;
+    // The words written again count as checked: a recognised word's stored confidence (marked
+    // content around the old first word, see `crate::recognized`) doesn't carry over to them.
+    let mut checked = pdfcraft_cos::Dict::new();
+    checked.set(crate::recognized::CONFIDENCE_KEY.to_vec(), Object::Int(1));
     let mut new = vec![
+        Op::new("BDC", vec![Object::name("Span"), Object::Dict(checked)]),
         Op::new("Tc", vec![Object::Int(0)]),
         Op::new("Tw", vec![Object::Int(0)]),
         Op::new("Tz", vec![Object::Int(100)]),
@@ -124,6 +129,7 @@ pub(crate) fn rewrite(old: &[&ShownWord], ops: &[Op], lines: &[Vec<LayerWord>]) 
         }
         flush(&mut new, &mut run, &mut current);
     }
+    new.push(Op::new("EMC", Vec::new()));
     // Back to the state the first old word was drawn in, and to where it left the text position.
     new.extend(first.state.iter().cloned());
     new.push(Op::new("Tm", first.tlm.iter().map(|v| num(*v)).collect()));
@@ -226,9 +232,12 @@ mod tests {
         assert_eq!(layer.fonts[0].1, ["H", "i", "y", "o", "u"]);
         let first = &layer.replace[&1];
         let names: Vec<&[u8]> = first.iter().map(|o| o.op.as_slice()).collect();
-        assert_eq!(names, [&b"Tc"[..], b"Tw", b"Tz", b"Ts", b"Tm", b"Tf", b"Tj", b"Tm", b"Tj", b"Tf", b"Tm", b"TJ"]);
+        assert_eq!(names, [&b"BDC"[..], b"Tc", b"Tw", b"Tz", b"Ts", b"Tm", b"Tf", b"Tj", b"Tm", b"Tj", b"EMC", b"Tf", b"Tm", b"TJ"]);
+        // The words written again are marked checked: no recognition confidence carries over.
+        let props = first[0].operands[1].as_dict().unwrap();
+        assert_eq!(props.get(crate::recognized::CONFIDENCE_KEY).and_then(Object::as_f64), Some(1.0));
         // "Hi": two one-em glyphs over 20 units, an em of 12.
-        assert_eq!(first[4].nums::<6>().unwrap(), [10.0, 0.0, 0.0, 12.0, 100.0, 50.0]);
+        assert_eq!(first[5].nums::<6>().unwrap(), [10.0, 0.0, 0.0, 12.0, 100.0, 50.0]);
         // Back to 5 + 20 units along the old line matrix: -25 × 1000 / 10.
         let back = first.last().unwrap().operands[0].as_array().unwrap()[0].as_f64().unwrap();
         assert!((back + 2500.0).abs() < 1e-9, "{back}");
