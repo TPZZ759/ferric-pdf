@@ -10,7 +10,7 @@
 //!
 //! One recognition model reads Chinese, Japanese and the Latin alphabet with its accents (French,
 //! German, Polish, Czech, Turkish, …); optional script packs read Korean, Cyrillic, Arabic,
-//! Devanagari, Thai, Tamil, Telugu and Greek ([`Script`]).
+//! Devanagari, Thai, Tamil, Telugu, Greek and Hebrew ([`Script`]).
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -58,10 +58,12 @@ pub enum Script {
     Tamil,
     Telugu,
     Greek,
+    /// Hebrew (and Latin words in Hebrew text); read word by word.
+    Hebrew,
 }
 
 impl Script {
-    pub const ALL: [Script; 10] = [
+    pub const ALL: [Script; 11] = [
         Script::Main,
         Script::Korean,
         Script::Cyrillic,
@@ -72,9 +74,11 @@ impl Script {
         Script::Tamil,
         Script::Telugu,
         Script::Greek,
+        Script::Hebrew,
     ];
 
-    /// The model's file name without extension: `<stem>.onnx` and its `<stem>.yml`.
+    /// The model's file name without extension: `<stem>.onnx` and its character list,
+    /// `<stem>.yml` (PaddleOCR's `inference.yml`) or `<stem>.txt` (one character a line).
     pub fn stem(self) -> &'static str {
         match self {
             Script::Main => "ppocr-rec",
@@ -87,12 +91,19 @@ impl Script {
             Script::Tamil => "ppocr-rec-tamil",
             Script::Telugu => "ppocr-rec-telugu",
             Script::Greek => "ppocr-rec-greek",
+            Script::Hebrew => "ppocr-rec-hebrew",
         }
     }
 
     /// Whether lines are read right to left.
     pub fn rtl(self) -> bool {
-        self == Script::Arabic
+        matches!(self, Script::Arabic | Script::Hebrew)
+    }
+
+    /// Whether the model reads single words (cut out of a line at the gaps between them) rather
+    /// than whole lines, and gives each in logical order.
+    fn word_by_word(self) -> bool {
+        self == Script::Hebrew
     }
 }
 
@@ -124,6 +135,7 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("gl", "Galician"),
     ("de", "German"),
     ("el", "Greek"),
+    ("he", "Hebrew"),
     ("hi", "Hindi"),
     ("hu", "Hungarian"),
     ("is", "Icelandic"),
@@ -184,6 +196,7 @@ pub fn script(language: &str) -> Option<Script> {
         "ta" => Script::Tamil,
         "te" => Script::Telugu,
         "el" => Script::Greek,
+        "he" => Script::Hebrew,
         l if LANGUAGES.iter().any(|x| x.0 == l) => Script::Main,
         _ => return None,
     })
@@ -241,8 +254,8 @@ impl Models {
     /// The recognition model and character list for `script`, if installed.
     pub fn recognizer(&self, script: Script) -> Option<(PathBuf, PathBuf)> {
         let onnx = self.dir.join(format!("{}.onnx", script.stem()));
-        let yml = self.dir.join(format!("{}.yml", script.stem()));
-        (onnx.is_file() && yml.is_file()).then_some((onnx, yml))
+        let list = ["yml", "txt"].iter().map(|e| self.dir.join(format!("{}.{e}", script.stem()))).find(|p| p.is_file())?;
+        onnx.is_file().then_some((onnx, list))
     }
 
     /// The accurate setting's models that are installed: detection, and recognition with its
@@ -457,9 +470,12 @@ fn load_model(p: &Path) -> Result<rten::Model, OcrError> {
     rten::Model::load_file(p).map_err(|e| OcrError::Load(p.display().to_string(), e.to_string()))
 }
 
-fn load_recognizer(onnx: &Path, yml: &Path) -> Result<rec::Recognizer, OcrError> {
-    let text = std::fs::read_to_string(yml).map_err(|e| OcrError::Load(yml.display().to_string(), e.to_string()))?;
-    let dict = rec::parse_dict(&text).map_err(|e| OcrError::Load(yml.display().to_string(), e))?;
+/// A recognition model and its character list: PaddleOCR's `inference.yml`, or a `.txt` list of
+/// one character a line.
+fn load_recognizer(onnx: &Path, list: &Path) -> Result<rec::Recognizer, OcrError> {
+    let text = std::fs::read_to_string(list).map_err(|e| OcrError::Load(list.display().to_string(), e.to_string()))?;
+    let dict = if list.extension().is_some_and(|e| e == "txt") { rec::parse_list(&text) } else { rec::parse_dict(&text) };
+    let dict = dict.map_err(|e| OcrError::Load(list.display().to_string(), e))?;
     Ok(rec::Recognizer::new(load_model(onnx)?, dict))
 }
 
@@ -482,7 +498,7 @@ const MIX_SAMPLE: usize = 4;
 const AUTO_SAMPLE: usize = 10;
 /// The script packs [`AUTO`] tries, in order: on a tie the earlier wins, so Russian, Ukrainian
 /// and Belarusian come before the other Cyrillic alphabets.
-const AUTO_ORDER: [Script; 9] = [
+const AUTO_ORDER: [Script; 10] = [
     Script::EastSlavic,
     Script::Cyrillic,
     Script::Korean,
@@ -492,6 +508,7 @@ const AUTO_ORDER: [Script; 9] = [
     Script::Tamil,
     Script::Telugu,
     Script::Greek,
+    Script::Hebrew,
 ];
 
 impl Ocr {
@@ -520,7 +537,11 @@ impl Ocr {
         }
         let name = LANGUAGES.iter().find(|(c, _)| self::script(c) == Some(script)).map_or("this language", |l| l.1);
         let (onnx, yml) = self.models.recognizer(script).ok_or_else(|| OcrError::NoLanguageModel(name.to_string()))?;
-        let r = Arc::new(load_recognizer(&onnx, &yml)?);
+        let mut r = load_recognizer(&onnx, &yml)?;
+        if script.word_by_word() {
+            r = r.word_by_word();
+        }
+        let r = Arc::new(r);
         packs.insert(script, r.clone());
         Ok(r)
     }
@@ -566,7 +587,13 @@ impl Ocr {
                 Some(s) if s != Script::Main => self.recognizer(s)?,
                 _ => main.clone(),
             };
-            orientation(&given, detector, &reader)?
+            let others = || -> Result<Vec<Arc<rec::Recognizer>>, OcrError> {
+                if chosen.is_some() {
+                    return Ok(Vec::new());
+                }
+                AUTO_ORDER.into_iter().filter(|s| self.models.recognizer(*s).is_some()).map(|s| self.recognizer(s)).collect()
+            };
+            orientation(&given, detector, &reader, others)?
         } else {
             0
         };
@@ -816,7 +843,12 @@ const ORIENT_MARGIN: f32 = 0.1;
 /// else it is upright or upside down; the longest few lines are read both ways and the surer
 /// reading wins (upright, or top to bottom as vertical writing reads, unless the other is surer
 /// by [`ORIENT_MARGIN`]).
-fn orientation(img: &image::Rgb, detector: &det::Detector, reader: &rec::Recognizer) -> Result<u8, OcrError> {
+fn orientation(
+    img: &image::Rgb,
+    detector: &det::Detector,
+    reader: &rec::Recognizer,
+    others: impl FnOnce() -> Result<Vec<Arc<rec::Recognizer>>, OcrError>,
+) -> Result<u8, OcrError> {
     let side = img.width().max(img.height()).max(1) as f32;
     let boxes = detector.detect(img, (ORIENT_SIDE / side).min(1.0)).map_err(OcrError::Recognize)?;
     let tall = |b: &rten_imageproc::RotatedRect| b.height() >= 1.5 * b.width();
@@ -829,19 +861,26 @@ fn orientation(img: &image::Rgb, detector: &det::Detector, reader: &rec::Recogni
     let mut sample: Vec<&rten_imageproc::RotatedRect> = boxes.iter().filter(|b| tall(b) == sideways).collect();
     sample.sort_by(|a, b| b.width().max(b.height()).total_cmp(&a.width().max(a.height())));
     sample.truncate(ORIENT_SAMPLE);
-    let score = |k: u8| -> Result<f32, OcrError> {
+    let score = |reader: &rec::Recognizer, k: u8| -> Result<f32, OcrError> {
         // The middle of each line, at most a dozen line heights of it, is enough to tell.
         let crops: Vec<rec::Crop> = sample.iter().map(|b| rec::Crop::turned(b, k)).filter(|c| c.along_text()).map(|c| c.middle(12.0)).collect();
         let reads = reader.read(img, &crops).map_err(OcrError::Recognize)?;
         let glyphs: Vec<&rec::Glyph> = reads.iter().flat_map(|l| &l.glyphs).filter(|g| !g.text.trim().is_empty()).collect();
         Ok(if glyphs.is_empty() { 0.0 } else { glyphs.iter().map(|g| g.prob).sum::<f32>() / glyphs.len() as f32 })
     };
-    let first = score(usual)?;
+    let first = score(reader, usual)?;
     // An upright page read surely needs no second reading.
     if !sideways && first >= 0.95 {
         return Ok(0);
     }
-    Ok(if score(other)? > first + ORIENT_MARGIN { other } else { usual })
+    // Otherwise each way up is read by every model at hand (with the language detected, the
+    // page may be in any script), and the surest reading counts.
+    let (mut up, mut turned) = (first, score(reader, other)?);
+    for r in others()? {
+        up = up.max(score(&r, usual)?);
+        turned = turned.max(score(&r, other)?);
+    }
+    Ok(if turned > up + ORIENT_MARGIN { other } else { usual })
 }
 
 /// A box `[left, top, right, bottom]` of an image turned `quarter_turns` clockwise (`w` × `h`

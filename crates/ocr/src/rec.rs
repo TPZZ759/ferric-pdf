@@ -45,6 +45,16 @@ pub(crate) fn parse_dict(yml: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// A character list given as plain text, one character a line (a trailing newline ends the
+/// list).
+pub(crate) fn parse_list(text: &str) -> Result<Vec<String>, String> {
+    let out: Vec<String> = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
+    if out.is_empty() || out.iter().all(String::is_empty) {
+        return Err("the model's character list is empty".into());
+    }
+    Ok(out)
+}
+
 /// Where a line box is cut from: its centre, the unit axes along (`u`, the reading direction)
 /// and across (`v`, top to bottom) the text, their lengths, and the width it is scaled to.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -595,15 +605,94 @@ pub(crate) fn kept(line: &LineRead) -> bool {
 pub(crate) struct Recognizer {
     model: rten::Model,
     dict: Vec<String>,
+    /// Reads single words, in logical order ([`Recognizer::word_by_word`]).
+    words: bool,
+}
+
+/// A gap in a line wider than this (pixels of the cut, which is [`HEIGHT`] high) separates words.
+const WORD_GAP: usize = 10;
+/// Most words read in one line by a word-by-word model.
+const MAX_WORDS: usize = 256;
+
+/// The words of a line, from its ink profile: runs of inked columns between gaps wider than
+/// [`WORD_GAP`], with a little paper either side (pixels of the cut).
+fn word_spans(ink: &[f32]) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let (mut start, mut last) = (None::<usize>, 0usize);
+    for (x, d) in ink.iter().enumerate() {
+        if *d <= 0.3 {
+            continue;
+        }
+        if let Some(s) = start
+            && x - last > WORD_GAP
+        {
+            spans.push((s, last));
+            start = None;
+        }
+        start.get_or_insert(x);
+        last = x;
+    }
+    if let Some(s) = start {
+        spans.push((s, last));
+    }
+    spans.into_iter().take(MAX_WORDS).map(|(a, b)| (a.saturating_sub(4), (b + 5).min(ink.len()))).collect()
 }
 
 impl Recognizer {
     pub fn new(model: rten::Model, dict: Vec<String>) -> Recognizer {
-        Recognizer { model, dict }
+        Recognizer { model, dict, words: false }
+    }
+
+    /// The model reads one word at a time and gives it in logical order (the Hebrew pack): each
+    /// line is cut into words at the gaps in its ink, each word read on its own, and its letters
+    /// spread over the word in visual order, as the other models give them.
+    pub fn word_by_word(mut self) -> Recognizer {
+        self.words = true;
+        self
     }
 
     /// Read each cut of `img`.
     pub fn read(&self, img: &Rgb, crops: &[Crop]) -> Result<Vec<LineRead>, String> {
+        let lines = self.read_cuts(img, crops)?;
+        if !self.words {
+            return Ok(lines);
+        }
+        // Each line's words, as cuts of their own.
+        let mut words: Vec<(usize, (f32, f32))> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let w = l.ink.len().max(1) as f32;
+            words.extend(word_spans(&l.ink).into_iter().map(|(a, b)| (i, (a as f32 / w, b as f32 / w))));
+        }
+        let cuts: Vec<Crop> = words.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
+        let reads = self.read_cuts(img, &cuts)?;
+        let mut out: Vec<LineRead> = lines.into_iter().map(|l| LineRead { glyphs: Vec::new(), confidence: 0.0, ink: l.ink }).collect();
+        for ((i, (a, b)), read) in words.into_iter().zip(reads) {
+            let shown: Vec<&Glyph> = read.glyphs.iter().filter(|g| !g.is_space()).collect();
+            if shown.is_empty() {
+                continue;
+            }
+            let text: String = shown.iter().map(|g| g.text.as_str()).collect();
+            let prob = shown.iter().map(|g| g.prob).sum::<f32>() / shown.len() as f32;
+            // Logical order to visual (the same turn takes either to the other).
+            let visual: Vec<char> = visual_to_logical(&text).chars().collect();
+            let Some(line) = out.get_mut(i) else { continue };
+            if !line.glyphs.is_empty() {
+                line.glyphs.push(Glyph { text: " ".into(), fu0: a, fu1: a, prob: 1.0 });
+            }
+            let step = (b - a) / visual.len().max(1) as f32;
+            for (k, c) in visual.iter().enumerate() {
+                let fu0 = a + k as f32 * step;
+                line.glyphs.push(Glyph { text: c.to_string(), fu0, fu1: fu0 + step, prob });
+            }
+        }
+        for l in &mut out {
+            l.confidence = confidence(&l.glyphs);
+        }
+        Ok(out)
+    }
+
+    /// Read each cut of `img` as a whole.
+    fn read_cuts(&self, img: &Rgb, crops: &[Crop]) -> Result<Vec<LineRead>, String> {
         let mut order: Vec<usize> = (0..crops.len()).collect();
         order.sort_by_key(|&i| crops.get(i).map_or(0, |c| c.width));
         let mut out: Vec<LineRead> = vec![LineRead::default(); crops.len()];
@@ -675,6 +764,21 @@ impl Recognizer {
 mod tests {
     use super::*;
     use rten_imageproc::PointF;
+
+    #[test]
+    fn plain_character_lists_and_word_gaps() {
+        assert_eq!(parse_list("א\nב\n'\n").unwrap(), ["א", "ב", "'"]);
+        assert_eq!(parse_list("a\r\nb").unwrap(), ["a", "b"]);
+        assert!(parse_list("").is_err() && parse_list("\n\n").is_err());
+        // Ink: a word of 20 columns, a gap of 15, a word of 6 with a 3-column gap inside.
+        let mut ink = vec![0.0f32; 60];
+        ink[5..25].iter_mut().for_each(|d| *d = 1.0);
+        ink[40..43].iter_mut().for_each(|d| *d = 1.0);
+        ink[46..49].iter_mut().for_each(|d| *d = 1.0);
+        assert_eq!(word_spans(&ink), [(1, 29), (36, 53)]);
+        assert!(word_spans(&[0.0; 10]).is_empty());
+        assert_eq!(word_spans(&[1.0; 3]), [(0, 3)]);
+    }
 
     #[test]
     fn parses_plain_and_quoted_items_up_to_the_end_of_the_list() {

@@ -82,8 +82,10 @@ pub(crate) fn owners(w: Writing, installed: &[Script]) -> Vec<Script> {
         Writing::Tamil => &[Script::Tamil],
         Writing::Telugu => &[Script::Telugu],
         Writing::Hangul => &[Script::Korean],
-        // No model reads Hebrew: none owns it.
-        Writing::Hebrew => return Vec::new(),
+        // Without the Hebrew pack no model reads Hebrew: none owns it.
+        Writing::Hebrew => {
+            return if installed.contains(&Script::Hebrew) { vec![Script::Hebrew] } else { Vec::new() };
+        }
     };
     let have: Vec<Script> = packs.iter().copied().filter(|s| installed.contains(s)).collect();
     if have.is_empty() { vec![Script::Main] } else { have }
@@ -500,6 +502,7 @@ mod tests {
         assert_eq!(owners(Writing::Greek, &[Script::Main]), [Script::Main]);
         assert_eq!(owners(Writing::Cyrillic, &installed), [Script::EastSlavic, Script::Cyrillic]);
         assert!(owners(Writing::Hebrew, &installed).is_empty());
+        assert_eq!(owners(Writing::Hebrew, &[Script::Main, Script::Hebrew]), [Script::Hebrew]);
     }
 
     #[test]
