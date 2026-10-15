@@ -302,3 +302,13 @@ fn a_styled_paragraph_draws_what_its_subset_lacks_with_the_installed_or_look_ali
     let c = content(&doc);
     assert!(c.contains("/PCEdGlyphs") && !c.contains("/PCEdHelvetica") && !c.contains("/PCEdTimes"), "{c}");
 }
+
+#[test]
+fn a_run_s_box_ends_at_its_last_glyph_not_where_a_closing_move_puts_the_text() {
+    // Ghostscript ends a run with an adjustment that moves back, to place what follows.
+    let doc = helvetica_page("BT /F1 10 Tf 72 700 Td [(width) 545.41] TJ ET");
+    let line = &text_lines(&doc, 0).unwrap()[0];
+    let glyphs = pdfcraft_fonts::pdf::standard_text_width("Helvetica", "width", 10.0);
+    assert!((line.rect[2] - (72.0 + glyphs)).abs() < 1e-6, "{:?} vs {glyphs}", line.rect);
+    assert!((line.rect[0] - 72.0).abs() < 1e-6);
+}

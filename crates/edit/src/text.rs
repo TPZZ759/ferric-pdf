@@ -797,9 +797,13 @@ fn interpret(
                 let mut text = String::new();
                 let mut decodable = true;
                 let mut x_text = 0.0;
+                // Where the glyphs start and end (adjustments before the first or after the last one
+                // move the text position, but nothing is drawn there).
+                let mut ink: Option<(f64, f64)> = None;
                 for p in &pieces {
                     match p {
                         Object::String(s) => {
+                            let start = x_text;
                             for (code, len) in m.codes(&s.bytes) {
                                 match m.text_of(code) {
                                     Some(t) => text.push_str(&t),
@@ -807,6 +811,10 @@ fn interpret(
                                 }
                                 let w = m.width(code) * ts.size + ts.char_spacing + if m.is_space(code, len) { ts.word_spacing } else { 0.0 };
                                 x_text += w * ts.scale;
+                            }
+                            if !s.bytes.is_empty() {
+                                let (lo, hi) = (start.min(x_text), start.max(x_text));
+                                ink = Some(ink.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
                             }
                         }
                         other => {
@@ -822,12 +830,17 @@ fn interpret(
                     }
                 }
                 tm = Matrix([1.0, 0.0, 0.0, 1.0, x_text, 0.0]).then(&tm);
-                // The box: from descent to ascent along the run.
+                // The box: from descent to ascent along the run, where its glyphs are (a TJ that ends
+                // by moving back, to place what follows, draws nothing there).
+                let (x0, x1) = match ink {
+                    Some((a, b)) if b > a + 1e-9 && x_text >= 0.0 => (a, b),
+                    _ => (0.0, x_text),
+                };
                 let corners = [
-                    trm0.apply(0.0, ts.rise + m.descent * ts.size),
-                    trm0.apply(x_text, ts.rise + m.descent * ts.size),
-                    trm0.apply(0.0, ts.rise + m.ascent * ts.size),
-                    trm0.apply(x_text, ts.rise + m.ascent * ts.size),
+                    trm0.apply(x0, ts.rise + m.descent * ts.size),
+                    trm0.apply(x1, ts.rise + m.descent * ts.size),
+                    trm0.apply(x0, ts.rise + m.ascent * ts.size),
+                    trm0.apply(x1, ts.rise + m.ascent * ts.size),
                 ];
                 let rect = corners
                     .iter()

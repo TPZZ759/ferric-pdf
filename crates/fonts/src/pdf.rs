@@ -859,10 +859,27 @@ impl Metrics {
         let mut out = Vec::with_capacity(text.len() * self.code_len);
         for ch in text.chars() {
             let code = *reverse.get(&ch)?;
-            let bytes = code.to_be_bytes();
-            out.extend_from_slice(&bytes[4 - self.code_len.clamp(1, 4)..]);
+            out.extend_from_slice(&self.code_bytes(code));
         }
         Some(out)
+    }
+
+    /// The bytes of `code` in a string: as long as the codespace range holding it says (an
+    /// embedded CMap may mix lengths, as UTF-8 CMaps do), else the font's code length.
+    fn code_bytes(&self, code: u32) -> Vec<u8> {
+        let be = code.to_be_bytes();
+        if let Codes::Ranges(ranges) = &self.codes {
+            for (len, lo, hi) in ranges {
+                let Some(bytes) = (*len <= 4).then(|| be.get(4 - len..)).flatten() else { continue };
+                if (*len == 4 || code >> (8 * len) == 0)
+                    && bytes.len() == lo.len()
+                    && bytes.iter().zip(lo.iter().zip(hi)).all(|(b, (l, h))| b >= l && b <= h)
+                {
+                    return bytes.to_vec();
+                }
+            }
+        }
+        be.get(4 - self.code_len.clamp(1, 4)..).unwrap_or_default().to_vec()
     }
 }
 
@@ -1745,5 +1762,18 @@ mod tests {
         diffs.set(b"Differences".to_vec(), Object::Array(vec![Object::Int(65), Object::name("W")]));
         assert!((font("Helvetica", Some(Object::Dict(diffs))).width(65) - 0.944).abs() < 1e-9);
         assert!((standard_text_width("Times-Roman", "aa", 10.0) - 8.88).abs() < 1e-9);
+    }
+
+    #[test]
+    fn codes_are_written_as_long_as_their_codespace_range() {
+        // A UTF-8 CMap's ranges: one byte for ASCII, two for Cyrillic.
+        let mut m = Metrics::fallback();
+        m.codes = Codes::Ranges(vec![(1, vec![0x00], vec![0x7F]), (2, vec![0xC2, 0x80], vec![0xDF, 0xBF])]);
+        m.code_len = 2;
+        assert_eq!(m.code_bytes(0x41), vec![0x41]);
+        assert_eq!(m.code_bytes(0xD0B0), vec![0xD0, 0xB0]);
+        // Round trip through the font's own code splitting.
+        let bytes = [m.code_bytes(0x41), m.code_bytes(0xD0B0)].concat();
+        assert_eq!(m.codes(&bytes), vec![(0x41, 1), (0xD0B0, 2)]);
     }
 }
