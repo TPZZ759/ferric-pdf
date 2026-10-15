@@ -311,6 +311,10 @@ fn diff(a: &[(bool, &str)], b: &[(bool, &str)]) -> Vec<Step> {
     steps
 }
 
+/// A word typed in: its place in the edit's units, its region, its glyph codes, its units' range
+/// once encoded, and whether the font's kerning set it.
+type NewWord = (usize, usize, Vec<Vec<u8>>, Range<usize>, bool);
+
 /// Pair kerning of the page's fonts by resource name: codes → adjustment in em (see
 /// [`pdfcraft_fonts::kerning`]).
 pub(super) type Kerning = HashMap<Vec<u8>, Box<dyn Fn(u32, u32) -> f64>>;
@@ -474,7 +478,7 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
         let mut new_pairs: HashMap<usize, usize> = HashMap::new();
         // Per new word: its place in `seq`, its region, its glyph codes, its units' range in
         // `encoded`, and whether the font's kerning set it.
-        let mut words: Vec<(usize, usize, Vec<Vec<u8>>, Range<usize>, bool)> = Vec::new();
+        let mut words: Vec<NewWord> = Vec::new();
         for (si, u) in seq.iter().enumerate() {
             if !matches!(u.kind, Kind::New) {
                 encoded.push(u.clone());
