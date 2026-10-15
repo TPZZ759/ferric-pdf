@@ -12,6 +12,9 @@ workspace = true
 pdfcraft-cos = { workspace = true }
 # Glyph outlines of the bundled script font (typed signatures); already in the tree via egui.
 skrifa = "0.44"
+# The standard 14 fonts' metrics (the PDF specification's AFM data, ATTRIBUTION.toml); already in the
+# tree through the renderer.
+hayro-interpret = { version = "0.7", default-features = false }
 # Arabic shaping for text written into PDFs; already in the tree via egui, on the same read-fonts.
 harfrust = "0.12"
 unicode-bidi = "0.3"

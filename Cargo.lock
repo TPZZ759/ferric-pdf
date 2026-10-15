@@ -3779,6 +3779,7 @@ name = "pdfcraft-fonts"
 version = "0.7.0"
 dependencies = [
  "harfrust",
+ "hayro-interpret",
  "pdfcraft-cos",
  "skrifa 0.44.0",
  "unicode-bidi",

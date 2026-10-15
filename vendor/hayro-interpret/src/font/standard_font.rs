@@ -49,6 +49,38 @@ pub enum StandardFont {
 }
 
 impl StandardFont {
+    /// The standard font a PostScript name (`/BaseFont`, without a subset tag) names exactly.
+    /// (PdfCraft patch: Edit text measures text set in the standard fonts with their metrics.)
+    pub fn from_postscript_name(name: &str) -> Option<StandardFont> {
+        Some(match name {
+            "Helvetica" => StandardFont::Helvetica,
+            "Helvetica-Bold" => StandardFont::HelveticaBold,
+            "Helvetica-Oblique" => StandardFont::HelveticaOblique,
+            "Helvetica-BoldOblique" => StandardFont::HelveticaBoldOblique,
+            "Courier" => StandardFont::Courier,
+            "Courier-Bold" => StandardFont::CourierBold,
+            "Courier-Oblique" => StandardFont::CourierOblique,
+            "Courier-BoldOblique" => StandardFont::CourierBoldOblique,
+            "Times-Roman" => StandardFont::TimesRoman,
+            "Times-Bold" => StandardFont::TimesBold,
+            "Times-Italic" => StandardFont::TimesItalic,
+            "Times-BoldItalic" => StandardFont::TimesBoldItalic,
+            "Symbol" => StandardFont::Symbol,
+            "ZapfDingbats" => StandardFont::ZapfDingBats,
+            _ => return None,
+        })
+    }
+
+    /// The advance of glyph `name` in the font's metrics, in 1000ths of an em. (PdfCraft patch.)
+    pub fn glyph_width(&self, name: &str) -> Option<f32> {
+        self.get_width(name)
+    }
+
+    /// The glyph name of `code` in the font's built-in encoding. (PdfCraft patch.)
+    pub fn builtin_glyph_name(&self, code: u8) -> Option<&'static str> {
+        self.code_to_name(code)
+    }
+
     pub(crate) fn code_to_name(&self, code: u8) -> Option<&'static str> {
         match self {
             Self::Symbol => symbol::get(code),

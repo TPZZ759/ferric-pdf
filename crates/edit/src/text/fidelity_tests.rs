@@ -1,0 +1,409 @@
+//! Regression tests for the style-match work on Edit text: word grouping, kerning, standard-14
+//! metrics, unusual font-setting paths, per-word fallback and styled lines.
+
+use std::sync::Arc;
+
+use pdfcraft_cos::{Document, SaveOptions, write_incremental};
+
+use super::*;
+
+/// A one-page PDF with `content` and the given objects after the page tree (object 5 onwards).
+/// `resources` is the page's resource dictionary.
+pub(super) fn page_with(content: &str, resources: &str, extra: &[String]) -> Document {
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources {resources} >>"),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+    ];
+    objs.extend(extra.iter().cloned());
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    Document::open(Arc::new(out)).unwrap()
+}
+
+/// A page whose `/F1` is Helvetica (no widths, WinAnsi).
+pub(super) fn helvetica_page(content: &str) -> Document {
+    page_with(content, "<< /Font << /F1 5 0 R >> >>", &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into()])
+}
+
+pub(super) fn reopen(doc: &Document) -> Document {
+    let bytes = write_incremental(doc, &SaveOptions::default()).unwrap();
+    Document::open(Arc::new(bytes)).unwrap()
+}
+
+/// The page's content streams decoded and joined.
+pub(super) fn content(doc: &Document) -> String {
+    let p = page_dict(doc, 0).unwrap();
+    content_streams(doc, &p.dict).into_iter().map(|(_, d)| String::from_utf8_lossy(&d).into_owned()).collect::<Vec<_>>().join("\n")
+}
+
+/// `FIDELITY_PDF=file FIDELITY_PAGE=n FIDELITY_PARA=k [FIDELITY_TEXT=new] cargo test -p pdfcraft-edit dump_edit -- --ignored --nocapture`
+/// prints the page's lines and paragraphs before and after paragraph `k` (1-based) is retyped.
+#[test]
+#[ignore = "diagnostic for real files"]
+fn dump_edit_from_env() {
+    let Ok(path) = std::env::var("FIDELITY_PDF") else { return };
+    let page: usize = std::env::var("FIDELITY_PAGE").ok().and_then(|p| p.parse().ok()).unwrap_or(1) - 1;
+    let para: usize = std::env::var("FIDELITY_PARA").ok().and_then(|p| p.parse().ok()).unwrap_or(1) - 1;
+    let mut doc = Document::open(Arc::new(std::fs::read(path).unwrap())).unwrap();
+    let dump = |doc: &Document, label: &str| {
+        let lines = text_lines(doc, page).unwrap();
+        println!("--- {label}: lines");
+        for (i, l) in lines.iter().enumerate() {
+            println!(
+                "{i:>3} {:?} font={} size={:.2} bt={} ops={:?} rect=[{:.1} {:.1} {:.1} {:.1}] color={:?}",
+                l.text.chars().take(60).collect::<String>(),
+                l.font,
+                l.size,
+                l.origin.bt_op,
+                l.ops.iter().take(6).collect::<Vec<_>>(),
+                l.rect[0],
+                l.rect[1],
+                l.rect[2],
+                l.rect[3],
+                l.color
+            );
+        }
+        println!("--- {label}: paragraphs");
+        for (i, b) in group_blocks(&lines).iter().enumerate() {
+            println!("{:>3} rows={:?} {:?}", i + 1, b.rows, b.text.chars().take(80).collect::<String>());
+        }
+    };
+    dump(&doc, "before");
+    let blocks = text_blocks(&doc, page).unwrap();
+    let b = &blocks[para];
+    let text = std::env::var("FIDELITY_TEXT").unwrap_or_else(|_| {
+        let mut words: Vec<String> = b.text.split(' ').map(str::to_string).collect();
+        let n = words.len();
+        if let Some(w) = (1..n).chain(0..1.min(n)).find(|&i| {
+            let w = &words[i];
+            w.chars().count() >= 3 && w.chars().all(char::is_alphabetic) && w.chars().rev().collect::<String>() != *w
+        }) {
+            words[w] = words[w].chars().rev().collect();
+        }
+        words.join(" ")
+    });
+    println!("new text: {text:?}");
+    // Why a patch is or isn't made.
+    let lines = text_lines(&doc, page).unwrap();
+    let p = page_dict(&doc, page).unwrap();
+    let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+    let fonts = font_resources(&doc, &res);
+    let streams = content_streams(&doc, &p.dict);
+    let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
+    let ops = pieces.parse().ops;
+    let shown = interpret(&doc, &ops, &fonts, &mut HashMap::new(), &mut Carry::new(), None, false);
+    let spacing = spacing::Spacing::observe(&ops, &shown);
+    let kerning = page_kerning(&doc, &fonts, shown.iter().map(|s| s.font.clone()));
+    let cx = patch::Context { spacing: &spacing, kerning: &kerning };
+    let change = one_line_change(&lines, b, &text, p.crop(&doc));
+    println!("one_line_change: {:?}", change.as_ref().map(|(l, t, limit)| (l, t.chars().take(60).collect::<String>(), limit)));
+    if let Some((li, t, limit)) = change {
+        let why = match patch::patch_line(&lines[li], &t, &ops, &shown, &cx, &mut |_, _| None) {
+            Ok(patch::Patch::Same) => "same".to_string(),
+            Ok(patch::Patch::Ops { right, edits }) => format!("ops {} right {right:?} limit {limit}", edits.len()),
+            Err(e) => e.to_string(),
+        };
+        println!("patch_line: {why}");
+    }
+    println!("result: {:?}", replace_block(&mut doc, page, para, &text));
+    dump(&doc, "after");
+}
+
+#[test]
+fn an_operator_that_draws_only_a_space_separates_two_words() {
+    let doc = helvetica_page("BT /F1 12 Tf 72 700 Td (Hello) Tj ( ) Tj (World) Tj ET");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "Hello World");
+    assert_eq!(lines[0].words.len(), 3);
+    assert_eq!(word_groups(&lines[0]), [0..1, 2..3]);
+    // Words drawn in pieces without a space between them still group, and a space at the end of
+    // a piece separates as before.
+    let doc = helvetica_page("BT /F1 12 Tf 72 700 Td (Hel) Tj (lo ) Tj (Wor) Tj (ld) Tj ET");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].text, "Hello World");
+    assert_eq!(word_groups(&lines[0]), [0..2, 2..4]);
+}
+
+#[test]
+fn words_typed_without_row_breaks_keep_the_rows_that_did_not_change() {
+    assert_eq!(with_rows("Hello world\nthis is fine", "Hello dlrow this is fine"), "Hello dlrow\nthis is fine");
+    assert_eq!(with_rows("one two\nthree four\nfive", "one two three ruof five"), "one two\nthree ruof\nfive");
+    // Any whitespace matches any whitespace; nothing changed keeps the rows as they were.
+    assert_eq!(with_rows("a  b\nc", "a b c"), "a  b\nc");
+    assert_eq!(with_rows("", "new"), "new");
+    assert_eq!(with_rows("old\ntext", ""), "");
+}
+
+#[test]
+fn a_word_drawn_in_two_placed_pieces_is_retyped_in_place() {
+    // Chrome draws a kerned "Ty" as "T", a move back, then the rest of the line.
+    let mut doc = helvetica_page("BT /F1 16 Tf 72 700 Td (T) Tj 8.6 0 Td (ypography is the art) Tj ET");
+    let before = text_lines(&doc, 0).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].text, "Typography is the art");
+    replace_line(&mut doc, 0, 0, "yhpargopyT is the art").unwrap();
+    let doc = reopen(&doc);
+    let after = text_lines(&doc, 0).unwrap();
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(after[0].text, "yhpargopyT is the art");
+    // Patched (the text object is still there with its two pieces), and what follows the word
+    // stays about where it was.
+    let c = content(&doc);
+    assert!(c.contains("(T)] TJ") && c.contains("( is the art) Tj"), "{c}");
+    // The same glyphs take the room the word took: the line keeps its length.
+    assert!((after[0].rect[2] - before[0].rect[2]).abs() < 0.01, "{:?} -> {:?} {c}", before[0].rect, after[0].rect);
+}
+
+#[test]
+fn a_line_whose_spaces_are_actual_text_spans_is_patched_around_them() {
+    // Chrome writes a space glyph its font maps to nothing inside an /ActualText span.
+    let mut doc = helvetica_page(r"BT /F1 12 Tf 72 700 Td (Hello) Tj /Span << /ActualText ( ) >> BDC (\003) Tj EMC (World) Tj ET");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].text, "Hello World");
+    replace_line(&mut doc, 0, 0, "Hello dlroW").unwrap();
+    let c = content(&reopen(&doc));
+    assert!(c.contains(r"/Span << /ActualText ( ) >> BDC (\003) Tj EMC (dlroW) Tj"), "{c:?}");
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "Hello dlroW");
+    // Spans of several glyphs (only the first reads as the span) are kept whole too.
+    let mut doc = helvetica_page("BT /F1 12 Tf 72 700 Td (Hello) Tj /Span << /ActualText ( ) >> BDC (\u{1}\u{2}\u{3}) Tj EMC (World) Tj ET");
+    replace_line(&mut doc, 0, 0, "Hello dlroW").unwrap();
+    assert!(content(&reopen(&doc)).contains("EMC (dlroW) Tj"), "{:?}", content(&doc));
+    // A word inside the span can't be changed glyph by glyph: the line is rewritten instead.
+    let mut doc = helvetica_page(r"BT /F1 12 Tf 72 700 Td (Hello) Tj /Span << /ActualText (fine) >> BDC (\003) Tj EMC ET");
+    replace_line(&mut doc, 0, 0, "Hello enif").unwrap();
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "Hello enif");
+}
+
+#[test]
+fn new_pairs_are_spaced_as_the_page_spaces_them() {
+    // The page kerns "To" by 70; the retyped word has that pair.
+    let mut doc = helvetica_page("BT /F1 20 Tf 72 700 Td [(T) 70 (o)] TJ ( Tall) Tj ET");
+    replace_line(&mut doc, 0, 0, "To Toll").unwrap();
+    let c = content(&reopen(&doc));
+    assert!(c.contains("[(T) 70 (o)] TJ"), "{c}");
+    assert!(c.contains("[( T) 70 (oll)] TJ"), "{c}");
+}
+
+#[test]
+fn a_font_set_by_a_graphics_state_is_the_line_s_font() {
+    // The text object's own Tf says Helvetica 12, but the graphics state then sets Courier 36.
+    let doc = page_with(
+        "/F1 12 Tf /GS1 gs BT 100 700 Td (I should be courier!) Tj ET",
+        "<< /Font << /F1 5 0 R >> /ExtGState << /GS1 << /Type /ExtGState /Font [6 0 R 36] >> >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".into(),
+        ],
+    );
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].base_font, "Courier");
+    assert!((lines[0].size - 36.0).abs() < 1e-6);
+    // Courier is 0.6 em a character: 20 characters at 36 pt.
+    assert!((lines[0].rect[2] - lines[0].rect[0] - 20.0 * 0.6 * 36.0).abs() < 0.5, "{:?}", lines[0].rect);
+    // Retyping a word patches it in Courier; rewriting the paragraph in a new width shows Courier too.
+    let mut patched = doc.clone();
+    replace_line(&mut patched, 0, 0, "I dluohs be courier!").unwrap();
+    let after = text_lines(&reopen(&patched), 0).unwrap();
+    assert_eq!((after[0].text.as_str(), after[0].base_font.as_str()), ("I dluohs be courier!", "Courier"));
+    let mut rewritten = doc.clone();
+    rewrite_block(&mut rewritten, 0, 0, Some("I should be courier! Yes."), &BlockStyle { width: Some(500.0), ..Default::default() }).unwrap();
+    let after = text_lines(&reopen(&rewritten), 0).unwrap();
+    assert!(after.iter().all(|l| l.base_font == "Courier"), "{after:?}");
+}
+
+#[test]
+fn a_new_pair_takes_the_embedded_font_s_kerning_when_the_page_kerns_with_it() {
+    use pdfcraft_cos::{Dict, ObjRef, Object, Stream};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Inter-Regular.ttf");
+    let face = pdfcraft_fonts::faces::Face::from_file(std::path::Path::new(path), "Inter", pdfcraft_fonts::faces::Source::LookAlike).unwrap();
+    let kern = face.kerning().expect("Inter kerns");
+    let n = |a: char, b: char| -kern.chars(a, b) * 1000.0;
+    assert!(n('A', 'V') > 5.0 && n('T', 'o') > 5.0 && n('V', 'A') > 5.0);
+    // The page kerns "AV" and "To" as the font does; "old" is retyped as "VAT".
+    let stream = format!("BT /F1 20 Tf 72 700 Td [(A) {} (V)] TJ ( ) Tj [(T) {} (o)] TJ ( old) Tj ET", n('A', 'V'), n('T', 'o'));
+    let mut doc = page_with(&stream, "<< /Font << /F1 5 0 R >> >>", &["<< >>".into()]);
+    let program = doc.add(Object::Stream(Stream::flate(Dict::new(), &std::fs::read(path).unwrap())));
+    let mut descriptor = Dict::new();
+    descriptor.set(b"Type".to_vec(), Object::name("FontDescriptor"));
+    descriptor.set(b"FontName".to_vec(), Object::name("Inter"));
+    descriptor.set(b"Flags".to_vec(), Object::Int(32));
+    descriptor.set(b"FontFile2".to_vec(), Object::Ref(program));
+    let mut font = Dict::new();
+    for (k, v) in [("Type", "Font"), ("Subtype", "TrueType"), ("BaseFont", "Inter"), ("Encoding", "WinAnsiEncoding")] {
+        font.set(k.as_bytes().to_vec(), Object::name(v));
+    }
+    font.set(b"FirstChar".to_vec(), Object::Int(32));
+    font.set(b"LastChar".to_vec(), Object::Int(126));
+    let widths = (32u8..=126).map(|c| Object::Real((face.advance(char::from(c)).unwrap_or(0.5) * 1000.0).round())).collect();
+    font.set(b"Widths".to_vec(), Object::Array(widths));
+    font.set(b"FontDescriptor".to_vec(), Object::Dict(descriptor));
+    doc.set(ObjRef::new(5, 0), Object::Dict(font));
+    replace_line(&mut doc, 0, 0, "AV To VAT").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "AV To VAT");
+    // The new "VA" pair is set with the font's kerning (the page follows it: no extra tracking).
+    let ops = pdfcraft_content::parse(content(&doc).as_bytes()).ops;
+    let tj = ops.iter().rev().find(|o| o.is("TJ")).and_then(|o| o.operands.first()).and_then(Object::as_array).cloned().unwrap();
+    let at = tj.iter().position(|o| o.as_string().is_some_and(|s| s.bytes.ends_with(b"V"))).unwrap();
+    let between = tj.get(at + 1).and_then(Object::as_f64).unwrap();
+    assert!((between - n('V', 'A')).abs() < 1.0, "{tj:?}");
+}
+
+#[test]
+fn a_word_holding_a_whole_actual_text_ligature_is_patched_and_the_span_goes_with_it() {
+    // Chrome draws "fi" as one ligature glyph marked with /ActualText (fi).
+    let mut doc = helvetica_page(r"BT /F1 12 Tf 72 700 Td (Hello ) Tj /Span << /ActualText (fi) >> BDC (\003) Tj EMC (rst) Tj ( one) Tj ET");
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "Hello first one");
+    replace_line(&mut doc, 0, 0, "Hello tsrif one").unwrap();
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    assert!(!c.contains("ActualText") && !c.contains("EMC") && c.contains("( one) Tj"), "{c:?}");
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "Hello tsrif one");
+}
+
+#[test]
+fn a_styled_paragraph_draws_what_its_subset_lacks_with_the_installed_or_look_alike_face() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Inter-Regular.ttf");
+    let face = pdfcraft_fonts::faces::Face::from_file(std::path::Path::new(path), "Inter", pdfcraft_fonts::faces::Source::LookAlike).unwrap();
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    // Two runs in two fonts on one row (the styled path); the second is a subset with "a" and "b".
+    let doc = page_with(
+        "BT /F1 12 Tf 72 700 Td (xy ) Tj /F2 12 Tf (ab) Tj ET",
+        "<< /Font << /F1 5 0 R /F2 6 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding >>"
+                .into(),
+        ],
+    );
+    let mut doc = doc;
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, "xy ab");
+    let edit = rewrite_block(&mut doc, 0, 0, Some("xy abz"), &BlockStyle::default()).unwrap();
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    assert!(edit.substituted.as_deref().is_some_and(|s| s.contains("Inter")), "{edit:?}");
+    let doc = reopen(&doc);
+    let read: String = text_lines(&doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("");
+    assert_eq!(read.replace(' ', ""), "xyabz");
+    // The missing letter is drawn by the face's glyphs, not by a standard-font stand-in.
+    let c = content(&doc);
+    assert!(c.contains("/PCEdGlyphs") && !c.contains("/PCEdHelvetica") && !c.contains("/PCEdTimes"), "{c}");
+}
+
+#[test]
+fn a_run_s_box_ends_at_its_last_glyph_not_where_a_closing_move_puts_the_text() {
+    // Ghostscript ends a run with an adjustment that moves back, to place what follows.
+    let doc = helvetica_page("BT /F1 10 Tf 72 700 Td [(width) 545.41] TJ ET");
+    let line = &text_lines(&doc, 0).unwrap()[0];
+    let glyphs = pdfcraft_fonts::pdf::standard_text_width("Helvetica", "width", 10.0);
+    assert!((line.rect[2] - (72.0 + glyphs)).abs() < 1e-6, "{:?} vs {glyphs}", line.rect);
+    assert!((line.rect[0] - 72.0).abs() < 1e-6);
+}
+
+/// A page whose `/F1` is Helvetica with a ToUnicode mapping codes A–E to the Hebrew letters
+/// alef–he, and `/F2` plain Helvetica.
+fn hebrew_page(content: &str) -> Document {
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange \
+                5 beginbfchar <41> <05D0> <42> <05D1> <43> <05D2> <44> <05D3> <45> <05D4> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end";
+    page_with(
+        content,
+        "<< /Font << /F1 5 0 R /F2 7 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        ],
+    )
+}
+
+#[test]
+fn a_latin_word_of_a_line_with_hebrew_is_patched_and_the_hebrew_stays_as_drawn() {
+    // Hebrew is drawn in display order: "אבג" as C B A.
+    let mut doc = hebrew_page("BT /F2 12 Tf 72 700 Td (Mixed: English then ) Tj /F1 12 Tf (CBA) Tj ET");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].text, "Mixed: English then \u{5d0}\u{5d1}\u{5d2}");
+    replace_line(&mut doc, 0, 0, "Mixed: hsilgnE then \u{5d0}\u{5d1}\u{5d2}").unwrap();
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    assert!(c.contains("(Mixed: hsilgnE then ) Tj") && c.contains("/F1 12 Tf (CBA) Tj"), "{c}");
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "Mixed: hsilgnE then \u{5d0}\u{5d1}\u{5d2}");
+}
+
+#[test]
+fn a_hebrew_word_rearranged_keeps_a_right_to_left_line_s_right_edge_and_is_patched() {
+    // A right-to-left line: "אבג דה" drawn as "ED CBA".
+    let mut doc = hebrew_page("BT /F1 12 Tf 72 700 Td (ED CBA) Tj ET");
+    let before = text_lines(&doc, 0).unwrap();
+    assert!(before[0].rtl);
+    assert_eq!(before[0].text, "\u{5d0}\u{5d1}\u{5d2} \u{5d3}\u{5d4}");
+    // Same letters, another order: the same room, so the patch keeps the right edge.
+    replace_line(&mut doc, 0, 0, "\u{5d2}\u{5d1}\u{5d0} \u{5d3}\u{5d4}").unwrap();
+    let doc = reopen(&doc);
+    let after = text_lines(&doc, 0).unwrap();
+    assert_eq!(after[0].text, "\u{5d2}\u{5d1}\u{5d0} \u{5d3}\u{5d4}");
+    assert!(content(&doc).contains("(ED ABC) Tj"), "{}", content(&doc));
+    assert!((after[0].rect[2] - before[0].rect[2]).abs() < 0.01);
+}
+
+/// `/F2`: a subset of Arial with "a" and "b"; `/F3`: another subset of Arial with "z".
+fn two_subsets_page(content: &str) -> Document {
+    page_with(
+        content,
+        "<< /Font << /F2 5 0 R /F3 6 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding >>"
+                .into(),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /GHIJKL+Arial /FirstChar 122 /LastChar 122 /Widths [500] /Encoding /WinAnsiEncoding >>"
+                .into(),
+        ],
+    )
+}
+
+#[test]
+fn a_word_its_subset_lacks_goes_to_another_subset_of_the_face_and_the_line_stays_patched() {
+    let mut doc = two_subsets_page("BT /F2 12 Tf 72 700 Td (ab ab) Tj ET");
+    let edit = replace_line(&mut doc, 0, 0, "ab z").unwrap();
+    assert_eq!(edit.substituted, None);
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    assert!(c.contains("[(ab ) /F3 12 Tf (z) /F2 12 Tf]") || c.contains("(ab ) Tj\n/F3 12 Tf\n(z) Tj\n/F2 12 Tf") || c.contains("/F3 12 Tf"), "{c}");
+    assert!(!c.contains("q\n"), "patched, not rewritten: {c}");
+    // The runs in two fonts read as one row of one paragraph.
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "ab z");
+}
+
+#[test]
+fn only_the_word_its_font_lacks_goes_to_the_fallback_face() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Inter-Regular.ttf");
+    let face = pdfcraft_fonts::faces::Face::from_file(std::path::Path::new(path), "Inter", pdfcraft_fonts::faces::Source::LookAlike).unwrap();
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    // Only /F2 (a, b) on the page: "bay" needs a "y" no font here has.
+    let mut doc = page_with(
+        "BT /F2 12 Tf 72 700 Td (ab ab) Tj ET",
+        "<< /Font << /F2 5 0 R >> >>",
+        &["<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding >>"
+            .into()],
+    );
+    let edit = replace_line(&mut doc, 0, 0, "ab bay").unwrap();
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    assert!(edit.substituted.as_deref().is_some_and(|s| s.contains("Inter")), "{edit:?}");
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    // The unchanged word keeps its glyphs in its own font; the new word is set in the fallback and
+    // the run's font comes back after it.
+    assert!(c.starts_with("BT /F2 12 Tf 72 700 Td") && c.contains("/PCEdGlyphs 12 Tf") && c.contains("/F2 12 Tf"), "{c}");
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "ab bay");
+}

@@ -1,10 +1,37 @@
-//! Arabic items too big for one Type 3 font. Shaped clusters and glyph outlines are injected here,
-//! so these run without the craft-fonts Arabic face. Shaping itself is covered by the face tests in
-//! `tests.rs`, which run where the face is built in.
+//! Arabic items: their glyphs as Type 3 fonts (the fallback, and `PDFCRAFT_TYPE3_FALLBACK=1`) and as
+//! embedded TrueType subsets. Shaped clusters and glyph outlines are injected here, so these run
+//! without the craft-fonts Arabic face. Shaping itself is covered by the face tests in `tests.rs`,
+//! which run where the face is built in.
 
 use std::cell::Cell;
 
 use super::*;
+
+/// [`draw_laid_shaped_as`] with Type 3 fonts: the tests below that count Type 3 glyphs.
+fn draw_laid_shaped(
+    doc: &mut Document,
+    t: &AddedText,
+    laid: &[LaidLine],
+    taken: &Dict,
+    fonts: &mut Dict,
+    out: &mut Vec<u8>,
+    outline: impl Fn(ShapedScript, u32) -> Result<GlyphOutline, GlyphError>,
+) -> Result<(), EditError> {
+    draw_laid_shaped_as(doc, t, laid, taken, fonts, out, outline, ShapedFonts::Type3)
+}
+
+/// [`draw_laid_shaped_as`] with embedded subsets, as an item is drawn.
+fn draw_embedded(
+    doc: &mut Document,
+    t: &AddedText,
+    laid: &[LaidLine],
+    taken: &Dict,
+    fonts: &mut Dict,
+    out: &mut Vec<u8>,
+    outline: impl Fn(ShapedScript, u32) -> Result<GlyphOutline, GlyphError>,
+) -> Result<(), EditError> {
+    draw_laid_shaped_as(doc, t, laid, taken, fonts, out, outline, ShapedFonts::Embedded)
+}
 
 /// Regression fingerprint for the small-item fixture: drawing bytes, font map and document
 /// objects, with generated streams decoded so Flate backend selection cannot change the hash.
@@ -254,4 +281,142 @@ fn a_font_name_the_page_already_uses_is_not_reused() {
     let second = fonts_of(&doc, &fonts)[0].0.clone();
     assert_ne!(second, first);
     assert!(second.starts_with(b"PCAr"), "{}", String::from_utf8_lossy(&second));
+}
+
+/// The fonts of an item by resource name, resolved.
+fn font_dicts(doc: &Document, fonts: &Dict) -> Vec<(Vec<u8>, Dict)> {
+    fonts.iter().map(|(name, font)| (name.clone(), doc.dict(font).unwrap())).collect()
+}
+
+/// A cluster showing `text` with the glyphs `ids` (each at offset 0), `advance` em wide.
+fn cluster_of(ids: &[u32], advance: f64, text: &str) -> ShapedCluster {
+    ShapedCluster { script: ShapedScript::Arabic, glyphs: ids.iter().map(|id| (*id, [0.0, 0.0])).collect(), advance, text: text.into() }
+}
+
+#[test]
+fn an_item_is_drawn_with_one_embedded_truetype_subset_that_passes_the_pdf_a_checks() {
+    // Letters, a space and a two-glyph ligature, as in the Type 3 golden test.
+    let space = ShapedCluster { script: ShapedScript::Arabic, glyphs: vec![(6, [0.0, 0.0])], advance: 0.25, text: " ".into() };
+    let ligature = ShapedCluster { script: ShapedScript::Arabic, glyphs: vec![(4, [0.0, 0.0]), (5, [-0.1, 0.2])], advance: 0.6, text: "لا".into() };
+    let mixed: LaidLine =
+        ("Hi ب".into(), false, vec![Piece::Latin("Hi ".into()), Piece::Shaped(vec![cluster(1, 0.5), cluster(2, 0.5), space, ligature])], 4.0);
+    let laid = vec![mixed, line(vec![cluster(2, 0.5), cluster(9, 0.75)], true)];
+    let mut doc = Document::new_empty();
+    let (mut fonts, mut out) = (Dict::new(), Vec::new());
+    draw_embedded(&mut doc, &item(), &laid, &Dict::new(), &mut fonts, &mut out, |_, id| Ok(boxed(0.5 + f64::from(id) * 0.01))).unwrap();
+    let made = font_dicts(&doc, &fonts);
+    assert_eq!(made.len(), 1);
+    let (name, font) = &made[0];
+    assert!(name.starts_with(b"PCAr"));
+    assert_eq!(font.name(b"Subtype"), Some(&b"TrueType"[..]));
+    assert!(font.get(b"CharProcs").is_none());
+    assert_eq!(pdfcraft_fonts::subset::audit(&doc, font), Vec::<String>::new());
+    // Five distinct clusters (the repeated one is shared): the codes 1.. in order of first use.
+    assert_eq!(font.int(b"LastChar"), Some(5));
+    let shown = glyphs_shown(&out);
+    assert_eq!(shown.iter().filter(|(font, _)| font.starts_with(b"PCAr")).map(|(_, code)| *code).collect::<Vec<_>>(), vec![1, 2, 3, 4, 2, 5]);
+    // Copy and search get the letters back: the ToUnicode map says what each code shows.
+    let m = pdfcraft_fonts::pdf::Metrics::from_dict(&doc, font);
+    assert_eq!(m.decode(&[1, 2, 3, 4]), "بب لا");
+    // The widths are the clusters' advances.
+    assert!((m.width(4) - 0.6).abs() < 1e-3 && (m.width(3) - 0.25).abs() < 1e-3);
+}
+
+#[test]
+fn a_clusters_glyphs_and_offsets_are_one_embedded_glyph() {
+    let ligature = ShapedCluster { script: ShapedScript::Arabic, glyphs: vec![(4, [0.0, 0.0]), (5, [-0.1, 0.2])], advance: 0.6, text: "لا".into() };
+    let laid = vec![("لا".into(), true, vec![Piece::Shaped(vec![ligature])], 0.6 * 14.0)];
+    let mut doc = Document::new_empty();
+    let (mut fonts, mut out) = (Dict::new(), Vec::new());
+    draw_embedded(&mut doc, &item(), &laid, &Dict::new(), &mut fonts, &mut out, |_, _| Ok(boxed(0.5))).unwrap();
+    let (_, font) = &font_dicts(&doc, &fonts)[0];
+    let ff = doc.resolve(doc.dict(font.get(b"FontDescriptor").unwrap()).unwrap().get(b"FontFile2").unwrap());
+    let Object::Stream(stream) = ff.as_ref() else { panic!("no program") };
+    let program = stream.decoded().unwrap();
+    let sfnt = skrifa::FontRef::new(&program).unwrap();
+    use skrifa::MetadataProvider;
+    struct Starts(Vec<(f32, f32)>);
+    impl skrifa::outline::OutlinePen for Starts {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.push((x, y));
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.push((x, y));
+        }
+        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn close(&mut self) {}
+    }
+    let mut pen = Starts(Vec::new());
+    sfnt.outline_glyphs().get(skrifa::GlyphId::new(1)).unwrap().draw(skrifa::instance::Size::unscaled(), &mut pen).unwrap();
+    // Two boxes (four corners each): one at the origin, one moved by (-0.1, 0.2) em = (-200, 400)
+    // units of 2000.
+    assert_eq!(pen.0.len(), 8, "{:?}", pen.0);
+    let near = |p: (f32, f32), q: (f32, f32)| (p.0 - q.0).abs() <= 1.0 && (p.1 - q.1).abs() <= 1.0;
+    assert!(pen.0.iter().any(|p| near(*p, (0.0, 0.0))) && pen.0.iter().any(|p| near(*p, (-200.0, 400.0))), "{:?}", pen.0);
+}
+
+#[test]
+fn more_than_254_distinct_glyphs_use_one_cid_font_with_identity_h() {
+    let n = 300usize;
+    let clusters: Vec<ShapedCluster> = (0..n)
+        .map(|i| cluster_of(&[1 + (i % 4) as u32], 0.5 + i as f64 * 1e-4, &char::from_u32(0x0621 + i as u32 % 100).unwrap_or('ب').to_string()))
+        .collect();
+    let laid = vec![line(clusters, false)];
+    let reads = Cell::new(0usize);
+    let mut doc = Document::new_empty();
+    let (mut fonts, mut out) = (Dict::new(), Vec::new());
+    draw_embedded(&mut doc, &item(), &laid, &Dict::new(), &mut fonts, &mut out, |_, _| {
+        reads.set(reads.get() + 1);
+        Ok(boxed(0.5))
+    })
+    .unwrap();
+    let made = font_dicts(&doc, &fonts);
+    assert_eq!(made.len(), 1, "one font, not one per 240 glyphs");
+    let (_, font) = &made[0];
+    assert_eq!(font.name(b"Subtype"), Some(&b"Type0"[..]));
+    assert_eq!(font.name(b"Encoding"), Some(&b"Identity-H"[..]));
+    assert_eq!(pdfcraft_fonts::subset::audit(&doc, font), Vec::<String>::new());
+    assert_eq!(reads.get(), 4);
+    // Two-byte codes, big-endian, in order of first use.
+    let mut codes = Vec::new();
+    for op in pdfcraft_content::parse(&out).ops {
+        if op.is("Tj")
+            && let Some(Object::String(s)) = op.operands.first()
+        {
+            codes.push(u16::from_be_bytes([s.bytes[0], s.bytes[1]]));
+        }
+    }
+    assert_eq!(codes, (1..=n as u16).collect::<Vec<_>>());
+    let m = pdfcraft_fonts::pdf::Metrics::from_dict(&doc, font);
+    assert!((m.width(300) - (0.5 + 299.0 * 1e-4)).abs() < 2e-3);
+}
+
+#[test]
+fn what_a_subset_cant_hold_is_drawn_as_type_3_and_a_failure_leaves_the_document_as_it_was() {
+    // A cluster without text can't get a ToUnicode entry: Type 3 holds it, as it always did.
+    let empty = ShapedCluster { script: ShapedScript::Arabic, glyphs: Vec::new(), advance: 0.0, text: String::new() };
+    let laid = vec![line(vec![empty, cluster(1, 0.5)], false)];
+    let mut doc = Document::new_empty();
+    let (mut fonts, mut out) = (Dict::new(), Vec::new());
+    draw_embedded(&mut doc, &item(), &laid, &Dict::new(), &mut fonts, &mut out, |_, _| Ok(boxed(0.5))).unwrap();
+    assert_eq!(font_dicts(&doc, &fonts)[0].1.name(b"Subtype"), Some(&b"Type3"[..]));
+    assert_eq!(glyphs_shown(&out).len(), 2);
+    // More distinct clusters than a CID font holds: Type 3 fonts of 240 as before.
+    let n = pdfcraft_fonts::subset::MAX_CID_CODES + 1;
+    let many: Vec<ShapedCluster> = (0..n).map(|i| cluster(1, 0.5 + i as f64 * 1e-6)).collect();
+    let mut doc = Document::new_empty();
+    let (mut fonts, mut out) = (Dict::new(), Vec::new());
+    draw_embedded(&mut doc, &item(), &[line(many, false)], &Dict::new(), &mut fonts, &mut out, |_, _| Ok(boxed(0.5))).unwrap();
+    assert_eq!(fonts.len(), n.div_ceil(GLYPHS_PER_FONT));
+    assert!(font_dicts(&doc, &fonts).iter().all(|(_, f)| f.name(b"Subtype") == Some(&b"Type3"[..])));
+    // A missing outline fails the item before anything is written, subset or not.
+    let before = snapshot(&doc);
+    let (mut fonts, mut out) = (Dict::new(), Vec::new());
+    let laid = vec![line(vec![cluster(1, 0.5), cluster(u32::MAX, 0.5)], false)];
+    let drawn = draw_embedded(&mut doc, &item(), &laid, &Dict::new(), &mut fonts, &mut out, |_, id| {
+        if id == u32::MAX { Err(GlyphError::Missing) } else { Ok(boxed(0.5)) }
+    });
+    assert!(drawn.is_err());
+    assert_eq!(snapshot(&doc), before);
 }

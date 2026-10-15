@@ -158,7 +158,8 @@ fn a_line_at_30_degrees_has_a_frame_box_inside_its_bounding_rect() {
     assert!(encloses(l.rect, &corners(l, (100.0, 100.0), -0.2 * 12.0, 0.9 * 12.0)));
     // The bounding box is bigger than the text's own box.
     assert!((l.rect[2] - l.rect[0]) * (l.rect[3] - l.rect[1]) > l.length * l.height * 1.5);
-    assert!(near(l.length, helvetica_width("Diagonal stamp", 12.0), 0.5), "{} vs {}", l.length, helvetica_width("Diagonal stamp", 12.0));
+    let width = pdfcraft_fonts::pdf::standard_text_width("Helvetica", "Diagonal stamp", 12.0);
+    assert!(near(l.length, width, 0.5), "{} vs {width}", l.length);
     let before = show_origins(&doc);
     text::replace_line(&mut doc, 0, 0, "Shorter").unwrap();
     let doc = reopen(&doc);

@@ -565,7 +565,7 @@ fn added_arabic_text_is_shaped_in_display_order_and_stays_searchable() {
     let arabic_at = item.find("/PCAr").unwrap();
     let arabic_x = x_before(item, item[arabic_at..].find(" Tj").unwrap() + arabic_at);
     assert!(latin_x < arabic_x, "{item}");
-    // The Arabic glyphs come from Type 3 fonts whose ToUnicode maps give back each letter.
+    // The Arabic glyphs come from embedded TrueType subsets whose ToUnicode maps give back each letter.
     let p = &pdfcraft_model::pages(&doc)[0];
     let res = doc.resolve(p.dict.get(b"Resources").unwrap());
     let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone();
@@ -573,7 +573,8 @@ fn added_arabic_text_is_shaped_in_display_order_and_stays_searchable() {
     assert_eq!(arabic.len(), 2, "one font per item");
     let mut mapped = String::new();
     for f in &arabic {
-        assert_eq!(f.name(b"Subtype"), Some(&b"Type3"[..]));
+        assert_eq!(f.name(b"Subtype"), Some(&b"TrueType"[..]));
+        assert_eq!(pdfcraft_fonts::subset::audit(&doc, f), Vec::<String>::new());
         mapped += &String::from_utf8_lossy(&stream_bytes(&doc, f.get(b"ToUnicode").unwrap()).unwrap());
     }
     for letter in ["0645", "0631", "062D", "0628", "0627", "0634", "0643"] {
@@ -734,6 +735,8 @@ fn without_craft_fonts(test: &str) -> bool {
 
 #[test]
 fn japanese_line_uses_unicode_type3_fallback() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("japanese_line_uses_unicode_type3_fallback") {
         return;
     }
@@ -776,6 +779,8 @@ fn fallback_paths(doc: &Document) -> Vec<Vec<u8>> {
 
 #[test]
 fn japanese_line_fallback_uses_real_source_family_and_weight() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("japanese_line_fallback_uses_real_source_family_and_weight") {
         return;
     }
@@ -797,6 +802,8 @@ fn japanese_line_fallback_uses_real_source_family_and_weight() {
 
 #[test]
 fn japanese_paragraph_fallback_honors_requested_family_and_weight() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("japanese_paragraph_fallback_honors_requested_family_and_weight") {
         return;
     }
@@ -835,6 +842,8 @@ fn japanese_paragraph_fallback_honors_requested_family_and_weight() {
 
 #[test]
 fn japanese_fallback_reports_the_face_after_save_and_reopen() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("japanese_fallback_reports_the_face_after_save_and_reopen") {
         return;
     }
@@ -922,6 +931,8 @@ fn fallback_fonts(doc: &Document) -> Vec<(Vec<u8>, Dict)> {
 /// fonts, each within that limit, and the text still reads back as one line.
 #[test]
 fn japanese_replacement_over_240_unique_glyphs_is_split_across_fallback_fonts() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     // The craft-fonts Type 3 faces, not an installed face or a look-alike (machine-independent).
     pdfcraft_fonts::faces::override_on_this_thread(None);
     let replacement = covered_japanese_chars(300);
@@ -954,6 +965,8 @@ fn japanese_replacement_over_240_unique_glyphs_is_split_across_fallback_fonts() 
 /// document nor a snapshot taken before the edit, which is what undo restores.
 #[test]
 fn japanese_replacement_missing_a_glyph_after_240_changes_nothing() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("japanese_replacement_missing_a_glyph_after_240_changes_nothing") {
         return;
     }
@@ -977,6 +990,8 @@ fn japanese_replacement_missing_a_glyph_after_240_changes_nothing() {
 /// same box as with one font, and the font is switched only where the text moves to another font.
 #[test]
 fn japanese_fallback_split_across_fonts_keeps_order_and_positions() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("japanese_fallback_split_across_fonts_keeps_order_and_positions") {
         return;
     }
@@ -1006,6 +1021,8 @@ fn japanese_fallback_split_across_fonts_keeps_order_and_positions() {
 /// character, and a run of one font's characters switches nowhere.
 #[test]
 fn japanese_fallback_switches_font_only_between_runs() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("japanese_fallback_switches_font_only_between_runs") {
         return;
     }
@@ -1026,6 +1043,8 @@ fn japanese_fallback_switches_font_only_between_runs() {
 /// wraps across lines.
 #[test]
 fn japanese_paragraph_split_across_fonts_reads_back_as_one_block() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("japanese_paragraph_split_across_fonts_reads_back_as_one_block") {
         return;
     }
@@ -1073,6 +1092,8 @@ fn japanese_paragraph_refused_before_its_fallback_fonts_are_written() {
 /// has the wrong operand count.
 #[test]
 fn type3_fallback_glyphs_declare_a_well_formed_d1() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("type3_fallback_glyphs_declare_a_well_formed_d1") {
         return;
     }
@@ -1104,6 +1125,8 @@ fn type3_fallback_glyphs_declare_a_well_formed_d1() {
 /// line takes a fallback face that has every letter instead of failing on the first one.
 #[test]
 fn cyrillic_replacement_in_a_serif_line_uses_a_face_with_the_letters() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     if without_craft_fonts("cyrillic_replacement_in_a_serif_line_uses_a_face_with_the_letters") {
         return;
     }
@@ -2024,6 +2047,8 @@ fn hebrew_edits_are_drawn_right_to_left_and_keep_their_right_edge() {
 /// without it says so and changes nothing. Hebrew points are refused, not misdrawn.
 #[test]
 fn hebrew_letters_the_page_font_lacks_use_the_hebrew_face() {
+    // The Type 3 route of the bundled faces (the embedded one has its own tests).
+    let _type3 = crate::fallback::force_type3_on_this_thread();
     // The craft-fonts Type 3 faces, not an installed face or a look-alike (machine-independent).
     pdfcraft_fonts::faces::override_on_this_thread(None);
     let mut doc = hebrew_page("BT /F1 12 Tf 300 700 Td (EDCBA) Tj ET");
@@ -3252,7 +3277,8 @@ fn a_word_drawn_a_glyph_at_a_time_is_retyped_where_it_started() {
     text::replace_line(&mut doc, 0, 0, "cba x").unwrap();
     let doc = reopen(&doc);
     let s = streams(&doc, 0).join("\n");
-    assert!(s.contains("72 700 Td\n(cba) Tj") || s.contains("(cba) Tj"), "{s}");
+    // The rearranged glyphs take the room the word took (spaced out as its glyphs were placed).
+    assert!(s.contains("72 700 Td\n(cba) Tj") || s.contains("(cba) Tj") || s.contains("[(c) -27.3333 (b) -27.3333 (a)] TJ"), "{s}");
     assert!(s.contains("5 0 Td (x) Tj"), "the glyphs after the word keep their places: {s}");
     assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "cba x");
 }
