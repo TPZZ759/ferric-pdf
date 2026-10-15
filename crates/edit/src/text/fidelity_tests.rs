@@ -312,3 +312,48 @@ fn a_run_s_box_ends_at_its_last_glyph_not_where_a_closing_move_puts_the_text() {
     assert!((line.rect[2] - (72.0 + glyphs)).abs() < 1e-6, "{:?} vs {glyphs}", line.rect);
     assert!((line.rect[0] - 72.0).abs() < 1e-6);
 }
+
+/// A page whose `/F1` is Helvetica with a ToUnicode mapping codes A–E to the Hebrew letters
+/// alef–he, and `/F2` plain Helvetica.
+fn hebrew_page(content: &str) -> Document {
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange \
+                5 beginbfchar <41> <05D0> <42> <05D1> <43> <05D2> <44> <05D3> <45> <05D4> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end";
+    page_with(
+        content,
+        "<< /Font << /F1 5 0 R /F2 7 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        ],
+    )
+}
+
+#[test]
+fn a_latin_word_of_a_line_with_hebrew_is_patched_and_the_hebrew_stays_as_drawn() {
+    // Hebrew is drawn in display order: "אבג" as C B A.
+    let mut doc = hebrew_page("BT /F2 12 Tf 72 700 Td (Mixed: English then ) Tj /F1 12 Tf (CBA) Tj ET");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].text, "Mixed: English then \u{5d0}\u{5d1}\u{5d2}");
+    replace_line(&mut doc, 0, 0, "Mixed: hsilgnE then \u{5d0}\u{5d1}\u{5d2}").unwrap();
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    assert!(c.contains("(Mixed: hsilgnE then ) Tj") && c.contains("/F1 12 Tf (CBA) Tj"), "{c}");
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "Mixed: hsilgnE then \u{5d0}\u{5d1}\u{5d2}");
+}
+
+#[test]
+fn a_hebrew_word_rearranged_keeps_a_right_to_left_line_s_right_edge_and_is_patched() {
+    // A right-to-left line: "אבג דה" drawn as "ED CBA".
+    let mut doc = hebrew_page("BT /F1 12 Tf 72 700 Td (ED CBA) Tj ET");
+    let before = text_lines(&doc, 0).unwrap();
+    assert!(before[0].rtl);
+    assert_eq!(before[0].text, "\u{5d0}\u{5d1}\u{5d2} \u{5d3}\u{5d4}");
+    // Same letters, another order: the same room, so the patch keeps the right edge.
+    replace_line(&mut doc, 0, 0, "\u{5d2}\u{5d1}\u{5d0} \u{5d3}\u{5d4}").unwrap();
+    let doc = reopen(&doc);
+    let after = text_lines(&doc, 0).unwrap();
+    assert_eq!(after[0].text, "\u{5d2}\u{5d1}\u{5d0} \u{5d3}\u{5d4}");
+    assert!(content(&doc).contains("(ED ABC) Tj"), "{}", content(&doc));
+    assert!((after[0].rect[2] - before[0].rect[2]).abs() < 0.01);
+}

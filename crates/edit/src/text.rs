@@ -2617,8 +2617,7 @@ pub(crate) fn rewrite_block_with_limit(
     {
         let new = words(new);
         let crop = page_dict(doc, page)?.crop(doc);
-        if !b.rtl
-            && !b.vertical
+        if !b.vertical
             && let Some((index, line_text, limit)) = one_line_change(&lines, &b, &new, crop)
             && let Some(edit) = patched_line(doc, page, &lines, index, &line_text, Some(limit))?
         {

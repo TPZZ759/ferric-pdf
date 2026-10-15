@@ -331,13 +331,23 @@ pub(super) struct Context<'a> {
 /// Patch `line` (one of `text_lines`) to read `new`. `ops` are the page's operators (its streams
 /// parsed joined) and `shown` what `interpret` read from them. `Err` says why it can't be patched.
 pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown], cx: &Context) -> Result<Patch, &'static str> {
-    if line.rtl || line.vertical || new.chars().any(crate::bidi::is_rtl) {
-        return Err("right-to-left or vertical text");
+    if line.vertical {
+        return Err("vertical text");
     }
+    // Right-to-left text is compared and patched as drawn (display order, see `bidi`). Scripts
+    // whose letters join (Arabic) and Hebrew points need shaping: those lines are rewritten.
+    let bidi = line.rtl || line.text.chars().any(crate::bidi::is_rtl) || new.chars().any(crate::bidi::is_rtl);
+    let joined = |s: &str| s.chars().any(|c| crate::bidi::is_rtl(c) && !crate::bidi::is_hebrew(c) || crate::bidi::is_hebrew_mark(c));
+    if bidi && (joined(&line.text) || joined(new)) {
+        return Err("right-to-left text that needs shaping");
+    }
+    let (line_text, new_visual) =
+        if bidi { (crate::bidi::to_visual(&line.text), crate::bidi::to_visual(new)) } else { (line.text.clone(), new.to_owned()) };
+    let new = new_visual.as_str();
     let by_op: HashMap<usize, &Shown> = shown.iter().map(|s| (s.op, s)).collect();
     let units = line_units(line, ops, &by_op).ok_or("the line's operators can't be read")?;
     let old: String = units.iter().map(|u| u.text.as_str()).collect();
-    if old != line.text {
+    if old != line_text {
         return Err("the line's text doesn't round-trip");
     }
     let old_tokens = unit_tokens(&units);
@@ -644,6 +654,11 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
             }
         }
         match fits(line, ops, &by_op, &advances, &leads, &moved) {
+            // A right-to-left line keeps its right edge: one that would end elsewhere is laid out
+            // again (from the right).
+            Ok(right) if line.rtl && (right - line.origin.frame.u[1]).abs() > line.size.max(1.0) * 0.05 => {
+                return Err("a right-to-left line would move its right edge");
+            }
             Ok(right) => return Ok(Patch::Ops { edits, right: Some(right) }),
             Err((grown, overflow)) => {
                 // A word a little too long for its place (rounded advances, kerning the page doesn't
