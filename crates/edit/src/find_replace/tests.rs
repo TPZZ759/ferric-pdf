@@ -338,19 +338,20 @@ fn replacing_in_tagged_text_keeps_the_marked_content_and_its_mcids() {
 }
 
 #[test]
-fn an_actualtext_span_replaced_whole_loses_its_marked_content_and_the_report_says_so() {
-    // Known limit of the line patcher (`text/patch.rs`, `gone_spans`): a span whose words are all
-    // replaced is deleted with its `BDC`/`EMC`, `/MCID` and `/ActualText` included, so the tag
-    // structure's reference to MCID 1 dangles. Find and replace reports it; it does not hide it.
+fn an_actualtext_span_replaced_whole_keeps_its_marked_content_and_mcid() {
+    // A span whose words are all replaced stays around the new text with its /MCID, so the tag
+    // structure still reaches it; its /ActualText reads the new words.
     let mut doc = tagged();
     let report = replace(&mut doc, None, "Hello world", "Hi there", &opts(), None).unwrap();
     assert_eq!(report.replaced, 2, "paragraph 0 and the span: {:?}", report.failed);
-    let ids: Vec<i64> = marked_text(&doc, 0).into_iter().map(|(id, _)| id).collect();
-    assert_eq!(ids, vec![0, 2], "MCID 1 went with the span it marked");
-    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
-    assert!(report.warnings[0].contains("MCID 1"), "{:?}", report.warnings);
-    // The new text is there regardless.
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let marked = marked_text(&doc, 0);
+    let ids: Vec<i64> = marked.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, vec![0, 1, 2], "every MCID still marks its text");
+    assert_eq!(marked[1].1.replace(' ', ""), "Hithere", "{marked:?}");
+    assert!(content_of(&doc, 0).contains("/ActualText (Hi there)"), "{}", content_of(&doc, 0));
     assert!(page_text(&doc, 0).contains(&"Hi there".to_string()), "{:?}", page_text(&doc, 0));
+    assert_eq!(marked_text(&reopen(&doc), 0), marked);
 }
 
 #[test]

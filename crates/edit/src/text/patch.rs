@@ -517,16 +517,29 @@ fn patch_steps(
     }
     // New text goes where the words it replaces started, else in the run it is typed after (after a
     // gap between operators, the run that starts there); at the very start, the first run. Never into
-    // an /ActualText span.
-    let mut host = units.iter().find(|u| !u.locked).map(|u| u.op).ok_or("every run of the line is an /ActualText span")?;
+    // an /ActualText span that stays (one replaced whole loses its /ActualText, see below).
+    let mut host = units.iter().find(|u| !u.locked).map(|u| u.op);
     for u in &mut seq {
         if matches!(u.kind, Kind::New) {
             if u.op == usize::MAX {
-                u.op = host;
+                u.op = host.ok_or("every run of the line is an /ActualText span")?;
             }
-            host = u.op;
+            host = Some(u.op);
         } else if !u.locked {
-            host = u.op;
+            host = Some(u.op);
+        }
+    }
+    // For each span replaced whole that held exactly the words of one edit, that edit's new text.
+    let mut span_text: HashMap<(usize, usize), String> = HashMap::new();
+    for span in &gone_spans {
+        let mine = |x: &Unit| x.span == Some(*span) && matches!(x.kind, Kind::Glyph(_));
+        let regions: Vec<usize> = units.iter().filter(|x| mine(x)).filter_map(|x| x.src.and_then(|s| deleted_region.get(&s)).copied()).collect();
+        let Some(&r) = regions.first() else { continue };
+        let exact = regions.iter().all(|x| *x == r)
+            && units.iter().filter(|x| matches!(x.kind, Kind::Glyph(_)) && x.src.and_then(|s| deleted_region.get(&s)) == Some(&r)).all(mine);
+        if exact {
+            let new: String = seq.iter().filter(|u| matches!(u.kind, Kind::New) && u.region == Some(r)).map(|u| u.text.as_str()).collect();
+            span_text.insert(*span, new.trim().to_string());
         }
     }
     // Spaces typed in: a space glyph when the line draws its spaces as glyphs, else a TJ gap the
@@ -766,9 +779,20 @@ fn patch_steps(
         if !per_op.is_empty() {
             return Err("text went to a run outside the line");
         }
+        // A span replaced whole: when it tags its content (an /MCID the structure tree refers to,
+        // or any other property) it stays around the new text. Its /ActualText then reads the new
+        // words when the span held exactly the words they replace (a ligature or replacement
+        // span), and goes otherwise; a span that only carried /ActualText goes.
         for (open, close) in &gone_spans {
-            edits.insert(*open, Vec::new());
-            edits.insert(*close, Vec::new());
+            match ops.get(*open).and_then(|op| retagged(op, span_text.get(&(*open, *close)).map(String::as_str))) {
+                Some(kept) => {
+                    edits.insert(*open, vec![kept]);
+                }
+                None => {
+                    edits.insert(*open, Vec::new());
+                    edits.insert(*close, Vec::new());
+                }
+            }
         }
         let mut moved: HashMap<usize, f64> = HashMap::new();
         for (b_op, by) in moves {
@@ -799,6 +823,31 @@ fn patch_steps(
         }
     }
     Err("a run would grow into text placed after it")
+}
+
+/// Marked-content operator `op` (`BDC`) for a span whose words were all replaced: its `/ActualText`
+/// set to `actual` (the new words, when the span held exactly the replaced ones), else removed.
+/// `None` when nothing else is left to mark (no tag reference, no other property).
+fn retagged(op: &Op, actual: Option<&str>) -> Option<Op> {
+    if !op.is("BDC") {
+        return None;
+    }
+    match op.operands.get(1) {
+        Some(Object::Dict(d)) => {
+            let mut d = d.clone();
+            d.remove(b"ActualText");
+            if d.is_empty() {
+                return None;
+            }
+            if let Some(text) = actual.filter(|t| !t.is_empty()) {
+                d.set(b"ActualText".to_vec(), Object::String(PdfString::text(text)));
+            }
+            Some(Op::new("BDC", vec![op.operands.first().cloned().unwrap_or_else(|| Object::name("Span")), Object::Dict(d)]))
+        }
+        // A named property list in the resources: kept as it is.
+        Some(Object::Name(_)) => Some(op.clone()),
+        _ => None,
+    }
 }
 
 /// The average TJ adjustment between two neighbouring glyphs inside `ranges` of `units` when most
