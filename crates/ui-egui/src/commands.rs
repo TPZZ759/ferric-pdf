@@ -210,7 +210,13 @@ impl PdfCraftApp {
             "edit.redo" => self.redo(),
             "edit.find" => {
                 if let Some(i) = active {
+                    self.views[i].replace = None;
                     self.views[i].open_find();
+                }
+            }
+            "edit.find_replace" => {
+                if let Some(i) = active {
+                    crate::replace_ui::open(&mut self.views[i]);
                 }
             }
             "view.focus_page_input" => {
@@ -676,6 +682,14 @@ impl PdfCraftApp {
                     // Route through the normal viewport-close path (and its quit guard),
                     // not the disabled document-only `file.close` command.
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if spec.id == "view.read_mode"
+                    && !crate::commands::mac_shortcuts(ctx)
+                    && (self.mode == crate::Mode::Edit || self.quick_tool == crate::QuickTool::EditText)
+                    && commands::command("edit.find_replace").is_some_and(|f| self.command_enabled(f))
+                {
+                    // Ctrl+H is Read mode everywhere but while editing, where it opens Find and
+                    // replace (the menu's Read mode item and the mode tabs still switch).
+                    self.execute("edit.find_replace");
                 } else {
                     self.execute(spec.id);
                 }

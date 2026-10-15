@@ -2376,3 +2376,19 @@ animation effects	Off	Wyłączone
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter akceptuje lub poprawia słowo. Tab przechodzi do następnego podejrzanego słowa.
 	Show suspects	Pokaż podejrzane słowa
 	Underline recognized words that text recognition was unsure of	Podkreśl rozpoznane słowa, których rozpoznawanie tekstu nie było pewne
+
+# Edit text ▸ Find and replace
+	Find and replace	Znajdź i zamień
+	Find and replace…	Znajdź i zamień…
+	Replace with	Zamień na
+	Regular expression	Wyrażenie regularne
+	Across line breaks	Ponad podziałami wierszy
+	This page only	Tylko ta strona
+	Match {c} of {n}	Trafienie {c} z {n}
+	Previous match	Poprzednie trafienie
+	Next match	Następne trafienie
+	Find next	Znajdź następne
+	Replace all	Zamień wszystko
+	Replaced {n}	Zamieniono: {n}
+	Replaced {n}, could not replace {failed}	Zamieniono: {n}; nie udało się zamienić: {failed}
+	Could not replace {n}:	Nie udało się zamienić ({n}):

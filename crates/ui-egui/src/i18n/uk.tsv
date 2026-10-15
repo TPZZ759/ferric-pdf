@@ -2418,3 +2418,19 @@ animation effects	Off	Вимкнено
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter приймає або виправляє слово. Tab переходить до наступного сумнівного слова.
 	Show suspects	Показувати сумнівні слова
 	Underline recognized words that text recognition was unsure of	Підкреслювати розпізнані слова, у яких розпізнавання тексту було невпевнене
+
+# Edit text ▸ Find and replace
+	Find and replace	Знайти та замінити
+	Find and replace…	Знайти та замінити…
+	Replace with	Замінити на
+	Regular expression	Регулярний вираз
+	Across line breaks	Через розриви рядків
+	This page only	Лише ця сторінка
+	Match {c} of {n}	Збіг {c} з {n}
+	Previous match	Попередній збіг
+	Next match	Наступний збіг
+	Find next	Знайти далі
+	Replace all	Замінити все
+	Replaced {n}	Замінено: {n}
+	Replaced {n}, could not replace {failed}	Замінено: {n}; не вдалося замінити: {failed}
+	Could not replace {n}:	Не вдалося замінити ({n}):

@@ -2417,3 +2417,19 @@ animation effects	Off	معطّلة
 	Enter accepts or corrects the word. Tab goes to the next suspect.	يقبل Enter الكلمة أو يصحّحها، وينتقل Tab إلى الكلمة المشكوك فيها التالية.
 	Show suspects	إظهار الكلمات المشكوك فيها
 	Underline recognized words that text recognition was unsure of	وضع خط تحت الكلمات المتعرَّف عليها التي لم يكن التعرف على النص متأكدًا منها
+
+# Edit text ▸ Find and replace
+	Find and replace	بحث واستبدال
+	Find and replace…	بحث واستبدال…
+	Replace with	استبدال بـ
+	Regular expression	تعبير نمطي
+	Across line breaks	عبر فواصل الأسطر
+	This page only	هذه الصفحة فقط
+	Match {c} of {n}	النتيجة {c} من {n}
+	Previous match	النتيجة السابقة
+	Next match	النتيجة التالية
+	Find next	بحث عن التالي
+	Replace all	استبدال الكل
+	Replaced {n}	تم استبدال {n}
+	Replaced {n}, could not replace {failed}	تم استبدال {n}، وتعذّر استبدال {failed}
+	Could not replace {n}:	تعذّر استبدال {n}:

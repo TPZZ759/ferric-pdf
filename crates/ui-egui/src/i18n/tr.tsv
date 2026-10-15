@@ -2392,3 +2392,19 @@ animation effects	Off	Kapalı
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter sözcüğü kabul eder veya düzeltir. Tab sonraki şüpheli sözcüğe geçer.
 	Show suspects	Şüpheli sözcükleri göster
 	Underline recognized words that text recognition was unsure of	Metin tanımanın emin olamadığı tanınan sözcüklerin altını çiz
+
+# Edit text ▸ Find and replace
+	Find and replace	Bul ve değiştir
+	Find and replace…	Bul ve değiştir…
+	Replace with	Şununla değiştir
+	Regular expression	Düzenli ifade
+	Across line breaks	Satır sonlarını aşarak
+	This page only	Yalnızca bu sayfa
+	Match {c} of {n}	Eşleşme {c} / {n}
+	Previous match	Önceki eşleşme
+	Next match	Sonraki eşleşme
+	Find next	Sonrakini bul
+	Replace all	Tümünü değiştir
+	Replaced {n}	Değiştirilen: {n}
+	Replaced {n}, could not replace {failed}	Değiştirilen: {n}; değiştirilemeyen: {failed}
+	Could not replace {n}:	Değiştirilemeyen ({n}):

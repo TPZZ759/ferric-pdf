@@ -2396,3 +2396,19 @@ animation effects	Off	オフ
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter で単語を承認または修正し、Tab で次の疑わしい単語に進みます。
 	Show suspects	疑わしい単語を表示
 	Underline recognized words that text recognition was unsure of	テキスト認識の自信が低かった単語に下線を引く
+
+# Edit text ▸ Find and replace
+	Find and replace	検索と置換
+	Find and replace…	検索と置換…
+	Replace with	置換後の文字列
+	Regular expression	正規表現
+	Across line breaks	改行をまたいで検索
+	This page only	このページのみ
+	Match {c} of {n}	{n} 件中 {c} 件目
+	Previous match	前の一致
+	Next match	次の一致
+	Find next	次を検索
+	Replace all	すべて置換
+	Replaced {n}	{n} 件を置換しました
+	Replaced {n}, could not replace {failed}	{n} 件を置換しました（{failed} 件は置換できませんでした）
+	Could not replace {n}:	置換できなかったもの（{n} 件）:

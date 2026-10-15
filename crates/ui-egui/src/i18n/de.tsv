@@ -2397,3 +2397,19 @@ animation effects	Off	Aus
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Die Eingabetaste übernimmt oder korrigiert das Wort. Mit der Tabulatortaste geht es zum nächsten verdächtigen Wort.
 	Show suspects	Verdächtige Wörter anzeigen
 	Underline recognized words that text recognition was unsure of	Erkannte Wörter unterstreichen, bei denen die Texterkennung unsicher war
+
+# Edit text ▸ Find and replace
+	Find and replace	Suchen und ersetzen
+	Find and replace…	Suchen und ersetzen…
+	Replace with	Ersetzen durch
+	Regular expression	Regulärer Ausdruck
+	Across line breaks	Über Zeilenumbrüche hinweg
+	This page only	Nur diese Seite
+	Match {c} of {n}	Treffer {c} von {n}
+	Previous match	Vorheriger Treffer
+	Next match	Nächster Treffer
+	Find next	Weitersuchen
+	Replace all	Alle ersetzen
+	Replaced {n}	{n} ersetzt
+	Replaced {n}, could not replace {failed}	{n} ersetzt, {failed} konnten nicht ersetzt werden
+	Could not replace {n}:	{n} konnten nicht ersetzt werden:

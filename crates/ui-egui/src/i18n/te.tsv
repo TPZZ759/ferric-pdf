@@ -2309,3 +2309,19 @@ animation effects	Off	ఆఫ్
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter పదాన్ని ఆమోదిస్తుంది లేదా సరిచేస్తుంది. Tab తదుపరి సందేహాస్పద పదానికి వెళ్తుంది.
 	Show suspects	సందేహాస్పద పదాలను చూపు
 	Underline recognized words that text recognition was unsure of	టెక్స్ట్ గుర్తింపు నిశ్చయంగా లేని గుర్తించిన పదాల కింద గీత గీయి
+
+# Edit text ▸ Find and replace
+	Find and replace	కనుగొని భర్తీ చేయండి
+	Find and replace…	కనుగొని భర్తీ చేయండి…
+	Replace with	దీనితో భర్తీ చేయండి
+	Regular expression	రెగ్యులర్ ఎక్స్‌ప్రెషన్
+	Across line breaks	లైన్ బ్రేక్‌లను దాటి
+	This page only	ఈ పేజీ మాత్రమే
+	Match {c} of {n}	{n}లో {c}వ సరిపోలిక
+	Previous match	మునుపటి సరిపోలిక
+	Next match	తదుపరి సరిపోలిక
+	Find next	తదుపరిది కనుగొనండి
+	Replace all	అన్నీ భర్తీ చేయండి
+	Replaced {n}	{n} భర్తీ చేయబడ్డాయి
+	Replaced {n}, could not replace {failed}	{n} భర్తీ చేయబడ్డాయి, {failed} భర్తీ చేయలేకపోయింది
+	Could not replace {n}:	{n} భర్తీ చేయలేకపోయింది:

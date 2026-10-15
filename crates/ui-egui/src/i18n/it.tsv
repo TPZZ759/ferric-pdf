@@ -2405,3 +2405,19 @@ animation effects	Off	Disattivati
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Invio accetta o corregge la parola. Tab passa alla parola dubbia successiva.
 	Show suspects	Mostra parole dubbie
 	Underline recognized words that text recognition was unsure of	Sottolinea le parole riconosciute di cui il riconoscimento del testo non era sicuro
+
+# Edit text ▸ Find and replace
+	Find and replace	Trova e sostituisci
+	Find and replace…	Trova e sostituisci…
+	Replace with	Sostituisci con
+	Regular expression	Espressione regolare
+	Across line breaks	Oltre le interruzioni di riga
+	This page only	Solo questa pagina
+	Match {c} of {n}	Risultato {c} di {n}
+	Previous match	Risultato precedente
+	Next match	Risultato successivo
+	Find next	Trova successivo
+	Replace all	Sostituisci tutto
+	Replaced {n}	Sostituiti: {n}
+	Replaced {n}, could not replace {failed}	Sostituiti: {n}; non sostituibili: {failed}
+	Could not replace {n}:	Non è stato possibile sostituire {n}:

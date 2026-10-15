@@ -2470,3 +2470,19 @@ animation effects	Off	Vypnuto
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter slovo přijme nebo opraví. Tab přejde na další podezřelé slovo.
 	Show suspects	Zobrazit podezřelá slova
 	Underline recognized words that text recognition was unsure of	Podtrhnout rozpoznaná slova, u kterých si rozpoznávání textu nebylo jisté
+
+# Edit text ▸ Find and replace
+	Find and replace	Najít a nahradit
+	Find and replace…	Najít a nahradit…
+	Replace with	Nahradit čím
+	Regular expression	Regulární výraz
+	Across line breaks	Přes zalomení řádků
+	This page only	Pouze tato stránka
+	Match {c} of {n}	Shoda {c} z {n}
+	Previous match	Předchozí shoda
+	Next match	Další shoda
+	Find next	Najít další
+	Replace all	Nahradit vše
+	Replaced {n}	Nahrazeno: {n}
+	Replaced {n}, could not replace {failed}	Nahrazeno: {n}; nepodařilo se nahradit: {failed}
+	Could not replace {n}:	Nepodařilo se nahradit ({n}):

@@ -2401,3 +2401,19 @@ animation effects	Off	Izklopljeni
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Vnašalka potrdi ali popravi besedo. Tabulator preskoči na naslednjo sumljivo besedo.
 	Show suspects	Pokaži sumljive besede
 	Underline recognized words that text recognition was unsure of	Podčrtaj prepoznane besede, pri katerih prepoznavanje besedila ni bilo prepričano
+
+# Edit text ▸ Find and replace
+	Find and replace	Poišči in zamenjaj
+	Find and replace…	Poišči in zamenjaj…
+	Replace with	Zamenjaj z
+	Regular expression	Regularni izraz
+	Across line breaks	Čez prelome vrstic
+	This page only	Samo ta stran
+	Match {c} of {n}	Zadetek {c} od {n}
+	Previous match	Prejšnji zadetek
+	Next match	Naslednji zadetek
+	Find next	Poišči naslednjega
+	Replace all	Zamenjaj vse
+	Replaced {n}	Zamenjano: {n}
+	Replaced {n}, could not replace {failed}	Zamenjano: {n}; ni bilo mogoče zamenjati: {failed}
+	Could not replace {n}:	Ni bilo mogoče zamenjati ({n}):

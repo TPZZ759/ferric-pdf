@@ -2395,3 +2395,19 @@ animation effects	Off	Ki
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Az Enter elfogadja vagy javítja a szót. A Tab a következő gyanús szóra lép.
 	Show suspects	Gyanús szavak mutatása
 	Underline recognized words that text recognition was unsure of	A felismert szavak aláhúzása, amelyekben a szövegfelismerés nem volt biztos
+
+# Edit text ▸ Find and replace
+	Find and replace	Keresés és csere
+	Find and replace…	Keresés és csere…
+	Replace with	Csere erre
+	Regular expression	Reguláris kifejezés
+	Across line breaks	Sortöréseken át
+	This page only	Csak ez az oldal
+	Match {c} of {n}	{c}. találat / {n}
+	Previous match	Előző találat
+	Next match	Következő találat
+	Find next	Következő keresése
+	Replace all	Összes cseréje
+	Replaced {n}	Lecserélve: {n}
+	Replaced {n}, could not replace {failed}	Lecserélve: {n}; nem sikerült lecserélni: {failed}
+	Could not replace {n}:	Nem sikerült lecserélni ({n}):

@@ -1831,20 +1831,22 @@ fn justify_underline_and_spacing() {
 }
 
 #[test]
-fn a_line_drawn_twice_is_replaced_everywhere() {
+fn a_line_drawn_twice_is_changed_alike_everywhere() {
     // Fake bold: a line drawn twice at the same spot (each copy its own text object). The two
-    // copies group apart, but editing one replaces both — a surviving copy would show the old
-    // text under the new.
+    // copies group apart, but editing one changes both alike — a surviving copy would show the old
+    // text under the new, and dropping it would lose the bold look.
     let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Hello) Tj ET BT /F1 12 Tf 72 700 Td (Hello) Tj ET");
     assert_eq!(text::text_blocks(&doc, 0).unwrap().len(), 2, "the copies group apart");
     text::replace_block(&mut doc, 0, 0, "Hello world").unwrap();
     let doc = reopen(&doc);
     let lines = text::text_lines(&doc, 0).unwrap();
-    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Hello world"], "one line, replaced");
+    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Hello world"; 2], "both copies read the new text");
     let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
-    assert_eq!(content.matches("(Hello").count(), 1, "the second copy's operators are gone: {content}");
-    // Copies in one text object (the matrix re-issued at the same spot) go too.
+    assert_eq!(content.matches("BT").count(), 2, "each copy keeps its text object: {content}");
+    // Copies in one text object (the matrix re-issued at the same spot) read as one line: it is
+    // rewritten, and the second copy's operators go.
     let mut doc = text_page("BT /F1 12 Tf 1 0 0 1 72 700 Tm (Hi) Tj 1 0 0 1 72.3 700 Tm (Hi) Tj ET");
+    assert_eq!(text::text_lines(&doc, 0).unwrap().len(), 1);
     text::replace_line(&mut doc, 0, 0, "Hey").unwrap();
     let doc = reopen(&doc);
     let lines = text::text_lines(&doc, 0).unwrap();

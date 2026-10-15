@@ -2396,3 +2396,19 @@ animation effects	Off	Désactivés
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Entrée accepte ou corrige le mot. Tabulation passe au mot douteux suivant.
 	Show suspects	Afficher les mots douteux
 	Underline recognized words that text recognition was unsure of	Souligner les mots reconnus dont la reconnaissance du texte n'était pas sûre
+
+# Edit text ▸ Find and replace
+	Find and replace	Rechercher et remplacer
+	Find and replace…	Rechercher et remplacer…
+	Replace with	Remplacer par
+	Regular expression	Expression régulière
+	Across line breaks	Sur plusieurs lignes
+	This page only	Cette page uniquement
+	Match {c} of {n}	Résultat {c} sur {n}
+	Previous match	Résultat précédent
+	Next match	Résultat suivant
+	Find next	Suivant
+	Replace all	Tout remplacer
+	Replaced {n}	Remplacements : {n}
+	Replaced {n}, could not replace {failed}	Remplacements : {n}, échecs : {failed}
+	Could not replace {n}:	Échecs du remplacement ({n}) :

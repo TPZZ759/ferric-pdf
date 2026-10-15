@@ -2270,3 +2270,19 @@ animation effects	Off	關
 	Enter accepts or corrects the word. Tab goes to the next suspect.	按 Enter 接受或修正字詞，按 Tab 跳到下一個可疑字詞。
 	Show suspects	顯示可疑字詞
 	Underline recognized words that text recognition was unsure of	為文字辨識沒有把握的辨識字詞加底線
+
+# Edit text ▸ Find and replace
+	Find and replace	尋找與取代
+	Find and replace…	尋找與取代…
+	Replace with	取代為
+	Regular expression	規則運算式
+	Across line breaks	跨換行比對
+	This page only	僅限目前頁面
+	Match {c} of {n}	第 {c} 筆，共 {n} 筆
+	Previous match	上一筆符合項目
+	Next match	下一筆符合項目
+	Find next	尋找下一個
+	Replace all	全部取代
+	Replaced {n}	已取代 {n} 處
+	Replaced {n}, could not replace {failed}	已取代 {n} 處，{failed} 處無法取代
+	Could not replace {n}:	有 {n} 處無法取代：

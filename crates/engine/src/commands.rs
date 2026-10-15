@@ -196,6 +196,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("edit.find", "Find…", EDIT, Some(Shortcut::cmd("F")), Document, "search"),
     c("edit.advanced_search", "Advanced search…", EDIT, Some(Shortcut::cmd_shift("F")), Document, "search"),
     c("ocr.correct", "Correct recognized text…", EDIT, None, Modification, "text-select"),
+    // Ctrl+H on Windows and Linux: while Edit text is the tool, the interface gives it to this
+    // command instead of Read mode (which shares the key there).
+    c("edit.find_replace", "Find and replace…", EDIT, Some(Shortcut::cmd("H")), Modification, "replace"),
     c("view.palette", "Find tools and commands…", VIEW, Some(Shortcut::cmd("K")), Nothing, "search"),
     // Page display: View ▸ Page display and the rail's button list the base layouts as radios and
     // continuous scrolling as a checkbox, so `menu = None` keeps them out of the generated menus.

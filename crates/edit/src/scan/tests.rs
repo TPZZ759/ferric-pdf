@@ -285,6 +285,30 @@ fn editing_a_scanned_paragraph_rewraps_it_and_erases_every_line() {
 }
 
 #[test]
+fn a_paragraph_retyped_in_one_word_repaints_only_that_word() {
+    let (mut doc, before) = flate_scan(0);
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    // The paragraph's text with one word changed: only "world" (x 160–260) is repainted, and the
+    // paragraph's other words and its second line stay as they are in the scan and the layer.
+    crate::replace_block(&mut doc, 0, 0, "Hello earth Second line").unwrap();
+    let (after, _) = image_pixels(&doc);
+    let (inside, outside) = diff(&before, &after.data, 600, [148, 20, 275, 82]);
+    assert!(inside > 100);
+    assert_eq!(outside, 0);
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned)).collect();
+    assert!(texts.contains(&("Hello", true)) && texts.contains(&("earth", false)) && texts.contains(&("Second line", true)), "{texts:?}");
+    // Two words of one line: that line is redrawn, the other stays.
+    let (mut doc, before) = flate_scan(0);
+    crate::replace_block(&mut doc, 0, 0, "Goodbye moon Second line").unwrap();
+    let (after, _) = image_pixels(&doc);
+    let (_, outside) = diff(&before, &after.data, 600, [30, 20, 275, 82]);
+    assert_eq!(outside, 0);
+    let texts: Vec<String> = crate::text_lines(&doc, 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert!(texts.contains(&"Goodbye moon".to_string()) && texts.contains(&"Second line".to_string()), "{texts:?}");
+}
+
+#[test]
 fn a_jpeg_scan_stays_a_jpeg() {
     let words = two_lines();
     let px = draw(600, 200, &words, 2);

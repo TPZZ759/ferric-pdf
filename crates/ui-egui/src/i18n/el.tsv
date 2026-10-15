@@ -2412,3 +2412,19 @@ animation effects	Off	Ανενεργά
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Το Enter αποδέχεται ή διορθώνει τη λέξη. Το Tab πηγαίνει στην επόμενη ύποπτη λέξη.
 	Show suspects	Εμφάνιση ύποπτων λέξεων
 	Underline recognized words that text recognition was unsure of	Υπογράμμιση των αναγνωρισμένων λέξεων για τις οποίες η αναγνώριση κειμένου δεν ήταν βέβαιη
+
+# Edit text ▸ Find and replace
+	Find and replace	Εύρεση και αντικατάσταση
+	Find and replace…	Εύρεση και αντικατάσταση…
+	Replace with	Αντικατάσταση με
+	Regular expression	Κανονική έκφραση
+	Across line breaks	Πέρα από αλλαγές γραμμής
+	This page only	Μόνο αυτή η σελίδα
+	Match {c} of {n}	Αποτέλεσμα {c} από {n}
+	Previous match	Προηγούμενο αποτέλεσμα
+	Next match	Επόμενο αποτέλεσμα
+	Find next	Εύρεση επόμενου
+	Replace all	Αντικατάσταση όλων
+	Replaced {n}	Αντικαταστάθηκαν: {n}
+	Replaced {n}, could not replace {failed}	Αντικαταστάθηκαν: {n}· δεν ήταν δυνατή η αντικατάσταση: {failed}
+	Could not replace {n}:	Δεν ήταν δυνατή η αντικατάσταση ({n}):

@@ -2526,3 +2526,19 @@ animation effects	Off	Desactivados
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Intro acepta o corrige la palabra. Tab pasa a la siguiente palabra dudosa.
 	Show suspects	Mostrar palabras dudosas
 	Underline recognized words that text recognition was unsure of	Subrayar las palabras reconocidas de las que el reconocimiento de texto no estaba seguro
+
+# Edit text ▸ Find and replace
+	Find and replace	Buscar y reemplazar
+	Find and replace…	Buscar y reemplazar…
+	Replace with	Reemplazar con
+	Regular expression	Expresión regular
+	Across line breaks	Entre saltos de línea
+	This page only	Solo esta página
+	Match {c} of {n}	Coincidencia {c} de {n}
+	Previous match	Coincidencia anterior
+	Next match	Coincidencia siguiente
+	Find next	Buscar siguiente
+	Replace all	Reemplazar todo
+	Replaced {n}	Reemplazadas: {n}
+	Replaced {n}, could not replace {failed}	Reemplazadas: {n}; no se pudieron reemplazar: {failed}
+	Could not replace {n}:	No se pudieron reemplazar {n}:

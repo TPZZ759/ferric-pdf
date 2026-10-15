@@ -2156,8 +2156,9 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
 
 /// Edit line `index` of `lines` (the page's [`text_lines`]) to read `text` by patching the
 /// operators that show it ([`patch::patch_line`]): `None` when it can't be patched, or would then
-/// end past `limit` (along the line's baseline from where it starts, see [`geometry::Frame`]). A copy of the line drawn over it (fake bold, a hidden text
-/// layer) would still show the old text, so such lines aren't patched.
+/// end past `limit` (along the line's baseline from where it starts, see [`geometry::Frame`]).
+/// Copies of the line drawn over it with the same text (fake bold, a shadow, an outline) are
+/// patched the same way; when one of them can't be, nothing is.
 fn patched_line(
     doc: &mut Document,
     page: usize,
@@ -2168,10 +2169,9 @@ fn patched_line(
 ) -> Result<Option<LineEdit>, EditError> {
     // Recognised text over a scan is edited by repainting the scan (crate::scan), never patched.
     let Some(target) = lines.get(index).filter(|l| !l.scanned) else { return Ok(None) };
-    let copies: Vec<TextLine> = lines.iter().filter(|l| l.text.trim() == target.text.trim()).cloned().collect();
-    if copies.len() > 1 && coincident_ops(&copies, &[target]).iter().any(|op| !target.ops.contains(op)) {
-        return Ok(None);
-    }
+    // Other copies of the line drawn over it (fake bold, a shadow or an outline in another colour or
+    // font): each is patched the same way, so they still read and look as one line.
+    let copies = line_copies(lines, index);
     let p = page_dict(doc, page)?;
     let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     let fonts_res = font_resources(doc, &res);
@@ -2216,21 +2216,39 @@ fn patched_line(
             substituted = Some(made.label.clone());
             Some(patch::WordFont { name: name.clone(), size: s.state.size, glyphs })
         };
-        patch::patch_line(target, text, &ops, &shown, &cx, &mut fallback)
+        let mut all = Vec::with_capacity(copies.len() + 1);
+        for line in std::iter::once(target).chain(copies.iter().filter_map(|i| lines.get(*i))) {
+            all.push((line, patch::patch_line(line, text, &ops, &shown, &cx, &mut fallback)));
+        }
+        all
     };
     let refuse = |doc: &mut Document| {
         *doc = before.clone();
         Ok(None)
     };
-    let (mut edits, right) = match outcome {
-        Err(_) => return refuse(doc),
-        Ok(patch::Patch::Same) => return Ok(Some(LineEdit { substituted: None })),
-        Ok(patch::Patch::Ops { edits, right }) => (edits, right),
-    };
-    if let (Some(limit), Some(right)) = (limit, right)
-        && right > limit
-    {
-        return refuse(doc);
+    let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
+    for (line, result) in outcome {
+        let (line_edits, right) = match result {
+            Err(_) => return refuse(doc),
+            Ok(patch::Patch::Same) => continue,
+            Ok(patch::Patch::Ops { edits, right }) => (edits, right),
+        };
+        // A copy may grow as far past its own end as the line may past its end.
+        let limit = limit.map(|l| l - target.origin.frame.u[1] + line.origin.frame.u[1]);
+        if let (Some(limit), Some(right)) = (limit, right)
+            && right > limit
+        {
+            return refuse(doc);
+        }
+        for (op, v) in line_edits {
+            if edits.insert(op, v).is_some() {
+                // Two copies drawn by one operator can't be patched one by one.
+                return refuse(doc);
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Ok(Some(LineEdit { substituted: None }));
     }
     let new_data = splice(&pieces, &ops, |i| match edits.remove(&i) {
         Some(v) => (v, false),
@@ -2248,6 +2266,27 @@ fn patched_line(
             d.set(b"Resources".to_vec(), Object::Dict(res));
         }
     })?;
+    Ok(Some(LineEdit { substituted }))
+}
+
+/// Patch several lines of a page, each `(index, new text, limit)` as [`patched_line`] does (the
+/// page's lines are read again after each edit). `None`, the document left as it was, when one of
+/// them can't be patched.
+fn patched_lines(doc: &mut Document, page: usize, lines: &[TextLine], changes: &[(usize, String, f64)]) -> Result<Option<LineEdit>, EditError> {
+    let before = doc.clone();
+    let mut substituted = None;
+    for (k, (li, text, limit)) in changes.iter().enumerate() {
+        let current = if k == 0 { lines.to_vec() } else { text_lines(doc, page)? };
+        // Every other line reads as it did, so the indexes still name the same lines.
+        let same = current.len() == lines.len() && current.get(*li).map(|l| &l.text) == lines.get(*li).map(|l| &l.text);
+        match patched_line(doc, page, &current, *li, text, Some(*limit)) {
+            Ok(Some(edit)) if same => substituted = edit.substituted.or(substituted),
+            _ => {
+                *doc = before;
+                return Ok(None);
+            }
+        }
+    }
     Ok(Some(LineEdit { substituted }))
 }
 
@@ -2289,16 +2328,119 @@ pub(super) fn page_kerning(doc: &Document, fonts: &Dict, names: impl IntoIterato
 /// spans or joins lines) and its character range in the paragraph's text.
 type BlockToken = (bool, String, Option<usize>, usize, usize);
 
+/// A character of a paragraph's text, with the run (line) it comes from and its place in that
+/// run's text (`None` for spaces added between runs and rows).
+type BlockChar = (char, Option<(usize, usize)>);
+
 /// A paragraph edit that changes words of one line only: that line's index, its new text and how
 /// far right it may then reach (the paragraph's right edge; a one-line paragraph may grow to the
 /// page's margin). `None` when the change crosses lines (it is then rewrapped).
 fn one_line_change(lines: &[TextLine], b: &TextBlock, new: &str, crop: [f64; 4]) -> Option<(usize, String, f64)> {
-    // The paragraph's text as group_blocks builds it, row by row, each character with the run
-    // (line) it comes from and its place in that run's text (`None` for spaces group_blocks adds
-    // between runs and rows).
-    let mut text: Vec<(char, Option<(usize, usize)>)> = Vec::new();
+    let (text, old) = block_tokens(lines, b)?;
+    let new_tokens = patch::text_tokens(new);
+    let eq = |a: &BlockToken, b: &(bool, String)| a.0 == b.0 && (a.0 || a.1 == b.1);
+    let mut pre = 0;
+    while pre < old.len() && pre < new_tokens.len() && eq(&old[pre], &new_tokens[pre]) {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < old.len() - pre && suf < new_tokens.len() - pre && eq(&old[old.len() - 1 - suf], &new_tokens[new_tokens.len() - 1 - suf]) {
+        suf += 1;
+    }
+    let changed = old.get(pre..old.len() - suf)?;
+    let middle: String = new_tokens.get(pre..new_tokens.len() - suf)?.iter().map(|t| t.1.as_str()).collect();
+    // Where in the run's own text the change goes.
+    let (li, from, to) = match (changed.first(), changed.last()) {
+        (Some(f), Some(l)) => {
+            let owner = f.2?;
+            if changed.iter().any(|t| t.2 != Some(owner)) {
+                return None;
+            }
+            let start = text.get(f.3)?.1?.1;
+            let end = text.get(l.4.checked_sub(1)?)?.1?.1 + 1;
+            (owner, start, end)
+        }
+        // Typed between two tokens: at the end of the run before, else the start of the one after.
+        _ => {
+            let at = pre.checked_sub(1).and_then(|i| old.get(i)).map_or(0, |t| t.4);
+            match at.checked_sub(1).and_then(|i| text.get(i)).and_then(|c| c.1) {
+                Some((li, ci)) => (li, ci + 1, ci + 1),
+                None => {
+                    let (li, ci) = text.get(at)?.1?;
+                    (li, ci, ci)
+                }
+            }
+        }
+    };
+    let l = lines.get(li)?;
+    let chars: Vec<char> = l.text.chars().collect();
+    let line_text = format!("{}{middle}{}", chars.get(..from)?.iter().collect::<String>(), chars.get(to..)?.iter().collect::<String>());
+    Some((li, line_text, line_limit(lines, b, li, crop)?))
+}
+
+/// A paragraph edit that replaces words in place, each by the word in its place in the new text
+/// (two words of different runs swapped, say), every changed word inside one run: each changed
+/// run's index, its new text and how far right it may then reach (see [`one_line_change`]).
+/// `None` unless the old and new text have their words and spaces in the same places.
+fn in_place_changes(lines: &[TextLine], b: &TextBlock, new: &str, crop: [f64; 4], ops: &[Op]) -> Option<Vec<(usize, String, f64)>> {
+    let (text, old) = block_tokens(lines, b)?;
+    let new_tokens = patch::text_tokens(new);
+    if old.len() != new_tokens.len() || old.iter().zip(&new_tokens).any(|(a, n)| a.0 != n.0) {
+        return None;
+    }
+    // Per run: (first character, end, new word), in order.
+    let mut per_line: std::collections::BTreeMap<usize, Vec<(usize, usize, &str)>> = std::collections::BTreeMap::new();
+    for (a, n) in old.iter().zip(&new_tokens) {
+        if a.0 || a.1 == n.1 {
+            continue;
+        }
+        let owner = a.2?;
+        let start = text.get(a.3)?.1?.1;
+        let end = text.get(a.4.checked_sub(1)?)?.1?.1 + 1;
+        per_line.entry(owner).or_default().push((start, end, n.1.as_str()));
+    }
+    let mut out = Vec::new();
+    for (li, words) in per_line {
+        let chars: Vec<char> = lines.get(li)?.text.chars().collect();
+        let mut line_text = String::new();
+        let mut at = 0usize;
+        for (from, to, word) in words {
+            line_text.extend(chars.get(at..from)?);
+            line_text.push_str(word);
+            at = to;
+        }
+        line_text.extend(chars.get(at..)?);
+        // A run the next one on its row flows on from may grow as far as the row may (the next
+        // runs move along); one followed by text placed where it is only to its own end.
+        let row = b.rows.iter().find(|r| r.contains(&li))?;
+        let next = row.iter().skip_while(|i| **i != li).nth(1).and_then(|i| lines.get(*i));
+        let limit = match (next, row.last().and_then(|i| lines.get(*i).map(|l| (*i, l)))) {
+            (Some(n), Some((last, l))) if flows_on(lines.get(li)?, n, ops) => {
+                lines.get(li)?.origin.frame.coords(l.origin.frame.origin).0 + line_limit(lines, b, last, crop)?
+            }
+            _ => line_limit(lines, b, li, crop)?,
+        };
+        out.push((li, line_text, limit));
+    }
+    Some(out)
+}
+
+/// Whether run `b` is drawn on from where run `a` ends: the same text object, and no operator
+/// placing text between them.
+fn flows_on(a: &TextLine, b: &TextLine, ops: &[Op]) -> bool {
+    let (Some(&end), Some(&start)) = (a.ops.iter().max(), b.ops.iter().min()) else { return false };
+    a.origin.bt_op == b.origin.bt_op
+        && start > end
+        && ops.get(end + 1..=start).is_some_and(|between| !between.iter().any(|op| patch::positions(op) || op.is("'") || op.is("\"")))
+}
+
+/// Paragraph `b`'s text as [`group_blocks`] builds it, each character with the run (line) it
+/// comes from and its place in that run's text (`None` for spaces group_blocks adds between runs
+/// and rows), and its words and spaces ([`BlockToken`]). `None` when it doesn't read as `b.text`.
+fn block_tokens(lines: &[TextLine], b: &TextBlock) -> Option<(Vec<BlockChar>, Vec<BlockToken>)> {
+    let mut text: Vec<BlockChar> = Vec::new();
     for (r, row) in b.rows.iter().enumerate() {
-        let mut row_chars: Vec<(char, Option<(usize, usize)>)> = Vec::new();
+        let mut row_chars: Vec<BlockChar> = Vec::new();
         for (k, &li) in row.iter().enumerate() {
             let l = lines.get(li)?;
             if k > 0
@@ -2345,44 +2487,13 @@ fn one_line_change(lines: &[TextLine], b: &TextBlock, new: &str, crop: [f64; 4])
             _ => old.push((space, c.to_string(), owner, i, i + 1)),
         }
     }
-    let new_tokens = patch::text_tokens(new);
-    let eq = |a: &BlockToken, b: &(bool, String)| a.0 == b.0 && (a.0 || a.1 == b.1);
-    let mut pre = 0;
-    while pre < old.len() && pre < new_tokens.len() && eq(&old[pre], &new_tokens[pre]) {
-        pre += 1;
-    }
-    let mut suf = 0;
-    while suf < old.len() - pre && suf < new_tokens.len() - pre && eq(&old[old.len() - 1 - suf], &new_tokens[new_tokens.len() - 1 - suf]) {
-        suf += 1;
-    }
-    let changed = old.get(pre..old.len() - suf)?;
-    let middle: String = new_tokens.get(pre..new_tokens.len() - suf)?.iter().map(|t| t.1.as_str()).collect();
-    // Where in the run's own text the change goes.
-    let (li, from, to) = match (changed.first(), changed.last()) {
-        (Some(f), Some(l)) => {
-            let owner = f.2?;
-            if changed.iter().any(|t| t.2 != Some(owner)) {
-                return None;
-            }
-            let start = text.get(f.3)?.1?.1;
-            let end = text.get(l.4.checked_sub(1)?)?.1?.1 + 1;
-            (owner, start, end)
-        }
-        // Typed between two tokens: at the end of the run before, else the start of the one after.
-        _ => {
-            let at = pre.checked_sub(1).and_then(|i| old.get(i)).map_or(0, |t| t.4);
-            match at.checked_sub(1).and_then(|i| text.get(i)).and_then(|c| c.1) {
-                Some((li, ci)) => (li, ci + 1, ci + 1),
-                None => {
-                    let (li, ci) = text.get(at)?.1?;
-                    (li, ci, ci)
-                }
-            }
-        }
-    };
+    Some((text, old))
+}
+
+/// How far right run `li` of paragraph `b` may reach after an edit, along its own baseline from
+/// where it starts.
+fn line_limit(lines: &[TextLine], b: &TextBlock, li: usize, crop: [f64; 4]) -> Option<f64> {
     let l = lines.get(li)?;
-    let chars: Vec<char> = l.text.chars().collect();
-    let line_text = format!("{}{middle}{}", chars.get(..from)?.iter().collect::<String>(), chars.get(to..)?.iter().collect::<String>());
     // A run may reach a little past the paragraph's edge (less than a sixth of an em) before the
     // paragraph is rewrapped, a one-line paragraph to the page's margin, and a run with another
     // after it on its row only a little past its own end. Measured along the run's own baseline
@@ -2402,7 +2513,7 @@ fn one_line_change(lines: &[TextLine], b: &TextBlock, new: &str, crop: [f64; 4])
         let edge = lf.coords(pf.point(pf.u[1], 0.0)).0;
         edge.max(lf.u[1]) + slack
     };
-    Some((li, line_text, limit))
+    Some(limit)
 }
 
 /// Replace word `word` (0-based, counting the line's words as [`TextLine::text`] separates them
@@ -2470,12 +2581,45 @@ fn coincident_ops(lines: &[TextLine], members: &[&TextLine]) -> std::collections
     for l in lines {
         // Overlap is measured between the lines' own (frame-aligned) boxes: the bounding boxes of
         // neighbouring lines of rotated text overlap, the lines themselves don't.
-        let covered = members.iter().any(|m| geometry::overlap(&m.origin.frame, &l.origin.frame) > 0.5);
+        let covered = members.iter().any(|m| shared_area(m, l) > 0.5);
         if covered {
             drop.extend(l.ops.iter().copied());
         }
     }
     drop
+}
+
+/// How much of the smaller of two lines' boxes the other covers: their own (frame-aligned) boxes,
+/// as [`geometry::overlap`] measures them; for vertical lines (whose frames run along the line's
+/// advance) their bounding boxes.
+fn shared_area(a: &TextLine, b: &TextLine) -> f64 {
+    if !(a.vertical || b.vertical) {
+        return geometry::overlap(&a.origin.frame, &b.origin.frame);
+    }
+    let (ra, rb) = (a.rect, b.rect);
+    let w = (ra[2].min(rb[2]) - ra[0].max(rb[0])).max(0.0);
+    let h = (ra[3].min(rb[3]) - ra[1].max(rb[1])).max(0.0);
+    let smaller = ((ra[2] - ra[0]) * (ra[3] - ra[1])).min((rb[2] - rb[0]) * (rb[3] - rb[1]));
+    if smaller > 1e-9 && (w * h).is_finite() { w * h / smaller } else { 0.0 }
+}
+
+/// The other lines drawn over line `index` with the same text: a fake-bold second copy, a shadow,
+/// an outline in another colour or font. They start less than half an em away, and their own boxes
+/// cover more than half of the smaller one, as in [`coincident_ops`].
+fn line_copies(lines: &[TextLine], index: usize) -> Vec<usize> {
+    let Some(target) = lines.get(index) else { return Vec::new() };
+    let text = target.text.trim();
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| {
+            // Drawn from nearly the same place (fake bold and shadows are offset by a fraction of an
+            // em): runs of the same text set side by side in columns are not copies.
+            let (dx, dy) = (l.origin.x - target.origin.x, l.origin.baseline - target.origin.baseline);
+            *i != index && !l.scanned && l.text.trim() == text && dx.hypot(dy) < target.size.max(1.0) * 0.5 && shared_area(target, l) > 0.5
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// The paragraphs on a page (0-based).
@@ -2654,6 +2798,14 @@ pub(crate) fn rewrite_block_with_limit(
         return Ok(LineEdit { substituted: None });
     }
     if b.scanned {
+        // Words changed on one line only: only those are repainted (the word, else its line), and
+        // the paragraph's other lines and words stay as they are in the scan.
+        if *style == BlockStyle::default()
+            && let Some(new) = text.filter(|t| !t.contains('\n'))
+            && let Some((target, new)) = scanned_change(doc, page, &lines, &b, &words(new))?
+        {
+            return crate::scan::edit(doc, page, &lines, target, &new, style);
+        }
         let target = match b.lines.as_slice() {
             [one] => crate::scan::Target::Line(*one),
             many => crate::scan::Target::Paragraph(many.to_vec()),
@@ -2675,6 +2827,24 @@ pub(crate) fn rewrite_block_with_limit(
             && let Some(edit) = patched_line(doc, page, &lines, index, &line_text, Some(limit))?
         {
             return Ok(edit);
+        }
+        // Words replaced in place in several runs (two words of different runs swapped): each run
+        // is patched with its own words, keeping its style; when one can't be, or the runs would
+        // then no longer read as one paragraph (runs set apart in table cells), nothing changes.
+        if !b.vertical
+            && let Some(changes) = {
+                let streams = content_streams(doc, &page_dict(doc, page)?.dict);
+                let ops = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>()).parse().ops;
+                in_place_changes(&lines, &b, &new, crop, &ops).filter(|c| c.len() > 1)
+            }
+        {
+            let before = doc.clone();
+            if let Some(edit) = patched_lines(doc, page, &lines, &changes)? {
+                if group_blocks(&text_lines(doc, page)?).iter().any(|after| words(&after.text) == new) {
+                    return Ok(edit);
+                }
+                *doc = before;
+            }
         }
     }
     let members: Vec<&TextLine> = b.lines.iter().map(|i| &lines[*i]).collect();
@@ -2774,7 +2944,7 @@ pub(crate) fn rewrite_block_with_limit(
     // right-to-left line keeps its right edge as it grows.
     let rtl = b.rtl || crate::bidi::rtl_base(&text);
     let anchored_right = rtl && style.width.is_none() && members.len() == 1;
-    // A paragraph keeps its width (or takes the one asked for); a single line grows to the right
+    // A paragraph keeps its width (or takes the one asked for); a single row grows to the right
     // (to the left when right-to-left), up to the page's margin.
     let width = match style.width {
         // Capped at the largest page PDF allows (14 400 pt).
@@ -2783,7 +2953,7 @@ pub(crate) fn rewrite_block_with_limit(
         // Measured along the paragraph's own baseline (rotated paragraphs included); a
         // right-to-left line grows backwards.
         None if anchored_right => bf.length().max(size * k).max(geometry::room_to_grow(&bf, true, [dx, dy], p.crop(doc))),
-        None if members.len() == 1 => bf.length().max(size * k).max(geometry::room_to_grow(&bf, false, [dx, dy], p.crop(doc))),
+        None if b.rows.len() == 1 => bf.length().max(size * k).max(geometry::room_to_grow(&bf, false, [dx, dy], p.crop(doc))),
         None => bf.length().max(size * k),
     };
     if !width.is_finite() {
@@ -3108,6 +3278,32 @@ pub(crate) fn rewrite_block_with_limit(
         }
     })?;
     Ok(LineEdit { substituted })
+}
+
+/// A change to scanned paragraph `b` (to read `new`, its words separated by single spaces) that
+/// touches one line only: the word it changes when it replaces one word by one, with the new word,
+/// else that line, with its new text. `None` when it crosses lines (the paragraph is rewrapped).
+fn scanned_change(
+    doc: &Document,
+    page: usize,
+    lines: &[TextLine],
+    b: &TextBlock,
+    new: &str,
+) -> Result<Option<(crate::scan::Target, String)>, EditError> {
+    let crop = page_dict(doc, page)?.crop(doc);
+    let Some((li, line_text, _)) = one_line_change(lines, b, new, crop) else { return Ok(None) };
+    let Some(line) = lines.get(li) else { return Ok(None) };
+    let old: Vec<&str> = line.text.split_whitespace().collect();
+    let now: Vec<&str> = line_text.split_whitespace().collect();
+    if old.len() == now.len() {
+        let changed: Vec<(usize, &str)> = old.iter().zip(&now).enumerate().filter(|(_, (a, b))| a != b).map(|(i, (_, b))| (i, *b)).collect();
+        if let [(k, word)] = changed.as_slice()
+            && let Some(words) = crate::scan::word_range(line, *k)
+        {
+            return Ok(Some((crate::scan::Target::Word { line: li, words }, (*word).to_string())));
+        }
+    }
+    Ok(Some((crate::scan::Target::Line(li), line_text)))
 }
 
 /// `draft` (a paragraph's words separated by single spaces) laid onto `editor` (the paragraph's

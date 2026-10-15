@@ -127,6 +127,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
                 title: "Add content",
                 items: &[
                     item("Edit text & images", "text-cursor-input", "edit.edit_text", Ready),
+                    item("Find and replace", "replace", "edit.find_replace", Ready),
                     item("Text", "type", "edit.text", Ready),
                     item("Image", "image-plus", "edit.image", Ready),
                     item("Header and footer", "heading", "edit.header_footer", Ready),

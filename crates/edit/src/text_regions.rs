@@ -340,7 +340,15 @@ pub(super) fn rewrite_styled_block(
     if !dx.is_finite() || !dy.is_finite() || style.width.is_some_and(|w| !w.is_finite()) {
         return Err(EditError::Invalid("the paragraph's position and width must be finite".into()));
     }
-    let width = style.width.unwrap_or(block.rect[2] - block.rect[0]).clamp(1.0, 14_400.0);
+    // A paragraph keeps its width; a one-row paragraph (upright, left to right) may grow to the
+    // page's margin instead of wrapping into a second row, as a one-line one does.
+    let own_width = block.rect[2] - block.rect[0];
+    let own_width = if block.rows.len() == 1 && first.upright() && !block.rtl && style.offset.is_none() {
+        own_width.max(geometry::room_to_grow(&first.origin.frame, false, [0.0, 0.0], page_dict(doc, page)?.crop(doc)))
+    } else {
+        own_width
+    };
+    let width = style.width.unwrap_or(own_width).clamp(1.0, 14_400.0);
     // Each tuple is a character, its source style and an encodable resource name.
     let mut chars = Vec::new();
     let mut substituted = None;
@@ -378,6 +386,9 @@ pub(super) fn rewrite_styled_block(
         }
     }
     let mut outlined: Vec<(String, super::Type3Fallback)> = Vec::new();
+    // Standard fonts standing in for what a source font can't show, by resource name: their
+    // family, so they are sized to match the source's capitals (as the single-style path does).
+    let mut standard_stand_ins: HashMap<String, crate::added::Family> = HashMap::new();
     for (index, text) in missing {
         let Some(source) = lines.get(index) else { continue };
         let own = metrics.get(&source.font);
@@ -465,6 +476,7 @@ pub(super) fn rewrite_styled_block(
                     metrics.entry(name.clone()).or_insert_with(|| Metrics::from_dict(doc, &f));
                     fonts.set(name.clone().into_bytes(), Object::Dict(f));
                     substituted = Some(base.to_string());
+                    standard_stand_ins.insert(name.clone(), family);
                     name
                 }
             };
@@ -473,6 +485,22 @@ pub(super) fn rewrite_styled_block(
     }
     let size_of = |source: &TextLine, index: usize| {
         overrides.get(&index).and_then(|r| r.size).or(style.size).unwrap_or(source.size).max(0.1) / source.origin.k.max(1e-6)
+    };
+    // The capital height of each source font that has a standard stand-in.
+    let own_caps: HashMap<String, Option<f64>> = chars
+        .iter()
+        .filter(|c| standard_stand_ins.contains_key(&c.2))
+        .map(|c| lines.get(c.1).unwrap_or(first))
+        .map(|l| (l.font.clone(), fonts.get(l.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).and_then(|d| cap_height(doc, &d))))
+        .collect();
+    // The size a character is shown at in font `name`: a standard stand-in's matches the source's
+    // capitals.
+    let sized = |source: &TextLine, index: usize, name: &str| -> f64 {
+        let size = size_of(source, index);
+        match standard_stand_ins.get(name) {
+            Some(family) => matched_size(size, own_caps.get(&source.font).copied().flatten(), standard_cap_height(*family)),
+            None => size,
+        }
     };
     // A source run may carry TJ kerning/justification that is absent from its text state.
     // Keep its measured advance when rebuilding the run instead of making it wrap on entry.
@@ -499,7 +527,7 @@ pub(super) fn rewrite_styled_block(
         source_width(
             m,
             &item.0.to_string(),
-            size_of(source, item.1),
+            sized(source, item.1, &item.2),
             source_space(doc, &fonts, m),
             overrides
                 .get(&item.1)
@@ -666,7 +694,7 @@ pub(super) fn rewrite_styled_block(
             let string: String = segment.iter().map(|c| c.0).collect();
             let m = metrics.get(&item.2).ok_or_else(|| EditError::Invalid("the paragraph font is missing".into()))?;
             let mut state = source.origin.state.clone();
-            state.font = Some((item.2.clone(), size_of(source, item.1)));
+            state.font = Some((item.2.clone(), sized(source, item.1, &item.2)));
             if let Some(c) = overrides.get(&item.1).and_then(|r| r.char_spacing).or(style.char_spacing) {
                 state.char_spacing = c / source.origin.k.max(1e-6);
             }
@@ -718,7 +746,7 @@ pub(super) fn rewrite_styled_block(
                 block_ops.extend(source_show(
                     m,
                     &string,
-                    size_of(source, item.1),
+                    sized(source, item.1, &item.2),
                     source_space(doc, &fonts, m),
                     state.char_spacing,
                     state.word_spacing,

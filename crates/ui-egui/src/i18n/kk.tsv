@@ -2394,3 +2394,19 @@ animation effects	Off	Өшірулі
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter сөзді қабылдайды немесе түзетеді. Tab келесі күмәнді сөзге өтеді.
 	Show suspects	Күмәнді сөздерді көрсету
 	Underline recognized words that text recognition was unsure of	Мәтінді тану сенімсіз болған танылған сөздердің астын сызу
+
+# Edit text ▸ Find and replace
+	Find and replace	Табу және ауыстыру
+	Find and replace…	Табу және ауыстыру…
+	Replace with	Мынаған ауыстыру
+	Regular expression	Тұрақты өрнек
+	Across line breaks	Жол үзілімдері арқылы
+	This page only	Тек осы бет
+	Match {c} of {n}	{c}-сәйкестік / {n}
+	Previous match	Алдыңғы сәйкестік
+	Next match	Келесі сәйкестік
+	Find next	Келесіні табу
+	Replace all	Барлығын ауыстыру
+	Replaced {n}	Ауыстырылды: {n}
+	Replaced {n}, could not replace {failed}	Ауыстырылды: {n}; ауыстырылмады: {failed}
+	Could not replace {n}:	Ауыстырылмады ({n}):

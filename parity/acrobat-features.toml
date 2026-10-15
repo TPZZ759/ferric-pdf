@@ -2009,11 +2009,24 @@ title = "Find and replace in edit mode"
 area = "C"
 tier = "P2"
 milestone = "M7"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "shipped"
+commands = ["edit.find_replace"]
+tools = ["text_find_replace"]
+evidence = [
+    "crates/edit/src/find_replace/tests.rs::replace_all_keeps_the_runs_font_size_and_position",
+    "crates/edit/src/find_replace/tests.rs::replacing_across_a_line_break_relays_the_paragraph",
+    "crates/edit/src/find_replace/tests.rs::a_phrase_across_a_break_in_joined_paragraphs_does_not_reflow_the_others",
+    "crates/edit/src/find_replace/tests.rs::text_drawn_by_a_form_is_found_and_replaced_in_a_copy_of_the_form",
+    "crates/edit/src/find_replace/tests.rs::an_occurrence_that_cannot_be_replaced_is_reported_and_the_rest_carry_on",
+    "crates/edit/src/find_replace/tests.rs::replacing_in_tagged_text_keeps_the_marked_content_and_its_mcids",
+    "crates/edit/src/find_replace/tests.rs::an_actualtext_span_replaced_whole_loses_its_marked_content_and_the_report_says_so",
+    "crates/engine/src/tests.rs::find_and_replace_all_is_one_undo_step_with_a_report",
+    "crates/engine/src/find_replace_tests.rs::find_and_replace_repaints_only_the_replaced_words_of_a_scan",
+    "crates/automation/tests/automation.rs::finding_and_replacing_text_through_tools",
+    "crates/ui-egui/tests/find_replace.rs::find_and_replace_panel_counts_highlights_and_replaces_all_as_one_step",
+    "crates/ui-egui/tests/find_replace.rs::ctrl_h_opens_find_and_replace_while_editing_and_is_read_mode_elsewhere",
+]
+notes = "Edit > Find and replace (Ctrl+H while editing; Ctrl+H is Read mode elsewhere on Windows/Linux): a panel with Find and Replace with, case, whole word, regular expression (Rust regex, $1 groups), across line breaks and this page only, Find next, Replace, Replace all, a count and highlights from the page's text layer. Matches in the page text, in Form XObjects and in FreeText appearances; each goes through replace_line / replace_word / rewrite_block, so the run's font, size, colour and kerning stay (missing glyphs use the engine's fallback) and recognised text over a scan repaints just the word. One undo step; an occurrence that cannot be replaced is reported with its reason and the rest still go in. A phrase across a line break lays an evenly spaced paragraph out again, otherwise the replacement goes on the first line and the matched words leave the next ones (no reflow across the paragraphs the grouping joined). Known gaps: replacing text inside an /ActualText span removes the span's BDC/EMC and MCID (text/patch.rs gone_spans; reported as a warning); hyphenated line ends are not joined; no search across several open files or folders; the replacement takes the style of the run it goes into, it cannot be restyled here. docs/find-replace.md"
 
 [[feature]]
 id = "edit.rtl-cjk-editing"

@@ -96,6 +96,7 @@ mod panels;
 mod pickers;
 pub mod prepare;
 mod print_ui;
+pub mod replace_ui;
 mod signature_drag;
 pub mod units;
 mod web_print;
@@ -2140,6 +2141,15 @@ impl PdfCraftApp {
                 }
                 v.rerun_find();
             }
+            // `--replace "old=>new"`: Find and replace open with both fields filled.
+            ("replace", Some(v)) => {
+                replace_ui::open(v);
+                if let Some(r) = v.replace.as_mut() {
+                    let (find, with) = value.split_once("=>").unwrap_or((value, ""));
+                    (r.find, r.with) = (find.to_string(), with.to_string());
+                    r.focus = false;
+                }
+            }
             ("fields", Some(v)) => v.highlight_fields = value != "off",
             ("select", Some(v)) => {
                 // The same physical page ranges as the Organize Pages selection field.
@@ -2232,6 +2242,7 @@ impl PdfCraftApp {
                     "grid-zoom",
                     "fields",
                     "find",
+                    "replace",
                     "rotate",
                     "select",
                     "notice",

@@ -2360,3 +2360,19 @@ animation effects	Off	关
 	Enter accepts or corrects the word. Tab goes to the next suspect.	按 Enter 接受或更正该词，按 Tab 跳到下一个可疑词。
 	Show suspects	显示可疑词
 	Underline recognized words that text recognition was unsure of	为文本识别没有把握的识别词加下划线
+
+# Edit text ▸ Find and replace
+	Find and replace	查找和替换
+	Find and replace…	查找和替换…
+	Replace with	替换为
+	Regular expression	正则表达式
+	Across line breaks	跨换行匹配
+	This page only	仅当前页
+	Match {c} of {n}	第 {c} 个，共 {n} 个
+	Previous match	上一个匹配项
+	Next match	下一个匹配项
+	Find next	查找下一个
+	Replace all	全部替换
+	Replaced {n}	已替换 {n} 处
+	Replaced {n}, could not replace {failed}	已替换 {n} 处，{failed} 处无法替换
+	Could not replace {n}:	有 {n} 处无法替换：

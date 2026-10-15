@@ -2309,3 +2309,19 @@ animation effects	Off	Выкл
 	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter принимает или исправляет слово. Tab переходит к следующему сомнительному слову.
 	Show suspects	Показывать сомнительные слова
 	Underline recognized words that text recognition was unsure of	Подчёркивать распознанные слова, в которых распознавание текста не было уверено
+
+# Edit text ▸ Find and replace
+	Find and replace	Найти и заменить
+	Find and replace…	Найти и заменить…
+	Replace with	Заменить на
+	Regular expression	Регулярное выражение
+	Across line breaks	С учётом переносов строк
+	This page only	Только эта страница
+	Match {c} of {n}	Совпадение {c} из {n}
+	Previous match	Предыдущее совпадение
+	Next match	Следующее совпадение
+	Find next	Найти далее
+	Replace all	Заменить все
+	Replaced {n}	Заменено: {n}
+	Replaced {n}, could not replace {failed}	Заменено: {n}; не удалось заменить: {failed}
+	Could not replace {n}:	Не удалось заменить ({n}):
