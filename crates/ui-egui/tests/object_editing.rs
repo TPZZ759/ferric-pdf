@@ -9,7 +9,7 @@ use pdfcraft_ui_egui::PdfCraftApp;
 fn fixture() -> Vec<u8> {
     let stream = |body: &str, dict: &str| format!("<< {dict} /Length {} >>\nstream\n{body}\nendstream", body.len());
     let content = "1 0 0 rg 40 360 80 40 re f\n0 0 1 rg 200 360 80 40 re f\n0 0.6 0 rg 120 250 80 40 re f\n0 0 0 RG 3 w 40 200 m 300 200 l S\nBT /F1 12 Tf 40 100 Td (Caption) Tj ET\nq 100 0 0 50 250 120 cm /Im0 Do Q";
-    let objects = vec![
+    let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im0 6 0 R >> >> >>"
@@ -206,4 +206,52 @@ fn a_selected_shape_is_resized_by_a_corner_free_or_proportionally_with_shift() {
     let app = h.state();
     assert_eq!(app.session.get(app.views[0].id).unwrap().can_undo(), Some("Transform shape"));
     h.get_by_label("1 object selected");
+}
+
+/// Real pages (PDFCRAFT_CORPUS = the corpus folder, PDFCRAFT_OBJECT_SHOTS = where to write the
+/// screenshots): select a shape of a Chrome page and the picture of a Word page.
+#[test]
+fn corpus_pages_select_a_shape_and_a_picture() {
+    let Ok(corpus) = std::env::var("PDFCRAFT_CORPUS") else { return };
+    for (file, picture, name) in [
+        ("chrome/table-borders.pdf", false, "objects-corpus-shape.png"),
+        ("chrome/invoice.pdf", false, "objects-corpus-invoice-shape.png"),
+        ("chrome/colors-images.pdf", true, "objects-corpus-picture.png"),
+    ] {
+        let Ok(bytes) = std::fs::read(std::path::Path::new(&corpus).join(file)) else { continue };
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+            let mut app = PdfCraftApp::new();
+            app.session = pdfcraft_engine::Session::new().with_clock(|| 1_700_000_000);
+            app.set_option("language", "en").unwrap();
+            app.open_bytes("page.pdf", None, bytes.clone()).unwrap();
+            app.set_option("zoom", "100").unwrap();
+            assert!(app.execute("edit.edit_text"));
+            app
+        });
+        settle(&mut h);
+        let app = h.state();
+        let doc = app.session.get(app.views[0].id).unwrap();
+        let info = doc.info.pages[0].clone();
+        let rect = if picture {
+            doc.page_images(0).into_iter().find_map(|i| i.visible_rect)
+        } else {
+            let page = f64::from(info.width * info.height);
+            doc.path_objects(0)
+                .into_iter()
+                .filter(|s| s.editable)
+                .map(|s| s.visible_rect)
+                .filter(|r| (r[2] - r[0]) * (r[3] - r[1]) < 0.3 * page)
+                .max_by(|a, b| ((a[2] - a[0]) * (a[3] - a[1])).total_cmp(&((b[2] - b[0]) * (b[3] - b[1]))))
+        };
+        let Some(r) = rect else { continue };
+        let (a, b) = (info.user_to_view(r[0] as f32, r[1] as f32), info.user_to_view(r[2] as f32, r[3] as f32));
+        let centre = at_scaled(&h, (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, info.width);
+        click(&mut h, centre, Modifiers::NONE);
+        shot(&mut h, name);
+    }
+}
+
+fn at_scaled(h: &Harness<'static, PdfCraftApp>, x: f32, y: f32, page_width: f32) -> Pos2 {
+    let r = h.state().views[0].page_screen_rect(0).unwrap();
+    r.min + egui::vec2(x, y) * (r.width() / page_width)
 }

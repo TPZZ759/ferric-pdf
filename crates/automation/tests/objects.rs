@@ -263,3 +263,46 @@ fn corpus_pages_render_the_same_after_arranging_a_shape_forward_and_back() {
     }
     eprintln!("arranged forward and back on {checked} corpus shapes ({skipped} could not go back)");
 }
+
+/// A real picture (PDFCRAFT_CORPUS): a clip crop hides, and a pixel crop really cuts a smaller
+/// image whose placement is where those pixels were.
+#[test]
+fn corpus_picture_is_cropped_by_clip_and_by_pixels() {
+    let Ok(corpus) = std::env::var("PDFCRAFT_CORPUS") else { return };
+    let mut tried = 0;
+    for file in ["chrome/colors-images.pdf", "word/picture.pdf", "word/textbox.pdf", "chrome/invoice.pdf", "chrome/letter.pdf", "chrome/resume.pdf"] {
+        let mut a = Automation::new().with_root(std::path::Path::new(&corpus)).unwrap();
+        let Ok(mut opened) = a.call("doc_open", &json!({"path":file})) else { continue };
+        let Content::Json(v) = opened.remove(0) else { continue };
+        let doc = v["doc"].as_u64().unwrap();
+        let images = ok(&mut a, "page_images", json!({"doc":doc,"page":1}));
+        let Some((n, first)) =
+            images["images"].as_array().and_then(|l| l.iter().enumerate().find(|(_, i)| i["kind"] == "image" && i["visible_rect"].is_array()))
+        else {
+            continue;
+        };
+        let (n, first) = (n + 1, first.clone());
+        let r = rect_of(&first["visible_rect"]);
+        let (w, h) = (r[2] - r[0], r[3] - r[1]);
+        let keep = json!([r[0] + w * 0.25, r[1] + h * 0.25, r[2] - w * 0.25, r[3] - h * 0.25]);
+        let baseline = render(&mut a, doc);
+        ok(&mut a, "image_edit", json!({"doc":doc,"page":1,"image":n,"action":"crop","rect":keep}));
+        assert_ne!(render(&mut a, doc), baseline, "{file}: the crop changed the page");
+        let cropped = ok(&mut a, "page_images", json!({"doc":doc,"page":1}));
+        assert_eq!(cropped["images"][n - 1]["pixels"], first["pixels"], "pixels are only hidden");
+        ok(&mut a, "edit_undo", json!({"doc":doc}));
+        ok(&mut a, "image_edit", json!({"doc":doc,"page":1,"image":n,"action":"crop_pixels","rect":keep}));
+        let cut = ok(&mut a, "page_images", json!({"doc":doc,"page":1}));
+        let [pw, ph] = [first["pixels"][0].as_f64().unwrap(), first["pixels"][1].as_f64().unwrap()];
+        let [nw, nh] = [cut["images"][n - 1]["pixels"][0].as_f64().unwrap(), cut["images"][n - 1]["pixels"][1].as_f64().unwrap()];
+        assert!((nw - pw / 2.0).abs() <= 1.5 && (nh - ph / 2.0).abs() <= 1.5, "{file}: {nw}x{nh} of {pw}x{ph}");
+        let placed = rect_of(&cut["images"][n - 1]["rect"]);
+        assert!(
+            (placed[0] - keep[0].as_f64().unwrap()).abs() < 3.0 && (placed[3] - keep[3].as_f64().unwrap()).abs() < 3.0,
+            "{file}: {placed:?} vs {keep}"
+        );
+        eprintln!("{file}: image {n} {pw}x{ph} cropped to {nw}x{nh}");
+        tried += 1;
+    }
+    eprintln!("{tried} corpus pictures cropped");
+}
