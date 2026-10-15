@@ -53,6 +53,8 @@ struct Unit {
     /// Drawn inside an `/ActualText` span: what it reads comes from the span, so its glyphs can't
     /// change and new text can't go into its operator.
     locked: bool,
+    /// The span's marked-content operators (`BDC`, `EMC`), for a unit inside one.
+    span: Option<(usize, usize)>,
     /// The edit (a run of deleted and inserted words between kept ones) it belongs to.
     region: Option<usize>,
     /// Its index in the line's units, for units the line showed.
@@ -61,7 +63,7 @@ struct Unit {
 
 impl Unit {
     fn new(op: usize, kind: Kind, text: String, adv: f64) -> Unit {
-        Unit { op, kind, text, adv, x: 0.0, locked: false, region: None, src: None }
+        Unit { op, kind, text, adv, x: 0.0, locked: false, span: None, region: None, src: None }
     }
 
     fn is_space(&self) -> bool {
@@ -152,7 +154,7 @@ fn op_units(oi: usize, op: &Op, run: &Run, out: &mut Vec<Unit>) -> Option<()> {
 
 /// The line's show operators inside an `/ActualText` span (between a marked-content operator the
 /// line took in and its `EMC`), with the span's text for the first of them.
-fn actual_text_ops(line: &TextLine, ops: &[Op]) -> HashMap<usize, Option<String>> {
+fn actual_text_ops(line: &TextLine, ops: &[Op]) -> HashMap<usize, (Option<String>, (usize, usize))> {
     let mut marks: Vec<usize> = line.ops.iter().copied().filter(|i| ops.get(*i).is_some_and(marked_content)).collect();
     marks.sort_unstable();
     let mut out = HashMap::new();
@@ -168,7 +170,7 @@ fn actual_text_ops(line: &TextLine, ops: &[Op]) -> HashMap<usize, Option<String>
                 line.ops.iter().copied().filter(|k| *k > o && *k < i && ops.get(*k).is_some_and(|op| !marked_content(op))).collect();
             inside.sort_unstable();
             for (n, k) in inside.into_iter().enumerate() {
-                out.insert(k, if n == 0 { Some(actual.clone().unwrap_or_default()) } else { None });
+                out.insert(k, (if n == 0 { Some(actual.clone().unwrap_or_default()) } else { None }, (o, i)));
             }
         } else {
             open = Some(i);
@@ -208,7 +210,8 @@ fn line_units(line: &TextLine, ops: &[Op], shown: &HashMap<usize, &Shown>) -> Op
         // An /ActualText span reads as its text (on its first operator), not as its glyphs.
         let span = locked.get(&oi);
         for (n, u) in units.get_mut(before..).unwrap_or_default().iter_mut().enumerate() {
-            if let Some(actual) = span {
+            if let Some((actual, marks)) = span {
+                u.span = Some(*marks);
                 u.text = match actual {
                     Some(t) if n == 0 => t.clone(),
                     _ => String::new(),
@@ -357,6 +360,8 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     let mut trail: Vec<Unit> = Vec::new();
     let mut region = 0usize;
     let mut in_region = false;
+    // /ActualText spans deleted whole.
+    let mut gone_spans: Vec<(usize, usize)> = Vec::new();
     for step in &steps {
         if matches!(step, Step::Keep(_)) {
             replaced = None;
@@ -383,9 +388,16 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
                     seq.extend(token.iter().cloned());
                     continue;
                 }
-                // What an /ActualText span reads can't be changed glyph by glyph.
-                if token.iter().any(|u| u.locked && matches!(u.kind, Kind::Glyph(_))) {
-                    return Err("an /ActualText span would change");
+                // What an /ActualText span reads can't be changed glyph by glyph; a span the word
+                // holds whole goes with it (its marked-content operators too).
+                for span in token.iter().filter_map(|u| u.span) {
+                    let inside = |u: &&Unit| u.span == Some(span) && matches!(u.kind, Kind::Glyph(_));
+                    if units.iter().filter(inside).any(|u| u.src.is_none_or(|s| !range.contains(&s))) {
+                        return Err("an /ActualText span would change");
+                    }
+                    if !gone_spans.contains(&span) {
+                        gone_spans.push(span);
+                    }
                 }
                 if replaced.is_none() {
                     replaced = token.iter().find(|u| matches!(u.kind, Kind::Glyph(_))).map(|u| u.op);
@@ -620,6 +632,10 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
         }
         if !per_op.is_empty() {
             return Err("text went to a run outside the line");
+        }
+        for (open, close) in &gone_spans {
+            edits.insert(*open, Vec::new());
+            edits.insert(*close, Vec::new());
         }
         let mut moved: HashMap<usize, f64> = HashMap::new();
         for (b_op, by) in moves {

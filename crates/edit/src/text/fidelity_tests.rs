@@ -95,6 +95,28 @@ fn dump_edit_from_env() {
         words.join(" ")
     });
     println!("new text: {text:?}");
+    // Why a patch is or isn't made.
+    let lines = text_lines(&doc, page).unwrap();
+    let p = page_dict(&doc, page).unwrap();
+    let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+    let fonts = font_resources(&doc, &res);
+    let streams = content_streams(&doc, &p.dict);
+    let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
+    let ops = pieces.parse().ops;
+    let shown = interpret(&doc, &ops, &fonts, &mut HashMap::new(), &mut Carry::new(), None, false);
+    let spacing = spacing::Spacing::observe(&ops, &shown);
+    let kerning = page_kerning(&doc, &fonts, shown.iter().map(|s| s.font.clone()));
+    let cx = patch::Context { spacing: &spacing, kerning: &kerning };
+    let change = one_line_change(&lines, b, &text, p.crop(&doc));
+    println!("one_line_change: {:?}", change.as_ref().map(|(l, t, limit)| (l, t.chars().take(60).collect::<String>(), limit)));
+    if let Some((li, t, limit)) = change {
+        let why = match patch::patch_line(&lines[li], &t, &ops, &shown, &cx) {
+            Ok(patch::Patch::Same) => "same".to_string(),
+            Ok(patch::Patch::Ops { right, edits }) => format!("ops {} right {right:?} limit {limit}", edits.len()),
+            Err(e) => e.to_string(),
+        };
+        println!("patch_line: {why}");
+    }
     println!("result: {:?}", replace_block(&mut doc, page, para, &text));
     dump(&doc, "after");
 }
@@ -238,4 +260,45 @@ fn a_new_pair_takes_the_embedded_font_s_kerning_when_the_page_kerns_with_it() {
     let at = tj.iter().position(|o| o.as_string().is_some_and(|s| s.bytes.ends_with(b"V"))).unwrap();
     let between = tj.get(at + 1).and_then(Object::as_f64).unwrap();
     assert!((between - n('V', 'A')).abs() < 1.0, "{tj:?}");
+}
+
+#[test]
+fn a_word_holding_a_whole_actual_text_ligature_is_patched_and_the_span_goes_with_it() {
+    // Chrome draws "fi" as one ligature glyph marked with /ActualText (fi).
+    let mut doc = helvetica_page(r"BT /F1 12 Tf 72 700 Td (Hello ) Tj /Span << /ActualText (fi) >> BDC (\003) Tj EMC (rst) Tj ( one) Tj ET");
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "Hello first one");
+    replace_line(&mut doc, 0, 0, "Hello tsrif one").unwrap();
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    assert!(!c.contains("ActualText") && !c.contains("EMC") && c.contains("( one) Tj"), "{c:?}");
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "Hello tsrif one");
+}
+
+#[test]
+fn a_styled_paragraph_draws_what_its_subset_lacks_with_the_installed_or_look_alike_face() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Inter-Regular.ttf");
+    let face = pdfcraft_fonts::faces::Face::from_file(std::path::Path::new(path), "Inter", pdfcraft_fonts::faces::Source::LookAlike).unwrap();
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    // Two runs in two fonts on one row (the styled path); the second is a subset with "a" and "b".
+    let doc = page_with(
+        "BT /F1 12 Tf 72 700 Td (xy ) Tj /F2 12 Tf (ab) Tj ET",
+        "<< /Font << /F1 5 0 R /F2 6 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding >>"
+                .into(),
+        ],
+    );
+    let mut doc = doc;
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, "xy ab");
+    let edit = rewrite_block(&mut doc, 0, 0, Some("xy abz"), &BlockStyle::default()).unwrap();
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    assert!(edit.substituted.as_deref().is_some_and(|s| s.contains("Inter")), "{edit:?}");
+    let doc = reopen(&doc);
+    let read: String = text_lines(&doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("");
+    assert_eq!(read.replace(' ', ""), "xyabz");
+    // The missing letter is drawn by the face's glyphs, not by a standard-font stand-in.
+    let c = content(&doc);
+    assert!(c.contains("/PCEdGlyphs") && !c.contains("/PCEdHelvetica") && !c.contains("/PCEdTimes"), "{c}");
 }
