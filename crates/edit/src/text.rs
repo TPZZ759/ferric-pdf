@@ -21,9 +21,12 @@ use pdfcraft_fonts::{CraftFont, GlyphError, japanese_glyph_from};
 use crate::EditError;
 use crate::geometry::{self, Frame};
 
+#[cfg(test)]
+mod fidelity_tests;
 mod patch;
 #[path = "text_regions.rs"]
 mod regions;
+mod spacing;
 use regions::{group_blocks, rewrite_styled_block};
 
 /// One line of existing text.
@@ -507,6 +510,30 @@ pub(crate) fn page_dict(doc: &Document, page: usize) -> Result<pdfcraft_model::P
     pdfcraft_model::pages(doc).into_iter().nth(page).ok_or(EditError::NoSuchPage(page))
 }
 
+/// The prefix of the names under which [`font_resources`] lists the fonts graphics states set.
+const GS_FONT: &[u8] = b"PCgs.";
+
+/// A resource dictionary's fonts by name, with the fonts its graphics states set (`/Font` in an
+/// ExtGState, ISO 32000-2 §8.4.5) as `PCgs.<state name>`, their size as `/PCgsSize`. `gs` sets
+/// them (see [`interpret`]); a rewrite that shows one writes it into the page's fonts by that name.
+pub(crate) fn font_resources(doc: &Document, res: &Dict) -> Dict {
+    let mut fonts = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+    let states = res.get(b"ExtGState").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+    for (name, state) in states.iter().take(256) {
+        let Some(state) = doc.resolve(state).as_dict().cloned() else { continue };
+        let Some(entry) = state.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_array().cloned()) else { continue };
+        let (Some(font), Some(size)) =
+            (entry.first().and_then(|f| doc.resolve(f).as_dict().cloned()), entry.get(1).and_then(|s| doc.resolve(s).as_f64()))
+        else {
+            continue;
+        };
+        let mut font = font;
+        font.set(b"PCgsSize".to_vec(), Object::Real(size));
+        fonts.set([GS_FONT, name].concat(), Object::Dict(font));
+    }
+    fonts
+}
+
 fn fill_color(fill: &[Op]) -> [f64; 3] {
     let Some(op) = fill.iter().rev().find(|op| matches!(op.op.as_slice(), b"g" | b"rg" | b"k" | b"sc" | b"scn")) else {
         return [0.0, 0.0, 0.0];
@@ -708,6 +735,18 @@ fn interpret(
                     ts.face = face.clone();
                 }
             }
+            // A graphics state may set the font (ISO 32000-2 §8.4.5): `font_resources` lists it.
+            b"gs" => {
+                if let Some(state) = op.name(0) {
+                    let name = [GS_FONT, state].concat();
+                    if let Some(dict) = fonts_res.get(&name).and_then(|f| doc.resolve(f).as_dict().cloned()) {
+                        ts.size = dict.get(b"PCgsSize").and_then(Object::as_f64).unwrap_or(ts.size);
+                        let (m, face) = cache.entry(name.clone()).or_insert_with(|| (Rc::new(Metrics::from_dict(doc, &dict)), None));
+                        ts.font = Some((name, m.clone()));
+                        ts.face = face.clone();
+                    }
+                }
+            }
             b"Tc" => ts.char_spacing = op.num(0).unwrap_or(0.0),
             b"Tw" => ts.word_spacing = op.num(0).unwrap_or(0.0),
             b"Tz" => ts.scale = op.num(0).unwrap_or(100.0) / 100.0,
@@ -758,9 +797,13 @@ fn interpret(
                 let mut text = String::new();
                 let mut decodable = true;
                 let mut x_text = 0.0;
+                // Where the glyphs start and end (adjustments before the first or after the last one
+                // move the text position, but nothing is drawn there).
+                let mut ink: Option<(f64, f64)> = None;
                 for p in &pieces {
                     match p {
                         Object::String(s) => {
+                            let start = x_text;
                             for (code, len) in m.codes(&s.bytes) {
                                 match m.text_of(code) {
                                     Some(t) => text.push_str(&t),
@@ -768,6 +811,10 @@ fn interpret(
                                 }
                                 let w = m.width(code) * ts.size + ts.char_spacing + if m.is_space(code, len) { ts.word_spacing } else { 0.0 };
                                 x_text += w * ts.scale;
+                            }
+                            if !s.bytes.is_empty() {
+                                let (lo, hi) = (start.min(x_text), start.max(x_text));
+                                ink = Some(ink.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
                             }
                         }
                         other => {
@@ -783,12 +830,17 @@ fn interpret(
                     }
                 }
                 tm = Matrix([1.0, 0.0, 0.0, 1.0, x_text, 0.0]).then(&tm);
-                // The box: from descent to ascent along the run.
+                // The box: from descent to ascent along the run, where its glyphs are (a TJ that ends
+                // by moving back, to place what follows, draws nothing there).
+                let (x0, x1) = match ink {
+                    Some((a, b)) if b > a + 1e-9 && x_text >= 0.0 => (a, b),
+                    _ => (0.0, x_text),
+                };
                 let corners = [
-                    trm0.apply(0.0, ts.rise + m.descent * ts.size),
-                    trm0.apply(x_text, ts.rise + m.descent * ts.size),
-                    trm0.apply(0.0, ts.rise + m.ascent * ts.size),
-                    trm0.apply(x_text, ts.rise + m.ascent * ts.size),
+                    trm0.apply(x0, ts.rise + m.descent * ts.size),
+                    trm0.apply(x1, ts.rise + m.descent * ts.size),
+                    trm0.apply(x0, ts.rise + m.ascent * ts.size),
+                    trm0.apply(x1, ts.rise + m.ascent * ts.size),
                 ];
                 let rect = corners
                     .iter()
@@ -839,7 +891,7 @@ fn interpret(
 pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditError> {
     let p = page_dict(doc, page)?;
     let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-    let fonts_res = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+    let fonts_res = font_resources(doc, &res);
     let mut cache = HashMap::new();
     let mut lines: Vec<TextLine> = Vec::new();
     let mut carry = Carry::new();
@@ -1274,7 +1326,7 @@ fn reading_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditError
         visits: usize,
     }
     fn walk(w: &mut Walk, ops: &[Op], resources: &Dict, carry: &mut Carry, stream: usize) {
-        let fonts_res = resources.get(b"Font").map(|f| w.doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+        let fonts_res = font_resources(w.doc, resources);
         let mut cache = HashMap::new();
         let mut invoked = Vec::new();
         let shown = interpret(w.doc, ops, &fonts_res, &mut cache, carry, Some(&mut invoked), true);
@@ -1346,13 +1398,9 @@ fn own_encode(m: &Metrics, text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A standard font's width for `s` (approximate for Times and the bold faces).
+/// A standard font's width for `s` (its metrics, WinAnsi).
 pub(crate) fn standard_width(family: crate::added::Family, bold: bool, s: &str, size: f64) -> f64 {
-    match family {
-        crate::added::Family::Courier => s.chars().count() as f64 * 0.6 * size,
-        crate::added::Family::Times => pdfcraft_fonts::helvetica_width(s, size) * 0.92,
-        crate::added::Family::Helvetica => pdfcraft_fonts::helvetica_width(s, size) * if bold { 1.05 } else { 1.0 },
-    }
+    pdfcraft_fonts::pdf::standard_text_width(family.base_font(bold, false), s, size)
 }
 
 /// Ideographs, kana and hangul: each is a word of its own for font fallback, since East Asian
@@ -1961,7 +2009,7 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
     let shown = crate::bidi::display(&text);
     let p = page_dict(doc, page)?;
     let mut res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-    let mut fonts_res = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+    let mut fonts_res = font_resources(doc, &res);
     let streams = content_streams(doc, &p.dict);
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
@@ -2122,28 +2170,115 @@ fn patched_line(
     }
     let p = page_dict(doc, page)?;
     let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-    let fonts_res = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+    let fonts_res = font_resources(doc, &res);
     let streams = content_streams(doc, &p.dict);
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
     let shown = interpret(doc, &ops, &fonts_res, &mut HashMap::new(), &mut Carry::new(), None, false);
-    let (mut edits, right) = match patch::patch_line(target, text, &ops, &shown) {
-        Err(_) => return Ok(None),
+    let spacing = spacing::Spacing::observe(&ops, &shown);
+    let line_fonts: Vec<Vec<u8>> = shown.iter().filter(|s| target.ops.contains(&s.op)).map(|s| s.font.clone()).collect();
+    let kerning = page_kerning(doc, &fonts_res, line_fonts);
+    let cx = patch::Context { spacing: &spacing, kerning: &kerning };
+    // A word its run's font can't show is set in another subset of the same face on the page, else
+    // in the document's typeface installed here or its look-alike; the rest of the line stays.
+    let before = doc.clone();
+    let mut fonts_out = fonts_res.clone();
+    let mut substituted: Option<String> = None;
+    let outcome = {
+        let doc = &mut *doc;
+        let mut fallback = |s: &Shown, word: &str| -> Option<patch::WordFont> {
+            let (_, m) = s.state.font.as_ref()?;
+            let key = pdfcraft_fonts::embedding::face_key(&m.base_font);
+            for (name, f) in fonts_res.iter().take(256) {
+                let Some(dict) = doc.resolve(f).as_dict().cloned().filter(|_| name.as_slice() != s.font.as_slice()) else { continue };
+                let other = Metrics::from_dict(doc, &dict);
+                if pdfcraft_fonts::embedding::face_key(&other.base_font) != key {
+                    continue;
+                }
+                let Some(bytes) = own_encode(&other, word) else { continue };
+                let mut at = 0usize;
+                let mut glyphs = Vec::new();
+                for (code, len) in other.codes(&bytes) {
+                    glyphs.push((bytes.get(at..at + len)?.to_vec(), other.width(code)));
+                    at += len;
+                }
+                return Some(patch::WordFont { name: String::from_utf8_lossy(name).into_owned(), size: s.state.size, glyphs });
+            }
+            let face = crate::fallback::face_for(&m.base_font, Some(m), m.bold, m.italic, word)?;
+            let made = outline_type3(doc, &mut fonts_out, &face, word, Some(m)).ok()?;
+            let [name] = made.names.as_slice() else { return None };
+            let glyphs =
+                word.chars().map(|c| Some((vec![made.codes.get(&c)?.1], made.widths.iter().find(|w| w.0 == c)?.1))).collect::<Option<Vec<_>>>()?;
+            substituted = Some(made.label.clone());
+            Some(patch::WordFont { name: name.clone(), size: s.state.size, glyphs })
+        };
+        patch::patch_line(target, text, &ops, &shown, &cx, &mut fallback)
+    };
+    let refuse = |doc: &mut Document| {
+        *doc = before.clone();
+        Ok(None)
+    };
+    let (mut edits, right) = match outcome {
+        Err(_) => return refuse(doc),
         Ok(patch::Patch::Same) => return Ok(Some(LineEdit { substituted: None })),
         Ok(patch::Patch::Ops { edits, right }) => (edits, right),
     };
     if let (Some(limit), Some(right)) = (limit, right)
         && right > limit
     {
-        return Ok(None);
+        return refuse(doc);
     }
     let new_data = splice(&pieces, &ops, |i| match edits.remove(&i) {
         Some(v) => (v, false),
         None => (Vec::new(), true),
     });
     let contents = rewritten_contents(doc, &streams, new_data);
-    doc.update_dict(p.obj, |d| d.set(b"Contents".to_vec(), contents))?;
-    Ok(Some(LineEdit { substituted: None }))
+    let mut res = res;
+    let fonts_added = fonts_out.len() != fonts_res.len();
+    if fonts_added {
+        res.set(b"Font".to_vec(), Object::Dict(fonts_out));
+    }
+    doc.update_dict(p.obj, |d| {
+        d.set(b"Contents".to_vec(), contents);
+        if fonts_added {
+            d.set(b"Resources".to_vec(), Object::Dict(res));
+        }
+    })?;
+    Ok(Some(LineEdit { substituted }))
+}
+
+/// The pair kerning of fonts `names` (resources in `fonts`): from the embedded program when it
+/// kerns, else from the same font installed on this computer (embedded subsets usually drop their
+/// kerning tables). Patching uses it only where the page's own spacing agrees with it.
+pub(super) fn page_kerning(doc: &Document, fonts: &Dict, names: impl IntoIterator<Item = Vec<u8>>) -> patch::Kerning {
+    let mut out: patch::Kerning = HashMap::new();
+    let mut tried = std::collections::HashSet::new();
+    for name in names {
+        if tried.len() >= 32 || !tried.insert(name.clone()) {
+            continue;
+        }
+        let Some(dict) = fonts.get(&name).and_then(|f| doc.resolve(f).as_dict().cloned()) else { continue };
+        let m = Rc::new(Metrics::from_dict(doc, &dict));
+        if let Some(k) = pdfcraft_fonts::kerning::CodeKerning::of(doc, &dict, &m) {
+            out.insert(name, Box::new(move |a, b| k.pair(&m, a, b)));
+            continue;
+        }
+        let installed = pdfcraft_fonts::faces::face_for(&m.base_font, m.bold, m.italic)
+            .filter(|f| f.source == pdfcraft_fonts::faces::Source::Installed || f.is_metric_compatible())
+            .and_then(|f| f.kerning());
+        if let Some(k) = installed {
+            let one = |m: &Metrics, code: u32| {
+                let t = m.text_of(code)?;
+                let mut chars = t.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Some(c),
+                    _ => None,
+                }
+            };
+            out.insert(name, Box::new(move |a, b| one(&m, a).zip(one(&m, b)).map_or(0.0, |(a, b)| k.chars(a, b))));
+        }
+    }
+    out
 }
 
 /// A paragraph token: whether it is a space, its text, the line it comes from (`None` when it
@@ -2254,7 +2389,7 @@ fn one_line_change(lines: &[TextLine], b: &TextBlock, new: &str, crop: [f64; 4])
     let limit = if !last_in_row {
         lf.u[1] + slack
     } else if b.rows.len() == 1 {
-        lf.u[1].max(lf.u[0] + geometry::room_to_grow(&lf, false, [0.0, 0.0], crop))
+        lf.u[1].max(lf.u[0] + geometry::room_to_grow(&lf, false, [0.0, 0.0], crop)) + slack
     } else {
         let mut pf = lines.get(*b.lines.first()?)?.origin.frame;
         for m in b.lines.iter().skip(1).filter_map(|i| lines.get(*i)) {
@@ -2291,9 +2426,11 @@ pub(crate) fn word_groups(line: &TextLine) -> Vec<std::ops::Range<usize>> {
     let text: Vec<char> = line.text.chars().collect();
     let mut at = 0usize;
     let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    // Whether a space comes before the next word. It carries over operators that draw only
+    // spaces: `(Hello) Tj ( ) Tj (World) Tj` is two words.
+    let mut spaced = true;
     for (i, w) in line.words.iter().enumerate() {
         let piece: Vec<char> = w.text.trim().chars().collect();
-        let mut spaced = at == 0;
         while text.get(at).is_some_and(|c| c.is_whitespace()) {
             at += 1;
             spaced = true;
@@ -2310,6 +2447,7 @@ pub(crate) fn word_groups(line: &TextLine) -> Vec<std::ops::Range<usize>> {
             Some(g) if !spaced => g.end = i + 1,
             _ => groups.push(i..i + 1),
         }
+        spaced = false;
     }
     groups
 }
@@ -2354,7 +2492,7 @@ pub fn clear_block(doc: &mut Document, page: usize, block: usize) -> Result<(), 
     drops.extend(target.lines.iter().filter_map(|i| lines.get(*i)).flat_map(|l| l.ops.iter().copied()));
     let p = page_dict(doc, page)?;
     let res = p.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
-    let fonts = res.get(b"Font").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
+    let fonts = font_resources(doc, &res);
     let streams = content_streams(doc, &p.dict);
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
@@ -2528,8 +2666,7 @@ pub(crate) fn rewrite_block_with_limit(
     {
         let new = words(new);
         let crop = page_dict(doc, page)?.crop(doc);
-        if !b.rtl
-            && !b.vertical
+        if !b.vertical
             && let Some((index, line_text, limit)) = one_line_change(&lines, &b, &new, crop)
             && let Some(edit) = patched_line(doc, page, &lines, index, &line_text, Some(limit))?
         {
@@ -2540,7 +2677,7 @@ pub(crate) fn rewrite_block_with_limit(
     let first = members.first().copied().ok_or_else(|| EditError::Invalid("the paragraph has no source runs".into()))?;
     let p = page_dict(doc, page)?;
     let mut res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-    let mut fonts_res = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+    let mut fonts_res = font_resources(doc, &res);
     let registered_face = fonts_res.iter().any(|(name, _)| name.starts_with(b"PCFull"));
     let draft = text.unwrap_or(&b.text);
     // Hebrew is written back in drawing order (and with the Hebrew fallback face) by the
@@ -2573,7 +2710,10 @@ pub(crate) fn rewrite_block_with_limit(
                 && style.family.is_none()
                 && style.bold.is_none())
     {
-        return rewrite_styled_block(doc, page, &b, &lines, text, style);
+        // Typed as one line of words (no row breaks): the rows that keep their words keep their
+        // breaks, so only the rows that changed are laid out again.
+        let rowed = text.filter(|t| !t.contains('\n') && b.editor_text.contains('\n')).map(|t| with_rows(&b.editor_text, t));
+        return rewrite_styled_block(doc, page, &b, &lines, rowed.as_deref().or(text), style);
     }
     let streams = content_streams(doc, &p.dict);
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
@@ -2621,13 +2761,7 @@ pub(crate) fn rewrite_block_with_limit(
     // The chosen style also determines the real Japanese fallback outlines and advances.
     let (family, bold, italic) = style.family.unwrap_or((source_family(&b.base_font), b.bold, b.italic));
     let bold = style.bold.unwrap_or(bold);
-    let std_width = move |s: &str, size: f64| -> f64 {
-        match family {
-            crate::added::Family::Courier => s.chars().count() as f64 * 0.6 * size,
-            crate::added::Family::Times => pdfcraft_fonts::helvetica_width(s, size) * 0.92,
-            crate::added::Family::Helvetica => pdfcraft_fonts::helvetica_width(s, size) * if bold { 1.05 } else { 1.0 },
-        }
-    };
+    let std_width = move |s: &str, size: f64| -> f64 { pdfcraft_fonts::pdf::standard_text_width(family.base_font(bold, italic), s, size) };
     let [dx, dy] = style.offset.unwrap_or([0.0, 0.0]);
     if !(dx.is_finite() && dy.is_finite()) {
         return Err(EditError::Invalid("the paragraph can't be moved that far".into()));
@@ -2734,7 +2868,8 @@ pub(crate) fn rewrite_block_with_limit(
     };
     let wrapped = if vertical { vec![text.clone()] } else { wrap_widths(&text, width - indent + 0.5, width + 0.5, advance) };
     let mut substituted = None;
-    let new_font = !reuse;
+    // A font a graphics state set is written into the page's fonts when the paragraph shows it.
+    let new_font = !reuse || fonts_res.iter().any(|(name, _)| name.starts_with(GS_FONT));
     let (show_font, encode): (String, Encoder) = if let Some(m) = metrics.clone().filter(|_| reuse) {
         let name = font_name.clone();
         (font_name.clone(), Box::new(move |s: &str| own_encode(&m, s).map(|bytes| vec![(name.clone(), bytes)])))
@@ -2971,6 +3106,56 @@ pub(crate) fn rewrite_block_with_limit(
     Ok(LineEdit { substituted })
 }
 
+/// `draft` (a paragraph's words separated by single spaces) laid onto `editor` (the paragraph's
+/// rows, separated by newlines): the common start and end keep `editor`'s own characters, row
+/// breaks included, and only the middle that differs is taken from `draft`. Any two runs of
+/// whitespace match.
+fn with_rows(editor: &str, draft: &str) -> String {
+    let old: Vec<char> = editor.chars().collect();
+    let new: Vec<char> = draft.chars().collect();
+    let same = |a: char, b: char| a == b || paragraph_separator(a) && paragraph_separator(b);
+    // Common start: whitespace runs on either side match each other.
+    let (mut i, mut j) = (0usize, 0usize);
+    while let (Some(&a), Some(&b)) = (old.get(i), new.get(j)) {
+        if paragraph_separator(a) && paragraph_separator(b) {
+            while old.get(i).is_some_and(|c| paragraph_separator(*c)) {
+                i += 1;
+            }
+            while new.get(j).is_some_and(|c| paragraph_separator(*c)) {
+                j += 1;
+            }
+        } else if same(a, b) {
+            i += 1;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    // Common end, not overlapping the start.
+    let (mut k, mut l) = (old.len(), new.len());
+    let space_before = |v: &[char], at: usize| at.checked_sub(1).and_then(|p| v.get(p)).is_some_and(|c| paragraph_separator(*c));
+    while k > i && l > j {
+        let (Some(&a), Some(&b)) = (old.get(k - 1), new.get(l - 1)) else { break };
+        if paragraph_separator(a) && paragraph_separator(b) {
+            while k > i && space_before(&old, k) {
+                k -= 1;
+            }
+            while l > j && space_before(&new, l) {
+                l -= 1;
+            }
+        } else if same(a, b) {
+            k -= 1;
+            l -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut out: String = old.get(..i).unwrap_or_default().iter().collect();
+    out.extend(new.get(j..l).unwrap_or_default());
+    out.extend(old.get(k..).unwrap_or_default());
+    out
+}
+
 /// The TJ adjustment that moves the text position from `from` to `to` along the line (both text
 /// matrices of one line), at `size` × horizontal scale. `None` when there is nothing to move.
 fn tm_adjust(from: [f64; 6], to: [f64; 6], size: f64) -> Option<f64> {
@@ -3094,7 +3279,7 @@ pub(crate) fn translate_blocks(doc: &mut Document, page: usize, indexes: &[usize
         }
     }
     let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-    let fonts = res.get(b"Font").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+    let fonts = font_resources(doc, &res);
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
     let shown = interpret(doc, &ops, &fonts, &mut HashMap::new(), &mut Carry::new(), None, false);

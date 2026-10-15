@@ -3253,7 +3253,8 @@ fn a_word_drawn_a_glyph_at_a_time_is_retyped_where_it_started() {
     text::replace_line(&mut doc, 0, 0, "cba x").unwrap();
     let doc = reopen(&doc);
     let s = streams(&doc, 0).join("\n");
-    assert!(s.contains("72 700 Td\n(cba) Tj") || s.contains("(cba) Tj"), "{s}");
+    // The rearranged glyphs take the room the word took (spaced out as its glyphs were placed).
+    assert!(s.contains("72 700 Td\n(cba) Tj") || s.contains("(cba) Tj") || s.contains("[(c) -27.3333 (b) -27.3333 (a)] TJ"), "{s}");
     assert!(s.contains("5 0 Td (x) Tj"), "the glyphs after the word keep their places: {s}");
     assert_eq!(text::text_lines(&doc, 0).unwrap()[0].text, "cba x");
 }

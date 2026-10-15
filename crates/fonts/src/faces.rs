@@ -1219,6 +1219,11 @@ impl Face {
         self
     }
 
+    /// The face's pair kerning (its `GPOS` or `kern` table), when it has any.
+    pub fn kerning(&self) -> Option<crate::kerning::PairKerning> {
+        crate::kerning::PairKerning::new(self.bytes.clone(), self.index)
+    }
+
     /// This face at the variable-font axis values `axes` (tag, value). For tests and tools.
     pub fn with_axes(mut self, axes: Vec<(&'static str, f32)>) -> Face {
         self.axes = axes;

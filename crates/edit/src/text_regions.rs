@@ -308,7 +308,7 @@ pub(super) fn rewrite_styled_block(
     let lines = styled_lines.as_slice();
     let p = page_dict(doc, page)?;
     let mut res = p.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
-    let mut fonts = res.get(b"Font").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
+    let mut fonts = font_resources(doc, &res);
     for line in lines.iter().filter(|line| line.font.starts_with("PCRange")) {
         let mut f = Dict::new();
         f.set(b"Type".to_vec(), Object::name("Font"));
@@ -346,6 +346,52 @@ pub(super) fn rewrite_styled_block(
     let mut substituted = None;
     let mut fallback_names: std::collections::BTreeMap<(String, char), String> = std::collections::BTreeMap::new();
     let mut full_faces: HashMap<String, String> = HashMap::new();
+    // What a source font can't show and no other subset or full copy of its face can: drawn with the
+    // document's own typeface installed here, or its look-alike (as a line edit does), one fallback
+    // font per source font for all of its missing characters.
+    let encodable = |metrics: &std::collections::BTreeMap<String, Metrics>, source: &TextLine, s: &str| {
+        metrics.get(&source.font).is_some_and(|m| source_encodes(m, s))
+            || metrics.iter().any(|(_, m)| {
+                pdfcraft_fonts::embedding::face_key(&m.base_font) == pdfcraft_fonts::embedding::face_key(&source.base_font) && source_encodes(m, s)
+            })
+            || pdfcraft_fonts::embedding::matching_faces(&source.base_font).iter().any(|f| pdfcraft_fonts::embedding::covers(f.bytes, s))
+    };
+    let mut missing: Vec<(usize, String)> = Vec::new();
+    if style.resource.is_none() {
+        for (range, index) in &styled_spans {
+            if overrides.get(index).is_some_and(|r| r.resource.is_some()) {
+                continue;
+            }
+            let source = lines.get(*index).unwrap_or(first);
+            for ch in draft.get(range.clone()).unwrap_or_default().chars().filter(|c| !c.is_whitespace()) {
+                if !encodable(&metrics, source, ch.encode_utf8(&mut [0; 4])) {
+                    let at = missing.iter().position(|(i, _)| {
+                        lines.get(*i).is_some_and(|l| l.font == source.font && l.bold == source.bold && l.italic == source.italic)
+                    });
+                    match at.and_then(|a| missing.get_mut(a)) {
+                        Some((_, text)) if !text.contains(ch) => text.push(ch),
+                        Some(_) => {}
+                        None => missing.push((*index, ch.to_string())),
+                    }
+                }
+            }
+        }
+    }
+    let mut outlined: Vec<(String, super::Type3Fallback)> = Vec::new();
+    for (index, text) in missing {
+        let Some(source) = lines.get(index) else { continue };
+        let own = metrics.get(&source.font);
+        if let Some(face) = crate::fallback::face_for(&source.base_font, own, source.bold, source.italic, &text) {
+            let fallback = outline_type3(doc, &mut fonts, &face, &text, own)?;
+            for name in &fallback.names {
+                if let Some(font) = fonts.get(name.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()) {
+                    metrics.insert(name.clone(), Metrics::from_dict(doc, &font));
+                }
+            }
+            substituted = Some(fallback.label.clone());
+            outlined.push((source.font.clone(), fallback));
+        }
+    }
     for (range, index) in styled_spans {
         let source = lines.get(index).unwrap_or(first);
         for ch in draft.get(range).unwrap_or_default().chars() {
@@ -381,6 +427,12 @@ pub(super) fn rewrite_styled_block(
                     full_faces.insert(key, name.clone());
                     name
                 }
+            } else if let Some(name) = outlined
+                .iter()
+                .find(|(font, f)| *font == source.font && f.codes.contains_key(&ch))
+                .and_then(|(_, f)| f.codes.get(&ch).and_then(|(i, _)| f.names.get(*i)))
+            {
+                name.clone()
             } else {
                 let family = source_family(&source.base_font);
                 if needs_type3(&s) {
