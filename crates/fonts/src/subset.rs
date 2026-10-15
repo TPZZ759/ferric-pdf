@@ -3,10 +3,13 @@
 //! only the glyphs used, is hinted where the source is, is selected and copied like any other
 //! text, and is what PDF/A expects.
 //!
-//! [`subset`] builds the program; [`embed_simple`] wraps it as a simple TrueType font (ISO 32000-2
+//! [`subset_as`] builds the program; [`embed_simple`] wraps it as a simple TrueType font (ISO 32000-2
 //! §9.6.3) with one single-byte code per character, `/Widths` that agree with the program's `hmtx`
-//! and a `/ToUnicode` CMap. Codes run from 1, and code `k` is glyph `k`; the program's symbolic
-//! (3,0) and (1,0) `cmap` subtables say so, as §9.6.5.4 reads them, without an `/Encoding`.
+//! and a `/ToUnicode` CMap. Codes run from 1, and code `k` is glyph `k`; the program's one symbolic
+//! (3,0) `cmap` subtable says so, as §9.6.5.4 reads it, without an `/Encoding` (PDF/A-1 asks for
+//! exactly one subtable, PDF/A-2 for the (3,0) one or exactly one). More than [`MAX_CODES`]
+//! characters take a CIDFontType2 with `Identity-H` ([`Layout::Cid`], [`embed_cid`]): two-byte
+//! codes that are the glyph ids.
 //!
 //! Two ways to build the program:
 //! - **Copied**: every glyph comes unchanged from one static TrueType face (Carlito for Calibri,
@@ -14,19 +17,23 @@
 //!   `prep`, `cvt `, `gasp`) are copied, composite glyphs bring their components, and the glyph ids
 //!   are renumbered.
 //! - **Drawn**: the glyphs are fitted to the original's advances, sheared for a missing italic, come
-//!   from a variable font's instance or from several faces (a mixed-script line), or from CFF
-//!   outlines. Each outline is drawn by skrifa with that transform at that instance and written as
-//!   TrueType contours at 2000 units to the em (cubic curves become quadratic ones within a tenth of
-//!   a unit). Such glyphs carry no instructions.
+//!   from a variable font's instance or from several faces (a mixed-script line), from CFF
+//!   outlines or from flattened outlines ([`SubsetGlyph::outline`]). Each outline is drawn by skrifa
+//!   with that transform at that instance and written as TrueType contours at 2000 units to the em
+//!   (cubic curves become quadratic ones within a tenth of a unit). Such glyphs carry no instructions.
+//!
+//! A subset can grow: [`Existing::parse`] reads back a program this module wrote, and [`extend`]
+//! returns it with more codes after the ones it has, so earlier text keeps its codes and its look
+//! ([`update_simple`] rewrites the font object). The program records the style it draws
+//! ([`style_key`]) in `head.created`, so only a font of the same face, instance and shear is
+//! extended.
 //!
 //! Installed faces are embedded only when their OS/2 `fsType` allows a subset
 //! ([`crate::faces::subset_embedding_allowed`]); look-alikes are openly licensed (OFL-1.1, Apache-2.0
 //! or Bitstream Vera), which allows embedding whatever their `fsType` says.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 
-use pdfcraft_cos::{Dict, Document, Object, Stream};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::{TableProvider, types::Tag};
@@ -34,14 +41,40 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 use crate::faces::{Face, GlyphPlan, Source};
 
+mod embed;
+
+pub use embed::{Embedded, audit, embed_cid, embed_simple, open_embedded, update_simple};
+
 /// Codes (and glyphs besides `.notdef` and composite components) one simple font holds.
 pub const MAX_CODES: usize = 254;
+/// Codes one CID font holds.
+pub const MAX_CID_CODES: usize = 6000;
 /// Glyphs a subset may hold, components included.
-const MAX_GLYPHS: usize = 4096;
+const MAX_GLYPHS: usize = 8192;
 /// Points one drawn glyph may have.
 const MAX_POINTS: usize = 20_000;
 /// Units to the em of a drawn program: a multiple of 1000, so PDF widths stay exact.
 const DRAWN_UPEM: u16 = 2000;
+/// `head.modified` of a program this module wrote ("PCEdSUB1"); `head.created` holds its style key.
+const MAGIC: u64 = 0x5043_4564_5355_4231;
+
+/// How a subset's codes reach its glyphs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// A simple TrueType font: one byte per code, a symbolic (3,0) `cmap`.
+    Simple,
+    /// A CIDFontType2 with `Identity-H`: two bytes per code, the code is the glyph id (no `cmap`).
+    Cid,
+}
+
+impl Layout {
+    fn max_codes(self) -> usize {
+        match self {
+            Layout::Simple => MAX_CODES,
+            Layout::Cid => MAX_CID_CODES,
+        }
+    }
+}
 
 /// Why no subset was built.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,12 +98,50 @@ fn unsupported(why: &str) -> SubsetError {
     SubsetError::Unsupported(why.to_string())
 }
 
-/// One code of the subset: drawn as `plan` says, or empty (a space the face has no glyph for)
-/// with `advance` em.
+/// One code of the subset: drawn as `plan` says, from flattened `contours`, or empty (a space the
+/// face has no glyph for) with `advance` em.
 #[derive(Clone, Copy, Debug)]
 pub struct SubsetGlyph<'a> {
     pub plan: Option<GlyphPlan<'a>>,
     pub advance: f64,
+    /// Outline polygons in em (baseline at y = 0), used instead of `plan`.
+    pub contours: Option<&'a [Vec<[f64; 2]>]>,
+}
+
+impl<'a> SubsetGlyph<'a> {
+    /// The glyph `plan` draws, with the advance it takes.
+    pub fn planned(plan: GlyphPlan<'a>) -> Self {
+        SubsetGlyph { plan: Some(plan), advance: plan.advance, contours: None }
+    }
+
+    /// No outline, `advance` em wide.
+    pub fn empty(advance: f64) -> Self {
+        SubsetGlyph { plan: None, advance, contours: None }
+    }
+
+    /// Flattened outlines (em units) that advance `advance` em.
+    pub fn outline(contours: &'a [Vec<[f64; 2]>], advance: f64) -> Self {
+        SubsetGlyph { plan: None, advance, contours: Some(contours) }
+    }
+}
+
+/// The design a subset carries: it names the font, gives its metrics and, with the face's
+/// variation and shear, is what [`style_key`] identifies.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Style<'a> {
+    pub face: Option<&'a Face>,
+    /// The font's name when there is no face to name it (outlines from elsewhere).
+    pub name: Option<&'a str>,
+}
+
+impl<'a> Style<'a> {
+    pub fn of(face: &'a Face) -> Self {
+        Style { face: Some(face), name: None }
+    }
+
+    pub fn named(name: &'a str) -> Self {
+        Style { face: None, name: Some(name) }
+    }
 }
 
 /// A built TrueType subset program and what its PDF font needs.
@@ -90,6 +161,9 @@ pub struct Subset {
     pub hinted: bool,
     /// The PostScript-style name of the (primary) face.
     pub name: String,
+    /// [`style_key`] of the design, as recorded in the program.
+    pub key: u64,
+    pub layout: Layout,
 }
 
 /// The `fsType` rule for `face`: look-alikes always, installed faces when their OS/2 table allows a
@@ -101,24 +175,243 @@ fn permitted(face: &Face) -> bool {
     face.font().is_some_and(|f| f.os2().map_or(true, |t| crate::faces::subset_embedding_allowed(t.fs_type())))
 }
 
-/// Builds the subset holding `glyphs` (code `k + 1` is `glyphs[k]`).
-pub fn subset(glyphs: &[SubsetGlyph]) -> Result<Subset, SubsetError> {
-    if glyphs.is_empty() || glyphs.len() > MAX_CODES {
-        return Err(unsupported("the number of characters doesn't fit one simple font"));
+fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Identifies the design `style` draws: the face's PostScript name, variation coordinates and
+/// shear. Two subsets with one key draw a character the same way at one advance.
+pub fn style_key(style: &Style) -> u64 {
+    let (_, _, _, _, name) = style_info(style, 1000);
+    let mut h = fnv(0xcbf2_9ce4_8422_2325, name.as_bytes());
+    if let Some(face) = style.face {
+        if let Some(font) = face.font() {
+            for c in face.location(&font).coords() {
+                h = fnv(h, &c.to_bits().to_be_bytes());
+            }
+        }
+        h = fnv(h, &face.skew.to_bits().to_be_bytes());
+        h = fnv(h, &[u8::from(face.source == Source::LookAlike)]);
+    }
+    h
+}
+
+fn check_glyphs(layout: Layout, glyphs: &[SubsetGlyph]) -> Result<(), SubsetError> {
+    if glyphs.is_empty() || glyphs.len() > layout.max_codes() {
+        return Err(unsupported("the number of characters doesn't fit one font"));
     }
     if glyphs.iter().any(|g| !g.advance.is_finite() || !(0.0..=8.0).contains(&g.advance)) {
         return Err(unsupported("an advance is out of range"));
     }
-    let planned: Vec<&GlyphPlan> = glyphs.iter().filter_map(|g| g.plan.as_ref()).collect();
-    if let Some(p) = planned.iter().find(|p| !permitted(p.face)) {
+    if let Some(p) = glyphs.iter().filter_map(|g| g.plan.as_ref()).find(|p| !permitted(p.face)) {
         return Err(SubsetError::NotPermitted(p.face.family.clone()));
     }
+    Ok(())
+}
+
+/// Builds the subset holding `glyphs` (code `k + 1` is `glyphs[k]`), named after the face of the
+/// first glyph that has one.
+pub fn subset(glyphs: &[SubsetGlyph]) -> Result<Subset, SubsetError> {
+    let face = glyphs.iter().find_map(|g| g.plan.as_ref()).map(|p| p.face);
+    subset_as(&Style { face, name: None }, Layout::Simple, glyphs)
+}
+
+/// [`subset`] named and measured after `style`, with the codes laid out as `layout` says.
+pub fn subset_as(style: &Style, layout: Layout, glyphs: &[SubsetGlyph]) -> Result<Subset, SubsetError> {
+    check_glyphs(layout, glyphs)?;
+    let planned: Vec<&GlyphPlan> = glyphs.iter().filter_map(|g| g.plan.as_ref()).collect();
+    let all_planned_or_empty = glyphs.iter().all(|g| g.contours.is_none());
     let primary = planned.first().map(|p| p.face);
-    let copied = primary.filter(|face| planned.iter().all(|p| std::ptr::eq(p.face, *face) && p.sx == 1.0 && p.dx == 0.0) && copyable(face));
+    let copied = primary
+        .filter(|face| all_planned_or_empty && planned.iter().all(|p| std::ptr::eq(p.face, *face) && p.sx == 1.0 && p.dx == 0.0) && copyable(face));
+    let style = &Style { face: style.face.or(primary), name: style.name };
+    let key = style_key(style);
     match copied {
-        Some(face) => copy(face, glyphs),
-        None => draw(primary, glyphs),
+        Some(face) => {
+            let font = face.font().ok_or_else(|| unsupported("the face can't be read"))?;
+            let source = CopySource::new(&font)?;
+            let mut order = vec![Slot::Src(0)];
+            for g in glyphs {
+                order.push(match &g.plan {
+                    Some(p) => {
+                        if p.gid.to_u32() >= source.count {
+                            return Err(unsupported("glyph id outside the font"));
+                        }
+                        Slot::Src(p.gid.to_u32())
+                    }
+                    None => Slot::Empty(units(g.advance * f64::from(source.upem))?),
+                });
+            }
+            let templates = source_templates(&font)?;
+            let built = build_glyphs(order, None, 0, Some(&source))?;
+            finish(layout, source.upem, built, glyphs.len(), templates, key, style)
+        }
+        None => {
+            let mut order = vec![Slot::Empty(0)];
+            for g in glyphs {
+                order.push(drawn_slot(g, DRAWN_UPEM)?);
+            }
+            let (ascent, descent, _, italic_angle, _) = style_info(style, DRAWN_UPEM);
+            let templates = drawn_templates(DRAWN_UPEM, ascent, descent, italic_angle);
+            let built = build_glyphs(order, None, 0, None)?;
+            finish(layout, DRAWN_UPEM, built, glyphs.len(), templates, key, style)
+        }
     }
+}
+
+/// A program written by this module, read back so it can be extended: its glyphs, metrics and
+/// the tables that make up the rest.
+#[derive(Clone, Debug)]
+pub struct Existing {
+    key: u64,
+    upem: u16,
+    codes: usize,
+    glyphs: Vec<Vec<u8>>,
+    advances: Vec<u16>,
+    lsbs: Vec<i16>,
+    templates: Templates,
+}
+
+impl Existing {
+    /// Reads `program`, which has `codes` codes (glyphs 1 to `codes`). `None` for anything this
+    /// module did not write: a program without its mark, or with another layout.
+    pub fn parse(program: &[u8], codes: usize) -> Option<Existing> {
+        if program.len() > 8 << 20 || codes == 0 || codes > MAX_CODES {
+            return None;
+        }
+        let font = FontRef::new(program).ok()?;
+        let head = table(&font, b"head").filter(|h| h.len() >= 54)?;
+        let (created, modified) = (be64(head, 20)?, be64(head, 28)?);
+        if modified != MAGIC || be16(head, 50)? != 1 {
+            return None;
+        }
+        let upem = be16(head, 18).filter(|u| (16..=16384).contains(u))?;
+        let hhea = table(&font, b"hhea").filter(|h| h.len() >= 36)?;
+        let maxp = table(&font, b"maxp").filter(|h| h.len() >= 6)?;
+        let post = table(&font, b"post").filter(|h| h.len() >= 32)?;
+        let count = usize::from(be16(maxp, 4)?);
+        if count <= codes || count > MAX_GLYPHS {
+            return None;
+        }
+        let glyf = table(&font, b"glyf")?;
+        let loca = font.loca(None).ok()?;
+        let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let mut glyphs = Vec::with_capacity(count);
+        let mut advances = Vec::with_capacity(count);
+        let mut lsbs = Vec::with_capacity(count);
+        for gid in 0..count {
+            let g = u32::try_from(gid).ok()?;
+            glyphs.push(raw_glyph(glyf, &loca, g).ok()?.to_vec());
+            advances.push(units(f64::from(metrics.advance_width(GlyphId::new(g))?)).ok()?);
+            lsbs.push(clamp16(metrics.left_side_bearing(GlyphId::new(g))?.round() as i32));
+        }
+        let mut hinting = Vec::new();
+        for tag in [b"cvt ", b"fpgm", b"prep", b"gasp"] {
+            if let Some(t) = table(&font, tag).filter(|t| !t.is_empty() && t.len() <= 1 << 20) {
+                hinting.push((*tag, t.to_vec()));
+            }
+        }
+        let templates = Templates {
+            head: head.get(..54)?.to_vec(),
+            hhea: hhea.get(..36)?.to_vec(),
+            maxp: maxp.get(..maxp.len().min(32))?.to_vec(),
+            post: post.get(..32)?.to_vec(),
+            hinting,
+        };
+        Some(Existing { key: created, upem, codes, glyphs, advances, lsbs, templates })
+    }
+
+    /// The [`style_key`] of the design the program draws.
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    pub fn upem(&self) -> u16 {
+        self.upem
+    }
+
+    /// How many codes the program has.
+    pub fn codes(&self) -> usize {
+        self.codes
+    }
+
+    /// How many more codes a simple font can take.
+    pub fn room(&self) -> usize {
+        MAX_CODES.saturating_sub(self.codes)
+    }
+
+    /// Whether the program carries the source's instructions.
+    pub fn hinted(&self) -> bool {
+        self.templates.hinting.iter().any(|(t, _)| t != b"gasp")
+    }
+
+    /// The advance of code `code` (1 to [`Existing::codes`]) in em.
+    pub fn advance_em(&self, code: usize) -> Option<f64> {
+        if code == 0 || code > self.codes {
+            return None;
+        }
+        Some(f64::from(*self.advances.get(code)?) / f64::from(self.upem))
+    }
+
+    fn table(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+        self.templates.hinting.iter().find(|(t, _)| t == tag).map(|(_, d)| d.as_slice())
+    }
+}
+
+/// `existing` with `glyphs` after its codes (code `existing.codes() + k + 1` is `glyphs[k]`); the
+/// codes it has, their glyphs and advances stay as they are. Glyphs of the face the program was
+/// copied from keep their hinting; the others are drawn at the program's own resolution. Fails when
+/// `style` is not the design the program draws, or the codes don't fit one simple font.
+pub fn extend(existing: &Existing, style: &Style, glyphs: &[SubsetGlyph]) -> Result<Subset, SubsetError> {
+    check_glyphs(Layout::Simple, glyphs)?;
+    let style = &Style { face: style.face.or_else(|| glyphs.iter().find_map(|g| g.plan.as_ref()).map(|p| p.face)), name: style.name };
+    let key = style_key(style);
+    if key != existing.key {
+        return Err(unsupported("the program draws another design"));
+    }
+    let total =
+        existing.codes.checked_add(glyphs.len()).filter(|t| *t <= MAX_CODES).ok_or_else(|| unsupported("the codes don't fit one simple font"))?;
+    let hinted = existing.hinted();
+    // The face the copied glyphs come from: a static TrueType face with the program's own hinting.
+    let source_face = glyphs
+        .iter()
+        .filter_map(|g| g.plan.as_ref().filter(|p| g.contours.is_none() && p.sx == 1.0 && p.dx == 0.0))
+        .map(|p| p.face)
+        .find(|face| hinted && same_hinting(existing, face));
+    let font = source_face.and_then(Face::font);
+    let source = font.as_ref().map(CopySource::new).transpose()?;
+    let mut order: Vec<Slot> = (0..=existing.codes).map(|g| Slot::Old(g as u32)).collect();
+    for g in glyphs {
+        let copy = match (&g.plan, &source, source_face) {
+            (Some(p), Some(source), Some(face)) if g.contours.is_none() && p.sx == 1.0 && p.dx == 0.0 && std::ptr::eq(p.face, face) => {
+                (p.gid.to_u32() < source.count).then_some(Slot::Src(p.gid.to_u32()))
+            }
+            _ => None,
+        };
+        order.push(match copy {
+            Some(slot) => slot,
+            None => drawn_slot(g, existing.upem)?,
+        });
+    }
+    // The components of the old composite glyphs follow the new codes.
+    for gid in existing.codes + 1..existing.glyphs.len() {
+        order.push(Slot::Old(u32::try_from(gid).map_err(|_| unsupported("too many glyphs"))?));
+    }
+    let built = build_glyphs(order, Some(existing), glyphs.len(), source.as_ref())?;
+    finish(Layout::Simple, existing.upem, built, total, existing.templates.clone(), key, style)
+}
+
+/// Whether `face` is the static TrueType face `existing` was copied from: same units per em and the
+/// same instructions and control values.
+fn same_hinting(existing: &Existing, face: &Face) -> bool {
+    let Some(font) = face.font() else { return false };
+    if !copyable(face) || table(&font, b"head").and_then(|h| be16(h, 18)) != Some(existing.upem) {
+        return false;
+    }
+    [b"cvt ", b"fpgm", b"prep"].iter().all(|tag| table(&font, tag).filter(|t| !t.is_empty()) == existing.table(tag))
 }
 
 /// Whether `face`'s glyphs can be copied as they are: a TrueType face at its default instance,
@@ -135,6 +428,11 @@ fn be16(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*b.get(at)?, *b.get(at.checked_add(1)?)?]))
 }
 
+fn be64(b: &[u8], at: usize) -> Option<u64> {
+    let bytes: [u8; 8] = b.get(at..at.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
+}
+
 fn put16(b: &mut [u8], at: usize, v: u16) -> Option<()> {
     let [hi, lo] = v.to_be_bytes();
     *b.get_mut(at)? = hi;
@@ -142,14 +440,23 @@ fn put16(b: &mut [u8], at: usize, v: u16) -> Option<()> {
     Some(())
 }
 
+fn put64(b: &mut [u8], at: usize, v: u64) -> Option<()> {
+    b.get_mut(at..at.checked_add(8)?)?.copy_from_slice(&v.to_be_bytes());
+    Some(())
+}
+
 fn table<'a>(font: &FontRef<'a>, tag: &[u8; 4]) -> Option<&'a [u8]> {
     font.table_data(Tag::new(tag)).map(|d| d.as_bytes())
 }
 
-/// The face's metrics for the PDF descriptor, in `upem_out` units.
-fn face_metrics(face: Option<&Face>, upem_out: u16) -> (f64, f64, f64, f64, String) {
+/// The design's metrics for the PDF descriptor, in `upem_out` units: ascent, descent, cap height,
+/// italic angle and the PostScript-style name.
+fn style_info(style: &Style, upem_out: u16) -> (f64, f64, f64, f64, String) {
     let k = f64::from(upem_out) / 1000.0;
-    let Some((face, font)) = face.and_then(|f| Some((f, f.font()?))) else { return (800.0 * k, -200.0 * k, 700.0 * k, 0.0, String::new()) };
+    let fallback_name = style.name.unwrap_or_default().to_string();
+    let Some((face, font)) = style.face.and_then(|f| Some((f, f.font()?))) else {
+        return (800.0 * k, -200.0 * k, 700.0 * k, 0.0, fallback_name);
+    };
     let loc = face.location(&font);
     let m = font.metrics(Size::unscaled(), LocationRef::from(&loc));
     let k = f64::from(upem_out) / f64::from(m.units_per_em.max(1));
@@ -166,132 +473,241 @@ fn face_metrics(face: Option<&Face>, upem_out: u16) -> (f64, f64, f64, f64, Stri
     (ascent, f64::from(m.descent) * k, cap, angle, name)
 }
 
-/// The copied program: glyph data, instructions and hinting tables taken from `face` as they are.
-fn copy(face: &Face, glyphs: &[SubsetGlyph]) -> Result<Subset, SubsetError> {
-    let font = face.font().ok_or_else(|| unsupported("the face can't be read"))?;
-    let glyf = table(&font, b"glyf").ok_or_else(|| unsupported("no glyf table"))?;
-    let loca = font.loca(None).map_err(|_| unsupported("no loca table"))?;
-    let head = table(&font, b"head").filter(|h| h.len() >= 54).ok_or_else(|| unsupported("no head table"))?;
-    let hhea = table(&font, b"hhea").filter(|h| h.len() >= 36).ok_or_else(|| unsupported("no hhea table"))?;
-    let maxp = table(&font, b"maxp").filter(|h| h.len() >= 6).ok_or_else(|| unsupported("no maxp table"))?;
-    let upem = be16(head, 18).filter(|u| (16..=16384).contains(u)).ok_or_else(|| unsupported("bad units per em"))?;
-    let count = u32::from(be16(maxp, 4).unwrap_or(0));
-    let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
-    // New glyph k (1..=N) shows code k; components follow.
-    let mut order: Vec<Option<u32>> = vec![Some(0)];
-    let mut advances = Vec::with_capacity(glyphs.len());
-    for g in glyphs {
-        match &g.plan {
-            Some(p) if p.gid.to_u32() < count => {
-                order.push(Some(p.gid.to_u32()));
-                let adv = metrics.advance_width(p.gid).unwrap_or(0.0);
-                advances.push(units(f64::from(adv))?);
-            }
-            Some(_) => return Err(unsupported("glyph id outside the font")),
-            None => {
-                order.push(None);
-                advances.push(units(g.advance * f64::from(upem))?);
-            }
+/// The tables a program starts from and the hinting it carries.
+#[derive(Clone, Debug)]
+struct Templates {
+    head: Vec<u8>,
+    hhea: Vec<u8>,
+    maxp: Vec<u8>,
+    post: Vec<u8>,
+    /// `cvt `, `fpgm`, `prep` and `gasp`, whichever the source has.
+    hinting: Vec<([u8; 4], Vec<u8>)>,
+}
+
+/// The tables of a copied program: the source's, with its hinting.
+fn source_templates(font: &FontRef) -> Result<Templates, SubsetError> {
+    let head = table(font, b"head").filter(|h| h.len() >= 54).ok_or_else(|| unsupported("no head table"))?;
+    let hhea = table(font, b"hhea").filter(|h| h.len() >= 36).ok_or_else(|| unsupported("no hhea table"))?;
+    let maxp = table(font, b"maxp").filter(|h| h.len() >= 6).ok_or_else(|| unsupported("no maxp table"))?;
+    let mut post = post_table(table(font, b"post"), 0.0, false);
+    if post.len() < 32 {
+        post = post_table(None, 0.0, false);
+    }
+    let mut hinting = Vec::new();
+    for tag in [b"cvt ", b"fpgm", b"prep", b"gasp"] {
+        if let Some(t) = table(font, tag).filter(|t| !t.is_empty() && t.len() <= 1 << 20) {
+            hinting.push((*tag, t.to_vec()));
         }
     }
+    Ok(Templates {
+        head: head.get(..54).unwrap_or_default().to_vec(),
+        hhea: hhea.get(..36).unwrap_or_default().to_vec(),
+        maxp: maxp.get(..maxp.len().min(32)).unwrap_or_default().to_vec(),
+        post,
+        hinting,
+    })
+}
+
+/// The tables of a drawn program at `upem` units to the em.
+fn drawn_templates(upem: u16, ascent: f64, descent: f64, italic_angle: f64) -> Templates {
+    let mut head = vec![0u8; 54];
+    for (at, v) in [(0usize, 1u16), (4, 1), (12, 0x5F0F), (14, 0x3CF5), (16, 0x0003), (18, upem), (46, 8), (48, 2)] {
+        let _ = put16(&mut head, at, v);
+    }
+    let mut hhea = vec![0u8; 36];
+    let a16 = |v: f64| v.round().clamp(-32768.0, 32767.0) as i16 as u16;
+    for (at, v) in [(0usize, 1u16), (4, a16(ascent)), (6, a16(descent)), (18, 1)] {
+        let _ = put16(&mut hhea, at, v);
+    }
+    let mut maxp = vec![0u8; 32];
+    for (at, v) in [(0usize, 1u16), (14, 2)] {
+        let _ = put16(&mut maxp, at, v);
+    }
+    Templates { head, hhea, maxp, post: post_table(None, italic_angle, false), hinting: Vec::new() }
+}
+
+/// The source face's glyph tables, ready to copy glyphs from.
+struct CopySource<'a> {
+    glyf: &'a [u8],
+    loca: skrifa::raw::tables::loca::Loca<'a>,
+    count: u32,
+    upem: u16,
+    metrics: skrifa::metrics::GlyphMetrics<'a>,
+}
+
+impl<'a> CopySource<'a> {
+    fn new(font: &FontRef<'a>) -> Result<Self, SubsetError> {
+        let glyf = table(font, b"glyf").ok_or_else(|| unsupported("no glyf table"))?;
+        let loca = font.loca(None).map_err(|_| unsupported("no loca table"))?;
+        let head = table(font, b"head").filter(|h| h.len() >= 54).ok_or_else(|| unsupported("no head table"))?;
+        let maxp = table(font, b"maxp").filter(|h| h.len() >= 6).ok_or_else(|| unsupported("no maxp table"))?;
+        let upem = be16(head, 18).filter(|u| (16..=16384).contains(u)).ok_or_else(|| unsupported("bad units per em"))?;
+        Ok(CopySource {
+            glyf,
+            loca,
+            count: u32::from(be16(maxp, 4).unwrap_or(0)),
+            upem,
+            metrics: font.glyph_metrics(Size::unscaled(), LocationRef::default()),
+        })
+    }
+}
+
+/// Where a glyph of the program comes from.
+enum Slot {
+    /// A glyph of the program being extended.
+    Old(u32),
+    /// A glyph copied from the source face.
+    Src(u32),
+    /// A glyph drawn: its data, advance and left side bearing.
+    Drawn(Vec<u8>, u16, i16),
+    /// No outline, this advance.
+    Empty(u16),
+}
+
+/// A glyph of the program: data, advance and left side bearing.
+struct Built {
+    bytes: Vec<u8>,
+    advance: u16,
+    lsb: i16,
+}
+
+/// The slot for a glyph drawn at `upem` units to the em.
+fn drawn_slot(g: &SubsetGlyph, upem: u16) -> Result<Slot, SubsetError> {
+    let contours = match (g.contours, &g.plan) {
+        (Some(polygons), _) => polygon_glyph(polygons, upem)?,
+        (None, Some(plan)) => drawn_glyph(plan, upem)?,
+        (None, None) => Vec::new(),
+    };
+    let adv = units(g.advance * f64::from(upem))?;
+    let (bytes, b) = encode_simple(&contours).ok_or_else(|| unsupported("a glyph's coordinates don't fit"))?;
+    let lsb = if bytes.is_empty() { 0 } else { b[0] };
+    Ok(if bytes.is_empty() { Slot::Empty(adv) } else { Slot::Drawn(bytes, adv, lsb) })
+}
+
+/// The glyphs of the program in order (`.notdef`, the codes, then the components): `order` lists
+/// where each comes from, and components of copied composites are added to it as they are found.
+/// `shift` is how many codes were added to `old`, which moves its components up.
+fn build_glyphs(mut order: Vec<Slot>, old: Option<&Existing>, shift: usize, src: Option<&CopySource>) -> Result<Vec<Built>, SubsetError> {
     let mut new_of: HashMap<u32, u16> = HashMap::new();
-    for (i, g) in order.iter().enumerate() {
-        if let Some(g) = g {
+    for (i, slot) in order.iter().enumerate() {
+        if let Slot::Src(g) = slot {
             new_of.entry(*g).or_insert(u16::try_from(i).map_err(|_| unsupported("too many glyphs"))?);
         }
     }
-    let mut data: Vec<Vec<u8>> = Vec::with_capacity(order.len());
+    let mut out: Vec<Built> = Vec::with_capacity(order.len());
     let mut i = 0usize;
-    while let Some(entry) = order.get(i).copied() {
-        let bytes = match entry {
-            None => Vec::new(),
-            Some(gid) => {
-                let mut bytes = raw_glyph(glyf, &loca, gid)?.to_vec();
-                if bytes.len() >= 10 && be16(&bytes, 0).is_some_and(|n| n & 0x8000 != 0) {
-                    remap_components(&mut bytes, |old| {
-                        if let Some(n) = new_of.get(&old) {
+    while let Some(slot) = order.get_mut(i).map(|s| std::mem::replace(s, Slot::Empty(0))) {
+        out.push(match slot {
+            Slot::Empty(advance) => Built { bytes: Vec::new(), advance, lsb: 0 },
+            Slot::Drawn(bytes, advance, lsb) => Built { bytes, advance, lsb },
+            Slot::Old(gid) => {
+                let old = old.ok_or_else(|| unsupported("no program to extend"))?;
+                let index = gid as usize;
+                let mut bytes = old.glyphs.get(index).cloned().ok_or_else(|| unsupported("glyph outside the program"))?;
+                if is_composite(&bytes) {
+                    remap_components(&mut bytes, |component| {
+                        let component = component as usize;
+                        if component >= old.glyphs.len() {
+                            return None;
+                        }
+                        let moved = if component <= old.codes { component } else { component.checked_add(shift)? };
+                        u16::try_from(moved).ok()
+                    })
+                    .ok_or_else(|| unsupported("a composite glyph is malformed"))?;
+                }
+                Built { bytes, advance: *old.advances.get(index).unwrap_or(&0), lsb: *old.lsbs.get(index).unwrap_or(&0) }
+            }
+            Slot::Src(gid) => {
+                let src = src.ok_or_else(|| unsupported("no face to copy from"))?;
+                let mut bytes = raw_glyph(src.glyf, &src.loca, gid)?.to_vec();
+                if is_composite(&bytes) {
+                    remap_components(&mut bytes, |component| {
+                        if let Some(n) = new_of.get(&component) {
                             return Some(*n);
                         }
-                        if old >= count || order.len() >= MAX_GLYPHS {
+                        if component >= src.count || order.len() >= MAX_GLYPHS {
                             return None;
                         }
                         let n = u16::try_from(order.len()).ok()?;
-                        order.push(Some(old));
-                        new_of.insert(old, n);
+                        order.push(Slot::Src(component));
+                        new_of.insert(component, n);
                         Some(n)
                     })
                     .ok_or_else(|| unsupported("a composite glyph is malformed"))?;
                 }
-                bytes
+                let advance = units(f64::from(src.metrics.advance_width(GlyphId::new(gid)).unwrap_or(0.0)))?;
+                let lsb = match glyph_bbox(&bytes) {
+                    Some(_) => src.metrics.left_side_bearing(GlyphId::new(gid)).map_or(0, |v| clamp16(v.round() as i32)),
+                    None => 0,
+                };
+                Built { bytes, advance, lsb }
             }
-        };
-        data.push(bytes);
+        });
         i = i.saturating_add(1);
     }
-    // hmtx: the codes' advances (= the PDF widths), the source's for .notdef and components.
-    let mut hmtx = Vec::with_capacity(order.len().saturating_mul(4));
+    Ok(out)
+}
+
+/// The font program from its glyphs: `ncodes` codes after `.notdef`, then components.
+fn finish(layout: Layout, upem: u16, built: Vec<Built>, ncodes: usize, t: Templates, key: u64, style: &Style) -> Result<Subset, SubsetError> {
+    if built.len() <= ncodes || built.len() > MAX_GLYPHS {
+        return Err(unsupported("the glyphs and codes disagree"));
+    }
+    let mut hmtx = Vec::with_capacity(built.len().saturating_mul(4));
     let mut bbox = [i16::MAX, i16::MAX, i16::MIN, i16::MIN];
     let (mut max_adv, mut min_lsb, mut min_rsb, mut max_extent) = (0u16, i16::MAX, i16::MAX, i16::MIN);
-    for (i, (entry, bytes)) in order.iter().zip(&data).enumerate() {
-        let adv = match i.checked_sub(1).and_then(|k| advances.get(k)) {
-            Some(a) => *a,
-            None => units(f64::from(entry.map_or(0.0, |g| metrics.advance_width(GlyphId::new(g)).unwrap_or(0.0))))?,
-        };
-        let glyph_box = glyph_bbox(bytes);
-        let lsb = match (entry, glyph_box) {
-            (Some(g), Some(_)) => metrics.left_side_bearing(GlyphId::new(*g)).map_or(0, |v| v.round().clamp(-32768.0, 32767.0) as i16),
-            _ => 0,
-        };
-        hmtx.extend_from_slice(&adv.to_be_bytes());
-        hmtx.extend_from_slice(&lsb.to_be_bytes());
-        max_adv = max_adv.max(adv);
-        if let Some(b) = glyph_box {
+    let (mut max_points, mut max_contours) = (0usize, 0usize);
+    for g in &built {
+        hmtx.extend_from_slice(&g.advance.to_be_bytes());
+        hmtx.extend_from_slice(&g.lsb.to_be_bytes());
+        max_adv = max_adv.max(g.advance);
+        if let Some((contours, points)) = glyph_points(&g.bytes) {
+            max_points = max_points.max(points);
+            max_contours = max_contours.max(contours);
+        }
+        if let Some(b) = glyph_bbox(&g.bytes) {
             bbox = [bbox[0].min(b[0]), bbox[1].min(b[1]), bbox[2].max(b[2]), bbox[3].max(b[3])];
-            min_lsb = min_lsb.min(lsb);
             let width = i32::from(b[2]) - i32::from(b[0]);
-            min_rsb = min_rsb.min(clamp16(i32::from(adv) - i32::from(lsb) - width));
-            max_extent = max_extent.max(clamp16(i32::from(lsb) + width));
+            min_lsb = min_lsb.min(g.lsb);
+            min_rsb = min_rsb.min(clamp16(i32::from(g.advance) - i32::from(g.lsb) - width));
+            max_extent = max_extent.max(clamp16(i32::from(g.lsb) + width));
         }
     }
     if bbox[0] > bbox[2] {
         bbox = [0; 4];
         (min_lsb, min_rsb, max_extent) = (0, 0, 0);
     }
-    let num = u16::try_from(order.len()).map_err(|_| unsupported("too many glyphs"))?;
-    let (glyf_out, loca_out) = glyf_and_loca(&data)?;
-    let mut head_out = head.get(..54).unwrap_or_default().to_vec();
-    finish_head(&mut head_out, bbox);
-    let mut hhea_out = hhea.get(..36).unwrap_or_default().to_vec();
-    let _ = put16(&mut hhea_out, 10, max_adv);
-    let _ = put16(&mut hhea_out, 12, min_lsb as u16);
-    let _ = put16(&mut hhea_out, 14, min_rsb as u16);
-    let _ = put16(&mut hhea_out, 16, max_extent as u16);
-    let _ = put16(&mut hhea_out, 34, num);
-    let mut maxp_out = maxp.get(..maxp.len().min(32)).unwrap_or_default().to_vec();
-    let _ = put16(&mut maxp_out, 4, num);
-    let mut post = post_table(table(&font, b"post"), 0.0, false);
-    if post.len() < 32 {
-        post = post_table(None, 0.0, false);
-    }
-    let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
-        (*b"cmap", cmap_table(glyphs.len())?),
-        (*b"glyf", glyf_out),
-        (*b"head", head_out),
-        (*b"hhea", hhea_out),
-        (*b"hmtx", hmtx),
-        (*b"loca", loca_out),
-        (*b"maxp", maxp_out),
-        (*b"post", post),
-    ];
-    let mut hinted = false;
-    for tag in [b"cvt ", b"fpgm", b"prep", b"gasp"] {
-        if let Some(t) = table(&font, tag).filter(|t| !t.is_empty() && t.len() <= 1 << 20) {
-            hinted |= tag != b"gasp";
-            tables.push((*tag, t.to_vec()));
+    let num = u16::try_from(built.len()).map_err(|_| unsupported("too many glyphs"))?;
+    let data: Vec<Vec<u8>> = built.iter().map(|g| g.bytes.clone()).collect();
+    let (glyf, loca) = glyf_and_loca(&data)?;
+    let mut head = t.head.clone();
+    finish_head(&mut head, bbox);
+    let _ = put64(&mut head, 20, key);
+    let _ = put64(&mut head, 28, MAGIC);
+    let mut hhea = t.hhea.clone();
+    let _ = put16(&mut hhea, 10, max_adv);
+    let _ = put16(&mut hhea, 12, min_lsb as u16);
+    let _ = put16(&mut hhea, 14, min_rsb as u16);
+    let _ = put16(&mut hhea, 16, max_extent as u16);
+    let _ = put16(&mut hhea, 34, num);
+    let mut maxp = t.maxp.clone();
+    let _ = put16(&mut maxp, 4, num);
+    for (at, v) in [(6usize, max_points), (8, max_contours)] {
+        let v = u16::try_from(v).map_err(|_| unsupported("too many points"))?;
+        if let Some(have) = be16(&maxp, at) {
+            let _ = put16(&mut maxp, at, have.max(v));
         }
     }
-    let (ascent, descent, cap_height, italic_angle, name) = face_metrics(Some(face), upem);
-    Ok(Subset { program: sfnt(tables), upem, advances, bbox, ascent, descent, cap_height, italic_angle, hinted, name })
+    let mut tables: Vec<([u8; 4], Vec<u8>)> =
+        vec![(*b"glyf", glyf), (*b"head", head), (*b"hhea", hhea), (*b"hmtx", hmtx), (*b"loca", loca), (*b"maxp", maxp), (*b"post", t.post.clone())];
+    if layout == Layout::Simple {
+        tables.push((*b"cmap", cmap_table(ncodes)?));
+    }
+    let hinted = t.hinting.iter().any(|(tag, _)| tag != b"gasp");
+    tables.extend(t.hinting);
+    let advances: Vec<u16> = built.iter().skip(1).take(ncodes).map(|g| g.advance).collect();
+    let (ascent, descent, cap_height, italic_angle, name) = style_info(style, upem);
+    Ok(Subset { program: sfnt(tables), upem, advances, bbox, ascent, descent, cap_height, italic_angle, hinted, name, key, layout })
 }
 
 /// Glyph `gid`'s bytes in the source glyf table.
@@ -317,6 +733,21 @@ fn glyph_bbox(bytes: &[u8]) -> Option<[i16; 4]> {
     }
     let v = |at| be16(bytes, at).map(|v| v as i16);
     Some([v(2)?, v(4)?, v(6)?, v(8)?])
+}
+
+fn is_composite(bytes: &[u8]) -> bool {
+    bytes.len() >= 10 && be16(bytes, 0).is_some_and(|n| n & 0x8000 != 0)
+}
+
+/// The contours and points of a simple glyph.
+fn glyph_points(bytes: &[u8]) -> Option<(usize, usize)> {
+    let n = be16(bytes, 0)? as i16;
+    if n <= 0 {
+        return None;
+    }
+    let n = n as usize;
+    let last = be16(bytes, 10usize.checked_add(n.checked_sub(1)?.checked_mul(2)?)?)?;
+    Some((n, usize::from(last) + 1))
 }
 
 /// Rewrites the component glyph ids of a composite glyph through `map` (ISO/IEC 14496-22 §5.3.3.3).
@@ -400,32 +831,18 @@ fn post_table(source: Option<&[u8]>, italic_angle: f64, fixed: bool) -> Vec<u8> 
     post
 }
 
-/// cmap: (1,0) format 6 and (3,0) format 4, mapping code `k` (and U+F000 + `k`) to glyph `k`.
+/// cmap: one symbolic (3,0) format 4 subtable mapping U+F000 + `k` to glyph `k` for the codes 1 to `codes`.
 fn cmap_table(codes: usize) -> Result<Vec<u8>, SubsetError> {
     let n = u16::try_from(codes).ok().filter(|n| (1..=255).contains(n)).ok_or_else(|| unsupported("code count"))?;
-    let mut mac = Vec::new();
-    for v in [6u16, 10 + 2 * n, 0, 1, n] {
-        mac.extend_from_slice(&v.to_be_bytes());
+    let mut out = Vec::new();
+    for v in [0u16, 1, 3, 0] {
+        out.extend_from_slice(&v.to_be_bytes());
     }
-    for k in 1..=n {
-        mac.extend_from_slice(&k.to_be_bytes());
-    }
-    let mut win = Vec::new();
+    out.extend_from_slice(&12u32.to_be_bytes());
     // Two segments: U+F001..U+F000+n → 1..n (delta 0x1000 wraps U+F000 + k to k), and the final U+FFFF.
     for v in [4u16, 32, 0, 4, 4, 1, 0, 0xF000 + n, 0xFFFF, 0, 0xF001, 0xFFFF, 0x1000, 1, 0, 0] {
-        win.extend_from_slice(&v.to_be_bytes());
-    }
-    let mut out = Vec::new();
-    for v in [0u16, 2, 1, 0] {
         out.extend_from_slice(&v.to_be_bytes());
     }
-    out.extend_from_slice(&20u32.to_be_bytes());
-    for v in [3u16, 0] {
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-    out.extend_from_slice(&(20u32 + mac.len() as u32).to_be_bytes());
-    out.extend_from_slice(&mac);
-    out.extend_from_slice(&win);
     Ok(out)
 }
 
@@ -637,16 +1054,21 @@ fn encode_simple(contours: &[Contour]) -> Option<(Vec<u8>, [i16; 4])> {
     Some((out, bbox))
 }
 
-/// A glyph `plan` draws, as TrueType contours at [`DRAWN_UPEM`].
-fn drawn_glyph(plan: &GlyphPlan) -> Result<Vec<Contour>, SubsetError> {
+/// Rounds output units to the integer grid TrueType uses.
+fn round_unit(v: f64) -> i32 {
+    if v.is_finite() { v.round().clamp(-40_000.0, 40_000.0) as i32 } else { 0 }
+}
+
+/// A glyph `plan` draws, as TrueType contours at `upem` units to the em.
+fn drawn_glyph(plan: &GlyphPlan, upem: u16) -> Result<Vec<Contour>, SubsetError> {
     let face = plan.face;
     let font = face.font().ok_or_else(|| unsupported("the face can't be read"))?;
     let loc = face.location(&font);
     let loc = LocationRef::from(&loc);
-    let upem = f64::from(font.metrics(Size::unscaled(), loc).units_per_em.max(1));
-    let k = f64::from(DRAWN_UPEM) / 1000.0;
+    let face_upem = f64::from(font.metrics(Size::unscaled(), loc).units_per_em.max(1));
+    let k = f64::from(upem) / 1000.0;
     let mut pen = ContourPen {
-        scale: f64::from(DRAWN_UPEM) / upem,
+        scale: f64::from(upem) / face_upem,
         sx: plan.sx,
         skew: face.skew,
         dx: plan.dx * k,
@@ -660,12 +1082,11 @@ fn drawn_glyph(plan: &GlyphPlan) -> Result<Vec<Contour>, SubsetError> {
     if pen.points > MAX_POINTS {
         return Err(unsupported("a glyph is too complex"));
     }
-    let round = |v: f64| if v.is_finite() { v.round().clamp(-40_000.0, 40_000.0) as i32 } else { 0 };
     Ok(pen
         .contours
         .into_iter()
         .map(|c| {
-            let mut pts: Vec<(i32, i32, bool)> = c.into_iter().map(|(x, y, on)| (round(x), round(y), on)).collect();
+            let mut pts: Vec<(i32, i32, bool)> = c.into_iter().map(|(x, y, on)| (round_unit(x), round_unit(y), on)).collect();
             // The closing point repeats the first: TrueType contours close themselves.
             if pts.len() > 1 && pts.first() == pts.last() {
                 pts.pop();
@@ -676,89 +1097,34 @@ fn drawn_glyph(plan: &GlyphPlan) -> Result<Vec<Contour>, SubsetError> {
         .collect())
 }
 
-/// The drawn program: every glyph drawn from its plan at [`DRAWN_UPEM`] units to the em; the
-/// metrics come from `primary` (none when every glyph is an empty space).
-fn draw(primary: Option<&Face>, glyphs: &[SubsetGlyph]) -> Result<Subset, SubsetError> {
-    let mut data = vec![Vec::new()];
-    let mut hmtx = vec![0u8; 4];
-    let mut advances = Vec::with_capacity(glyphs.len());
-    let mut bbox = [i16::MAX, i16::MAX, i16::MIN, i16::MIN];
-    let (mut max_adv, mut min_lsb, mut min_rsb, mut max_extent) = (0u16, i16::MAX, i16::MAX, i16::MIN);
-    let (mut max_points, mut max_contours) = (0usize, 0usize);
-    for g in glyphs {
-        let adv = units(g.advance * f64::from(DRAWN_UPEM))?;
-        let contours = match &g.plan {
-            Some(p) => drawn_glyph(p)?,
-            None => Vec::new(),
-        };
-        max_points = max_points.max(contours.iter().map(Vec::len).sum());
-        max_contours = max_contours.max(contours.len());
-        let (bytes, b) = encode_simple(&contours).ok_or_else(|| unsupported("a glyph's coordinates don't fit"))?;
-        let lsb = if bytes.is_empty() { 0 } else { b[0] };
-        if !bytes.is_empty() {
-            bbox = [bbox[0].min(b[0]), bbox[1].min(b[1]), bbox[2].max(b[2]), bbox[3].max(b[3])];
-            min_lsb = min_lsb.min(lsb);
-            min_rsb = min_rsb.min(clamp16(i32::from(adv) - i32::from(b[2])));
-            max_extent = max_extent.max(b[2]);
-        }
-        max_adv = max_adv.max(adv);
-        hmtx.extend_from_slice(&adv.to_be_bytes());
-        hmtx.extend_from_slice(&lsb.to_be_bytes());
-        advances.push(adv);
-        data.push(bytes);
+/// Flattened outlines (em units) as TrueType contours at `upem` units to the em, every point on the curve.
+fn polygon_glyph(polygons: &[Vec<[f64; 2]>], upem: u16) -> Result<Vec<Contour>, SubsetError> {
+    let k = f64::from(upem);
+    if polygons.iter().map(Vec::len).sum::<usize>() > MAX_POINTS {
+        return Err(unsupported("a glyph is too complex"));
     }
-    if bbox[0] > bbox[2] {
-        bbox = [0; 4];
-        (min_lsb, min_rsb, max_extent) = (0, 0, 0);
-    }
-    let num = u16::try_from(data.len()).map_err(|_| unsupported("too many glyphs"))?;
-    let (ascent, descent, cap_height, italic_angle, name) = face_metrics(primary, DRAWN_UPEM);
-    let (glyf, loca) = glyf_and_loca(&data)?;
-    let mut head = vec![0u8; 54];
-    for (at, v) in [(0usize, 1u16), (4, 1), (12, 0x5F0F), (14, 0x3CF5), (16, 0x0003), (18, DRAWN_UPEM), (46, 8), (48, 2)] {
-        let _ = put16(&mut head, at, v);
-    }
-    finish_head(&mut head, bbox);
-    let mut hhea = vec![0u8; 36];
-    let a16 = |v: f64| v.round().clamp(-32768.0, 32767.0) as i16 as u16;
-    for (at, v) in [
-        (0usize, 1u16),
-        (4, a16(ascent)),
-        (6, a16(descent)),
-        (10, max_adv),
-        (12, min_lsb as u16),
-        (14, min_rsb as u16),
-        (16, max_extent as u16),
-        (18, 1),
-        (34, num),
-    ] {
-        let _ = put16(&mut hhea, at, v);
-    }
-    let mut maxp = vec![0u8; 32];
-    let max_points = u16::try_from(max_points).map_err(|_| unsupported("too many points"))?;
-    let max_contours = u16::try_from(max_contours).map_err(|_| unsupported("too many contours"))?;
-    for (at, v) in [(0usize, 1u16), (4, num), (6, max_points), (8, max_contours), (14, 2)] {
-        let _ = put16(&mut maxp, at, v);
-    }
-    let tables = vec![
-        (*b"cmap", cmap_table(glyphs.len())?),
-        (*b"glyf", glyf),
-        (*b"head", head),
-        (*b"hhea", hhea),
-        (*b"hmtx", hmtx),
-        (*b"loca", loca),
-        (*b"maxp", maxp),
-        (*b"post", post_table(None, italic_angle, false)),
-    ];
-    Ok(Subset { program: sfnt(tables), upem: DRAWN_UPEM, advances, bbox, ascent, descent, cap_height, italic_angle, hinted: false, name })
+    Ok(polygons
+        .iter()
+        .map(|c| {
+            let mut pts: Vec<(i32, i32, bool)> = Vec::with_capacity(c.len());
+            for p in c {
+                let q = (round_unit(p[0] * k), round_unit(p[1] * k), true);
+                if pts.last() != Some(&q) {
+                    pts.push(q);
+                }
+            }
+            if pts.len() > 1 && pts.first() == pts.last() {
+                pts.pop();
+            }
+            pts
+        })
+        .filter(|c| c.len() >= 3)
+        .collect())
 }
 
 /// A subset tag (six capitals) from the program's bytes, so the same subset gets the same name.
 fn tag(program: &[u8]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in program {
-        h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
-    }
+    let mut h = fnv(0xcbf2_9ce4_8422_2325, program);
     (0..6)
         .map(|_| {
             let c = char::from(b'A' + (h % 26) as u8);
@@ -766,77 +1132,6 @@ fn tag(program: &[u8]) -> String {
             c
         })
         .collect()
-}
-
-fn unicode_hex(s: &str) -> String {
-    s.encode_utf16().map(|u| format!("{u:04X}")).collect()
-}
-
-/// Embeds `subset` as a simple TrueType font showing `texts` (code `k + 1` is `texts[k]`, what copy
-/// gives back) under a new resource name starting with `prefix` in `fonts_res`. Returns the name and
-/// each code's width in em, exactly as `/Widths` and the program's `hmtx` give it.
-pub fn embed_simple(
-    doc: &mut Document,
-    fonts_res: &mut Dict,
-    prefix: &str,
-    texts: &[String],
-    subset: &Subset,
-) -> Result<(String, Vec<f64>), SubsetError> {
-    if texts.len() != subset.advances.len() || texts.is_empty() || texts.len() > MAX_CODES || texts.iter().any(|t| t.is_empty() || t.len() > 64) {
-        return Err(unsupported("codes and glyphs disagree"));
-    }
-    let upem = f64::from(subset.upem.max(1));
-    let k = 1000.0 / upem;
-    let widths: Vec<f64> = subset.advances.iter().map(|a| (f64::from(*a) * k * 1000.0).round() / 1000.0).collect();
-    let mut cmap = String::from(
-        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /PCEdUnicode def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
-    );
-    for (block_index, block) in texts.chunks(100).enumerate() {
-        let _ = writeln!(cmap, "{} beginbfchar", block.len());
-        for (i, t) in block.iter().enumerate() {
-            let _ = writeln!(cmap, "<{:02X}> <{}>", block_index * 100 + i + 1, unicode_hex(t));
-        }
-        cmap.push_str("endbfchar\n");
-    }
-    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
-    let clean: String = subset.name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(56).collect();
-    let base = format!("{}+{}", tag(&subset.program), if clean.is_empty() { "PCEdFont" } else { clean.as_str() });
-    let mut file = Dict::new();
-    file.set(b"Length1".to_vec(), Object::Int(subset.program.len() as i64));
-    let file = doc.add(Object::Stream(Stream::flate(file, &subset.program)));
-    let mut descriptor = Dict::new();
-    descriptor.set(b"Type".to_vec(), Object::name("FontDescriptor"));
-    descriptor.set(b"FontName".to_vec(), Object::name(&base));
-    // Symbolic (bit 3): codes select glyphs through the program's (3,0) cmap; italic (bit 7).
-    descriptor.set(b"Flags".to_vec(), Object::Int(if subset.italic_angle != 0.0 { 4 | 64 } else { 4 }));
-    descriptor.set(b"FontBBox".to_vec(), Object::Array(subset.bbox.iter().map(|v| Object::Int((f64::from(*v) * k).round() as i64)).collect()));
-    let real = |v: f64| Object::Real((v * 1000.0).round() / 1000.0);
-    descriptor.set(b"ItalicAngle".to_vec(), real(subset.italic_angle));
-    descriptor.set(b"Ascent".to_vec(), real(subset.ascent * k));
-    descriptor.set(b"Descent".to_vec(), real(subset.descent * k));
-    descriptor.set(b"CapHeight".to_vec(), real(subset.cap_height * k));
-    descriptor.set(b"StemV".to_vec(), Object::Int(80));
-    descriptor.set(b"FontFile2".to_vec(), Object::Ref(file));
-    let descriptor = doc.add(Object::Dict(descriptor));
-    let to_unicode = doc.add(Object::Stream(Stream::flate(Dict::new(), cmap.as_bytes())));
-    let mut font = Dict::new();
-    font.set(b"Type".to_vec(), Object::name("Font"));
-    font.set(b"Subtype".to_vec(), Object::name("TrueType"));
-    font.set(b"BaseFont".to_vec(), Object::name(&base));
-    font.set(b"FirstChar".to_vec(), Object::Int(1));
-    font.set(b"LastChar".to_vec(), Object::Int(texts.len() as i64));
-    font.set(b"Widths".to_vec(), Object::Array(widths.iter().map(|w| real(*w)).collect()));
-    font.set(b"FontDescriptor".to_vec(), Object::Ref(descriptor));
-    font.set(b"ToUnicode".to_vec(), Object::Ref(to_unicode));
-    let font = doc.add(Object::Dict(font));
-    let mut name = prefix.to_string();
-    let mut suffix = 0usize;
-    while fonts_res.contains(name.as_bytes()) {
-        suffix = suffix.saturating_add(1);
-        name = format!("{prefix}{suffix}");
-    }
-    fonts_res.set(name.as_bytes().to_vec(), Object::Ref(font));
-    Ok((name, widths.iter().map(|w| w / 1000.0).collect()))
 }
 
 #[cfg(test)]

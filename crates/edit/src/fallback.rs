@@ -14,19 +14,37 @@
 //! when `PDFCRAFT_TYPE3_FALLBACK=1`) the glyphs become Type 3 outlines
 //! ([`crate::text::outline_type3`]). An installed font whose OS/2 `fsType` forbids embedding a
 //! subset is refused either way.
+//!
+//! One subset is not one font per edit. Edits of one design (the same face, instance and shear)
+//! add their characters to the subset an earlier edit embedded, on this page or another, rewriting
+//! that font in place with the codes it already has kept as they are
+//! ([`pdfcraft_fonts::subset::extend`]), so a document that is edited again and again carries one
+//! growing font rather than one per edit. A character the subset has at another advance (a
+//! look-alike fitted to another original) gets a second code. More characters than one simple font
+//! holds (254) go into further simple fonts, because the callers show text one byte a character:
+//! the same [`Type3Fallback`] shape names every font and gives each character its font and code.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use pdfcraft_cos::{Dict, Document};
+use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 use pdfcraft_fonts::faces::{self, Face, Fitter};
 use pdfcraft_fonts::pdf::Metrics;
-use pdfcraft_fonts::subset::{self, SubsetError, SubsetGlyph};
+use pdfcraft_fonts::subset::{self, Embedded, Layout, Style, Subset, SubsetError, SubsetGlyph};
 
 use crate::EditError;
 use crate::text::Type3Fallback;
 
-/// Different characters one embedded fallback font holds (as many as one Type 3 fallback).
-const MAX_CHARS: usize = 240;
+/// Fonts one edit's characters may be spread over (254 characters each).
+const MAX_FONTS: usize = 16;
+/// Embedded subsets of one design looked at for reuse.
+const MAX_CANDIDATES: usize = 8;
+/// Pages whose fonts are searched for a subset to extend when the edited page has none.
+const MAX_SCANNED_PAGES: usize = 64;
+/// How far (em) two advances may differ for a code to count as the same glyph: a thousandth, the
+/// precision `/Widths` has.
+const ADVANCE_TOLERANCE: f64 = 0.0011;
+/// The resource names of the fonts made here start with this.
+const PREFIX: &str = "PCEdGlyphs";
 
 /// The face that draws `text` for a line set in `base_font`: `original` is the line's font when it
 /// is known (its `/FontDescriptor` weight, italic angle and flags decide the style), else `bold`
@@ -38,11 +56,94 @@ pub(crate) fn face_for(base_font: &str, original: Option<&Metrics>, bold: bool, 
     }
 }
 
+/// An embedded subset of the design `key` identifies, found in the document.
+struct Candidate {
+    embedded: Embedded,
+    /// Its resource name in the edited page's fonts, if it has one.
+    name: Option<String>,
+}
+
+/// The embedded subsets of design `key` in `fonts_res`, else (when the page has none) on the
+/// document's first pages.
+fn candidates(doc: &Document, fonts_res: &Dict, key: u64) -> Vec<Candidate> {
+    let mut seen: HashSet<ObjRef> = HashSet::new();
+    let mut found: Vec<Candidate> = Vec::new();
+    let mut look = |name: Option<String>, font: ObjRef, found: &mut Vec<Candidate>| {
+        if found.len() >= MAX_CANDIDATES || !seen.insert(font) {
+            return;
+        }
+        if let Some(embedded) = subset::open_embedded(doc, font).filter(|e| e.existing.key() == key) {
+            found.push(Candidate { embedded, name });
+        }
+    };
+    for (name, value) in fonts_res.iter() {
+        if let (true, Some(font)) = (name.starts_with(PREFIX.as_bytes()), value.as_ref()) {
+            look(Some(String::from_utf8_lossy(name).into_owned()), font, &mut found);
+        }
+    }
+    if found.is_empty() {
+        for page in pdfcraft_model::pages(doc).iter().take(MAX_SCANNED_PAGES) {
+            let Some(resources) = page.dict.get(b"Resources").and_then(|r| doc.dict(r)) else { continue };
+            let Some(fonts) = resources.get(b"Font").and_then(|f| doc.dict(f)) else { continue };
+            for (name, value) in fonts.iter() {
+                if let (true, Some(font)) = (name.starts_with(PREFIX.as_bytes()), value.as_ref()) {
+                    look(None, font, &mut found);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// One font the edit adds characters to: an embedded subset grown with new codes, or a new one.
+enum Work {
+    /// Candidate `candidate` gets `chars` after its codes.
+    Extend {
+        candidate: usize,
+        chars: Vec<char>,
+        built: Subset,
+    },
+    New {
+        chars: Vec<char>,
+        built: Subset,
+    },
+}
+
+/// Where a character is drawn.
+enum Assigned {
+    /// A code candidate `candidate` already has.
+    Old { candidate: usize, code: usize },
+    /// A code (from 1) in the font of work item `work`.
+    New { work: usize, code: usize },
+}
+
+/// Why subsets could not be built.
+enum Failure {
+    /// An installed face's licence forbids embedding (the family).
+    Refused(String),
+    /// The glyphs can't go into a TrueType program.
+    Unbuildable,
+}
+
+impl From<SubsetError> for Failure {
+    fn from(e: SubsetError) -> Self {
+        match e {
+            SubsetError::NotPermitted(family) => Failure::Refused(family),
+            SubsetError::Unsupported(_) => Failure::Unbuildable,
+        }
+    }
+}
+
+type Arranged = (HashMap<char, Assigned>, Vec<Work>);
+
 /// The fallback font for `text` drawn with `face` as an embedded TrueType subset, in the shape the
-/// Type 3 fallback has (one font, a code per character in order of first appearance, the advances
-/// it draws them with), so callers can't tell the two apart. `original` is the font being replaced:
-/// a look-alike that is not metric-compatible with it takes its advances (see [`Fitter`]), as the
+/// Type 3 fallback has (fonts, a code per character in order of first appearance, the advances it
+/// draws them with), so callers can't tell the two apart. `original` is the font being replaced: a
+/// look-alike that is not metric-compatible with it takes its advances (see [`Fitter`]), as the
 /// Type 3 glyphs do.
+///
+/// The characters go into the subset an earlier edit embedded, when the document has one of the
+/// same design (see the module docs); only characters it lacks are added.
 ///
 /// `Ok(None)` when no subset can be built (a character the face lacks, too many characters, an
 /// outline TrueType can't hold): the caller draws Type 3 outlines instead, and reports what is
@@ -63,44 +164,171 @@ pub(crate) fn embedded_subset(
     let mut chars: Vec<char> = Vec::new();
     for ch in text.chars() {
         if !chars.contains(&ch) {
-            if chars.len() >= MAX_CHARS {
+            if chars.len() >= MAX_FONTS * subset::MAX_CODES {
                 return Ok(None);
             }
             chars.push(ch);
         }
     }
-    let mut glyphs = Vec::with_capacity(chars.len());
+    let mut glyphs: HashMap<char, SubsetGlyph> = HashMap::with_capacity(chars.len());
     for &ch in &chars {
-        glyphs.push(match plan(ch).or_else(|| crate::bidi::isolated_letter(ch).and_then(plan)) {
-            Some(p) => SubsetGlyph { plan: Some(p), advance: p.advance },
+        let glyph = match plan(ch).or_else(|| crate::bidi::isolated_letter(ch).and_then(plan)) {
+            Some(p) => SubsetGlyph::planned(p),
             // A space the face doesn't map still takes room.
-            None if ch.is_whitespace() => SubsetGlyph { plan: None, advance: 0.25 },
+            None if ch.is_whitespace() => SubsetGlyph::empty(0.25),
             None => return Ok(None),
-        });
+        };
+        glyphs.insert(ch, glyph);
     }
-    let built = match subset::subset(&glyphs) {
-        Ok(s) => s,
-        Err(SubsetError::NotPermitted(family)) => {
-            return Err(EditError::Invalid(format!(
-                "{family} is installed here, but its licence (OS/2 fsType) does not allow embedding it in a PDF; install an embeddable version or choose another font"
-            )));
-        }
-        Err(SubsetError::Unsupported(_)) => return Ok(None),
+    let style = Style::of(face);
+    let found = candidates(doc, fonts_res, subset::style_key(&style));
+    // Growing a subset can fail for a reason new fonts don't have; then every character is new.
+    let (assignment, work) = match arrange(&found, &style, &chars, &glyphs) {
+        Ok(Some(done)) => done,
+        Ok(None) => return Ok(None),
+        Err(Failure::Refused(family)) => return Err(refused(&family)),
+        Err(Failure::Unbuildable) => match arrange(&[], &style, &chars, &glyphs) {
+            Ok(Some(done)) => done,
+            Ok(None) | Err(Failure::Unbuildable) => return Ok(None),
+            Err(Failure::Refused(family)) => return Err(refused(&family)),
+        },
     };
-    let texts: Vec<String> = chars.iter().map(|c| c.to_string()).collect();
-    let Ok((name, widths)) = subset::embed_simple(doc, fonts_res, "PCEdGlyphs", &texts, &built) else { return Ok(None) };
-    let codes: HashMap<char, (usize, u8)> = chars.iter().enumerate().filter_map(|(i, c)| Some((*c, (0, u8::try_from(i + 1).ok()?)))).collect();
+    // Everything is built; now the document changes. Each font used gets a slot in `names`.
+    let mut names: Vec<String> = Vec::new();
+    let mut widths_of: Vec<Vec<f64>> = Vec::new();
+    let mut work_slot: HashMap<usize, usize> = HashMap::new();
+    let mut candidate_slot: HashMap<usize, usize> = HashMap::new();
+    for (i, item) in work.iter().enumerate() {
+        match item {
+            Work::Extend { candidate, chars: added, built } => {
+                let Some(c) = found.get(*candidate) else { return Ok(None) };
+                let mut texts = c.embedded.texts.clone();
+                texts.extend(added.iter().map(|ch| ch.to_string()));
+                let widths = subset::update_simple(doc, c.embedded.font, &texts, built)
+                    .map_err(|_| EditError::Invalid("an embedded font could not be extended".into()))?;
+                let name = c.name.clone().unwrap_or_else(|| name_font(fonts_res, c.embedded.font));
+                work_slot.insert(i, names.len());
+                candidate_slot.insert(*candidate, names.len());
+                names.push(name);
+                widths_of.push(widths);
+            }
+            Work::New { chars: added, built } => {
+                let texts: Vec<String> = added.iter().map(|ch| ch.to_string()).collect();
+                let Ok((name, widths)) = subset::embed_simple(doc, fonts_res, PREFIX, &texts, built) else { return Ok(None) };
+                work_slot.insert(i, names.len());
+                names.push(name);
+                widths_of.push(widths);
+            }
+        }
+    }
+    let mut codes: HashMap<char, (usize, u8)> = HashMap::with_capacity(chars.len());
+    let mut advances: Vec<(char, f64)> = Vec::with_capacity(chars.len());
+    for &ch in &chars {
+        let (slot, code) = match assignment.get(&ch) {
+            Some(Assigned::Old { candidate, code }) => {
+                let Some(c) = found.get(*candidate) else { return Ok(None) };
+                // A subset that serves characters but gets none is not rewritten.
+                if !candidate_slot.contains_key(candidate) {
+                    candidate_slot.insert(*candidate, names.len());
+                    names.push(c.name.clone().unwrap_or_else(|| name_font(fonts_res, c.embedded.font)));
+                    widths_of.push((1..=c.embedded.existing.codes()).map(|k| c.embedded.existing.advance_em(k).unwrap_or(0.0)).collect());
+                }
+                (candidate_slot.get(candidate).copied(), *code)
+            }
+            Some(Assigned::New { work, code }) => (work_slot.get(work).copied(), *code),
+            None => return Ok(None),
+        };
+        let (Some(slot), Ok(code)) = (slot, u8::try_from(code)) else { return Ok(None) };
+        let width = widths_of.get(slot).and_then(|w| w.get(usize::from(code).saturating_sub(1))).copied().unwrap_or(0.0);
+        codes.insert(ch, (slot, code));
+        advances.push((ch, width));
+    }
     let source = match face.source {
         faces::Source::Installed => "installed",
         faces::Source::LookAlike => "look-alike",
     };
-    Ok(Some(Type3Fallback {
-        family: face.family.clone(),
-        label: format!("{} ({source})", face.family),
-        names: vec![name],
-        widths: chars.into_iter().zip(widths).collect(),
-        codes,
-    }))
+    Ok(Some(Type3Fallback { family: face.family.clone(), label: format!("{} ({source})", face.family), names, widths: advances, codes }))
+}
+
+fn refused(family: &str) -> EditError {
+    EditError::Invalid(format!(
+        "{family} is installed here, but its licence (OS/2 fsType) does not allow embedding it in a PDF; install an embeddable version or choose another font"
+    ))
+}
+
+/// A resource name in `fonts_res` for the font object `font`: the one it has there, else a new one.
+fn name_font(fonts_res: &mut Dict, font: ObjRef) -> String {
+    if let Some((name, _)) = fonts_res.iter().find(|(_, v)| v.as_ref() == Some(font)) {
+        return String::from_utf8_lossy(name).into_owned();
+    }
+    let mut name = PREFIX.to_string();
+    let mut suffix = 0usize;
+    while fonts_res.contains(name.as_bytes()) {
+        suffix = suffix.saturating_add(1);
+        name = format!("{PREFIX}{suffix}");
+    }
+    fonts_res.set(name.as_bytes().to_vec(), Object::Ref(font));
+    name
+}
+
+/// Decides, for each character, the code that shows it, and builds the programs that need building.
+/// `Ok(None)` when the characters need more fonts than one edit may use.
+fn arrange(found: &[Candidate], style: &Style, chars: &[char], glyphs: &HashMap<char, SubsetGlyph>) -> Result<Option<Arranged>, Failure> {
+    let mut assignment: HashMap<char, Assigned> = HashMap::new();
+    let mut pending: Vec<char> = Vec::new();
+    for &ch in chars {
+        let Some(glyph) = glyphs.get(&ch) else { return Ok(None) };
+        let text = ch.to_string();
+        let old = found.iter().enumerate().find_map(|(ci, c)| {
+            (1..=c.embedded.existing.codes()).find_map(|code| {
+                let same = c.embedded.texts.get(code - 1) == Some(&text)
+                    && c.embedded.existing.advance_em(code).is_some_and(|a| (a - glyph.advance).abs() <= ADVANCE_TOLERANCE);
+                same.then_some(Assigned::Old { candidate: ci, code })
+            })
+        });
+        match old {
+            Some(a) => {
+                assignment.insert(ch, a);
+            }
+            None => pending.push(ch),
+        }
+    }
+    let mut work: Vec<Work> = Vec::new();
+    let mut rest = pending.as_slice();
+    for (ci, c) in found.iter().enumerate() {
+        let take = c.embedded.existing.room().min(rest.len());
+        if take == 0 {
+            continue;
+        }
+        let (now, later) = rest.split_at(take);
+        rest = later;
+        let planned: Vec<SubsetGlyph> = now.iter().filter_map(|ch| glyphs.get(ch).copied()).collect();
+        let built = subset::extend(&c.embedded.existing, style, &planned)?;
+        for (k, ch) in now.iter().enumerate() {
+            assignment.insert(*ch, Assigned::New { work: work.len(), code: c.embedded.existing.codes() + k + 1 });
+        }
+        work.push(Work::Extend { candidate: ci, chars: now.to_vec(), built });
+    }
+    for group in rest.chunks(subset::MAX_CODES) {
+        let planned: Vec<SubsetGlyph> = group.iter().filter_map(|ch| glyphs.get(ch).copied()).collect();
+        let built = subset::subset_as(style, Layout::Simple, &planned)?;
+        for (k, ch) in group.iter().enumerate() {
+            assignment.insert(*ch, Assigned::New { work: work.len(), code: k + 1 });
+        }
+        work.push(Work::New { chars: group.to_vec(), built });
+    }
+    // Fonts the edit uses: candidates that serve characters, and new ones.
+    let used: HashSet<(bool, usize)> = assignment
+        .values()
+        .map(|a| match a {
+            Assigned::Old { candidate, .. } => (true, *candidate),
+            Assigned::New { work, .. } => (false, *work),
+        })
+        .collect();
+    if used.len() > MAX_FONTS {
+        return Ok(None);
+    }
+    Ok(Some((assignment, work)))
 }
 
 #[cfg(test)]
@@ -114,7 +342,7 @@ mod tests {
 
     /// A page with one line set in a subset font nothing on a machine has installed, which holds
     /// only `a` and `b`.
-    fn page() -> Document {
+    pub(super) fn page() -> Document {
         let content = "BT /F1 12 Tf 72 700 Td (ab) Tj ET";
         let objs: Vec<String> = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
@@ -230,12 +458,12 @@ mod tests {
         std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/Inter-Regular.ttf")).unwrap()
     }
 
-    fn inter(source: pdfcraft_fonts::faces::Source) -> pdfcraft_fonts::faces::Face {
+    pub(super) fn inter(source: pdfcraft_fonts::faces::Source) -> pdfcraft_fonts::faces::Face {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/Inter-Regular.ttf");
         pdfcraft_fonts::faces::Face::from_file(&path, "Inter", source).unwrap()
     }
 
-    fn read_back(doc: &Document) -> String {
+    pub(super) fn read_back(doc: &Document) -> String {
         text::text_lines(doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(" ")
     }
 
@@ -351,3 +579,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reuse_tests;
