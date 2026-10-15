@@ -2202,7 +2202,7 @@ pub(super) fn page_kerning(doc: &Document, fonts: &Dict, names: impl IntoIterato
             continue;
         }
         let installed = pdfcraft_fonts::faces::face_for(&m.base_font, m.bold, m.italic)
-            .filter(|f| f.source == pdfcraft_fonts::faces::Source::Installed)
+            .filter(|f| f.source == pdfcraft_fonts::faces::Source::Installed || f.is_metric_compatible())
             .and_then(|f| f.kerning());
         if let Some(k) = installed {
             let one = |m: &Metrics, code: u32| {

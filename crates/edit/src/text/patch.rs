@@ -462,17 +462,27 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     // Extra adjustment between the new glyphs of an operator, to make a word fit before text placed
     // after it (another attempt, once per operator).
     let mut squeeze: HashMap<usize, f64> = HashMap::new();
+    // A word made of the glyphs of the word it replaces (retyped, rearranged) takes the room that word
+    // took: its advances are the same, and what the page shows of its spacing (rounded positions)
+    // can't tell the new pairs apart. The extra adjustment per pair, per new word (by its place in
+    // `seq`), found in a second attempt.
+    let mut same_room: HashMap<usize, f64> = HashMap::new();
+    let mut evened = false;
     for _ in 0..8 {
         let mut encoded: Vec<Unit> = Vec::with_capacity(seq.len());
         // New glyph pairs per operator (what a squeeze is spread over).
         let mut new_pairs: HashMap<usize, usize> = HashMap::new();
-        for u in &seq {
+        // Per new word: its place in `seq`, its region, its glyph codes, its units' range in
+        // `encoded`, and whether the font's kerning set it.
+        let mut words: Vec<(usize, usize, Vec<Vec<u8>>, Range<usize>, bool)> = Vec::new();
+        for (si, u) in seq.iter().enumerate() {
             if !matches!(u.kind, Kind::New) {
                 encoded.push(u.clone());
                 continue;
             }
             let run = Run { shown: by_op.get(&u.op).ok_or("a run without its state")? };
             let (_, m) = run.shown.state.font.as_ref().ok_or("a run without a font")?;
+            let begin = encoded.len();
             let mut push = |kind: Kind, text: String, adv: f64| {
                 let mut n = Unit::new(u.op, kind, text, adv);
                 n.region = u.region;
@@ -497,7 +507,8 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
             let key = spacing::font_size(run.shown);
             let kern = cx.kerning.get(&run.shown.font);
             let kern_tracking = kern.and_then(|k| cx.spacing.follows_kerning(&key, &|a, b| k(a, b)));
-            let extra = squeeze.get(&u.op).copied().unwrap_or(0.0);
+            let extra = squeeze.get(&u.op).copied().unwrap_or(0.0) + same_room.get(&si).copied().unwrap_or(0.0);
+            let mut glyphs: Vec<Vec<u8>> = Vec::new();
             // One unit per code, so advances add up per run.
             let mut at = 0usize;
             let mut prev: Option<u32> = None;
@@ -513,7 +524,48 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
                     }
                 }
                 prev = Some(code);
+                glyphs.push(g.clone());
                 push(Kind::Glyph(g.clone()), String::new(), run.advance(&g));
+            }
+            if let Some(r) = u.region {
+                words.push((si, r, glyphs, begin..encoded.len(), kern_tracking.is_some()));
+            }
+        }
+        if !evened {
+            evened = true;
+            for (si, r, glyphs, range, kerned) in &words {
+                // One word replacing one word of the same font, with the same glyphs.
+                if *kerned || words.iter().filter(|w| w.1 == *r).count() != 1 {
+                    continue;
+                }
+                let gone: Vec<&Unit> = units.iter().filter(|x| x.src.and_then(|s| deleted_region.get(&s)) == Some(r)).collect();
+                let gone_glyphs: Vec<&Unit> = gone.iter().copied().filter(|x| matches!(x.kind, Kind::Glyph(_))).collect();
+                let host = seq.get(*si).map(|u| u.op);
+                let (Some(first), Some(last), Some(host)) = (gone_glyphs.first(), gone_glyphs.last(), host) else { continue };
+                if gone.iter().any(|x| by_op.get(&x.op).map(|s| &s.font) != by_op.get(&host).map(|s| &s.font)) || gone.iter().any(|x| x.is_space()) {
+                    continue;
+                }
+                let mut a: Vec<&[u8]> =
+                    gone_glyphs.iter().filter_map(|x| if let Kind::Glyph(b) = &x.kind { Some(b.as_slice()) } else { None }).collect();
+                let mut b: Vec<&[u8]> = glyphs.iter().map(Vec::as_slice).collect();
+                a.sort_unstable();
+                b.sort_unstable();
+                let pairs = glyphs.len().saturating_sub(1);
+                if a != b || pairs == 0 {
+                    continue;
+                }
+                let Some(s) = by_op.get(&host) else { continue };
+                let kx_last = by_op.get(&last.op).map_or(s.frame.kx, |l| l.frame.kx);
+                let old_width = last.x + last.adv * kx_last - first.x;
+                let new_width: f64 = encoded.get(range.clone()).unwrap_or_default().iter().map(|x| x.adv).sum::<f64>() * s.frame.kx;
+                let Some(n) = (Run { shown: s }).number_for(old_width - new_width) else { continue };
+                let per_pair = -n / pairs as f64;
+                if per_pair.abs() >= 0.05 && per_pair.abs() <= 50.0 {
+                    same_room.insert(*si, -per_pair);
+                }
+            }
+            if !same_room.is_empty() {
+                continue;
             }
         }
         // A word replacing glyphs at the start of an operator placed after the one its new text went

@@ -140,11 +140,9 @@ fn a_word_drawn_in_two_placed_pieces_is_retyped_in_place() {
     // Patched (the text object is still there with its two pieces), and what follows the word
     // stays about where it was.
     let c = content(&doc);
-    assert!(c.contains("(yhpargopyT) Tj") && c.contains("( is the art) Tj"), "{c}");
-    // The line grows by the kerning "Ty" had (Helvetica's T is 611/1000 em: it reached 9.776 - 8.6
-    // over the y), no more.
-    let grown = after[0].rect[2] - before[0].rect[2];
-    assert!((grown - 1.176).abs() < 0.01, "{:?} -> {:?} {c}", before[0].rect, after[0].rect);
+    assert!(c.contains("(T)] TJ") && c.contains("( is the art) Tj"), "{c}");
+    // The same glyphs take the room the word took: the line keeps its length.
+    assert!((after[0].rect[2] - before[0].rect[2]).abs() < 0.01, "{:?} -> {:?} {c}", before[0].rect, after[0].rect);
 }
 
 #[test]
@@ -202,4 +200,42 @@ fn a_font_set_by_a_graphics_state_is_the_line_s_font() {
     rewrite_block(&mut rewritten, 0, 0, Some("I should be courier! Yes."), &BlockStyle { width: Some(500.0), ..Default::default() }).unwrap();
     let after = text_lines(&reopen(&rewritten), 0).unwrap();
     assert!(after.iter().all(|l| l.base_font == "Courier"), "{after:?}");
+}
+
+#[test]
+fn a_new_pair_takes_the_embedded_font_s_kerning_when_the_page_kerns_with_it() {
+    use pdfcraft_cos::{Dict, ObjRef, Object, Stream};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Inter-Regular.ttf");
+    let face = pdfcraft_fonts::faces::Face::from_file(std::path::Path::new(path), "Inter", pdfcraft_fonts::faces::Source::LookAlike).unwrap();
+    let kern = face.kerning().expect("Inter kerns");
+    let n = |a: char, b: char| -kern.chars(a, b) * 1000.0;
+    assert!(n('A', 'V') > 5.0 && n('T', 'o') > 5.0 && n('V', 'A') > 5.0);
+    // The page kerns "AV" and "To" as the font does; "old" is retyped as "VAT".
+    let stream = format!("BT /F1 20 Tf 72 700 Td [(A) {} (V)] TJ ( ) Tj [(T) {} (o)] TJ ( old) Tj ET", n('A', 'V'), n('T', 'o'));
+    let mut doc = page_with(&stream, "<< /Font << /F1 5 0 R >> >>", &["<< >>".into()]);
+    let program = doc.add(Object::Stream(Stream::flate(Dict::new(), &std::fs::read(path).unwrap())));
+    let mut descriptor = Dict::new();
+    descriptor.set(b"Type".to_vec(), Object::name("FontDescriptor"));
+    descriptor.set(b"FontName".to_vec(), Object::name("Inter"));
+    descriptor.set(b"Flags".to_vec(), Object::Int(32));
+    descriptor.set(b"FontFile2".to_vec(), Object::Ref(program));
+    let mut font = Dict::new();
+    for (k, v) in [("Type", "Font"), ("Subtype", "TrueType"), ("BaseFont", "Inter"), ("Encoding", "WinAnsiEncoding")] {
+        font.set(k.as_bytes().to_vec(), Object::name(v));
+    }
+    font.set(b"FirstChar".to_vec(), Object::Int(32));
+    font.set(b"LastChar".to_vec(), Object::Int(126));
+    let widths = (32u8..=126).map(|c| Object::Real((face.advance(char::from(c)).unwrap_or(0.5) * 1000.0).round())).collect();
+    font.set(b"Widths".to_vec(), Object::Array(widths));
+    font.set(b"FontDescriptor".to_vec(), Object::Dict(descriptor));
+    doc.set(ObjRef::new(5, 0), Object::Dict(font));
+    replace_line(&mut doc, 0, 0, "AV To VAT").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "AV To VAT");
+    // The new "VA" pair is set with the font's kerning (the page follows it: no extra tracking).
+    let ops = pdfcraft_content::parse(content(&doc).as_bytes()).ops;
+    let tj = ops.iter().rev().find(|o| o.is("TJ")).and_then(|o| o.operands.first()).and_then(Object::as_array).cloned().unwrap();
+    let at = tj.iter().position(|o| o.as_string().is_some_and(|s| s.bytes.ends_with(b"V"))).unwrap();
+    let between = tj.get(at + 1).and_then(Object::as_f64).unwrap();
+    assert!((between - n('V', 'A')).abs() < 1.0, "{tj:?}");
 }
