@@ -6707,11 +6707,11 @@ title = "Correct recognized text (low-confidence suspects)"
 area = "I"
 tier = "P2"
 milestone = "M10"
-status = "partial"
-commands = ["ocr.recognize"]
-tools = ["ocr_recognize", "ocr_suspects"]
-evidence = ["crates/ocr/src/lib.rs::detects_the_script_and_reports_confidence", "crates/automation/tests/automation.rs::ocr_tools_make_a_scan_searchable", "crates/engine/src/tests.rs::recognised_word_confidences_survive_saving_and_reopening", "crates/edit/src/recognized.rs::reads_back_the_confidence_of_each_recognised_word"]
-notes = "Every word carries a confidence, kept in the text layer (marked content /Span << /PCConf c >> around each word), so a saved and reopened document still knows its suspects; ocr_recognize reports each page's mean confidence and how many words fall below 0.8, ocr_suspects lists them (text, box, confidence, worst first). Words edited since count as checked. Missing: a UI to review and correct them."
+status = "shipped"
+commands = ["ocr.correct", "ocr.recognize"]
+tools = ["ocr_recognize", "ocr_suspects", "ocr_accept", "ocr_correct"]
+evidence = ["crates/edit/src/recognized_accept.rs::correcting_a_word_rewrites_only_the_invisible_text", "crates/edit/src/recognized_accept.rs::accepting_a_word_makes_it_sure_and_changes_nothing_else", "crates/engine/src/review_tests.rs::accepting_and_correcting_words_are_single_undoable_steps", "crates/engine/src/review_tests.rs::correcting_a_scanned_word_can_leave_the_picture_alone_or_repaint_it", "crates/automation/tests/automation.rs::ocr_accept_and_correct_review_the_suspects", "crates/ui-egui/tests/ocr_review.rs::the_window_lists_suspects_and_accepting_and_correcting_move_on", "crates/ui-egui/tests/ocr_review.rs::show_suspects_underlines_the_doubtful_words_in_edit_mode"]
+notes = "Every word carries a confidence kept in the text layer (/Span << /PCConf c >> around each word), so a saved and reopened document still knows its suspects. Edit ▸ Correct recognized text… (and Scan & OCR ▸ Correct recognized text) opens a window listing the suspects of the whole document worst first under a confidence slider (default 80%); selecting one scrolls and zooms the page to it and shows the scan next to a field filled with the recognised text. Accept keeps the word (confidence 1), Correct writes the typed text into the invisible layer in the word's place without touching the picture (optionally also repainting the scan as Edit text does), Accept all takes everything listed; Enter accepts or corrects, Tab / Shift+Tab move on; one undo step each. Edit mode's Show suspects underlines the doubtful words on the page. Tools: ocr_suspects (with each word's index), ocr_accept, ocr_correct. Missing: a word drawn in pieces by several invisible fonts (pages with more than 255 distinct non-Latin characters) is listed and corrected per piece; no 'not a word' removal; the scan crop is rendered synchronously."
 
 [[feature]]
 id = "ocr.adaptive-compression"

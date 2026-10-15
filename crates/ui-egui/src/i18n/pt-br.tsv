@@ -2392,6 +2392,24 @@ animation effects	Off	Desativados
 	The objects are already in place.	Os objetos já estão no lugar.
 	Text cannot be deleted with the selection; select only shapes and images.	O texto não pode ser excluído com esta seleção; selecione apenas formas e imagens.
 	Select an object to delete.	Selecione um objeto para excluir.
+	Correct recognized text…	Corrigir texto reconhecido…
+	Accept recognized text	Aceitar texto reconhecido
+	Confidence below {pct}%	Confiança abaixo de {pct}%
+	Suspects: {n}	Palavras duvidosas: {n}
+	Checking page {done} of {total}…	Verificando a página {done} de {total}…
+	No suspects below this confidence	Nenhuma palavra duvidosa abaixo desta confiança
+	Recognized with {pct}% confidence	Reconhecida com {pct}% de confiança
+	Correct text	Texto corrigido
+	Accept	Aceitar
+	Correct	Corrigir
+	Accept all	Aceitar todas
+	Also repaint the scan	Repintar também a digitalização
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Desenha a palavra corrigida também na digitalização. Deixe desativado quando a imagem já mostrar a palavra certa.
+	Previous suspect	Palavra duvidosa anterior
+	Next suspect	Próxima palavra duvidosa
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter aceita ou corrige a palavra. Tab vai para a próxima palavra duvidosa.
+	Show suspects	Mostrar palavras duvidosas
+	Underline recognized words that text recognition was unsure of	Sublinhar as palavras reconhecidas das quais o reconhecimento de texto não tinha certeza
 
 # Edit text ▸ Find and replace
 	Find and replace	Localizar e substituir

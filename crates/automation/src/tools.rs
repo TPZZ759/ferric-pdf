@@ -1084,6 +1084,30 @@ pub fn tools() -> Vec<ToolDef> {
                 }),
                 &["doc", "page"],
             )),
+        t("ocr_accept", "Accept OCR suspects", "Scan & OCR ▸ Correct recognized text ▸ Accept: count recognised words as right, as they are (their confidence becomes 1, so ocr_suspects no longer lists them); nothing else on the page changes. Name the words by indexes (the `index` of ocr_suspects entries) or accept every word read with less confidence than below. One undo step.")
+            .cmd("ocr.correct")
+            .with(schema(
+                json!({
+                    "doc": doc(),
+                    "page": { "type": "integer", "minimum": 1 },
+                    "indexes": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "description": "The `index` of the ocr_suspects entries to accept." },
+                    "below": { "type": "number", "minimum": 0, "maximum": 1, "description": "Instead of indexes: accept every word read with less confidence than this." },
+                }),
+                &["doc", "page"],
+            )),
+        t("ocr_correct", "Correct an OCR suspect", "Scan & OCR ▸ Correct recognized text ▸ Correct: the recognised word with index (from ocr_suspects) is really text. By default only the invisible recognised text changes, in the word's place and box: the picture already shows the right word and recognition misread it, so search and copy now find the corrected word. With repaint true the word is edited as text_edit edits it, which also paints the new letters into a scan. The word counts as right afterwards (confidence 1). was, when given, is the text ocr_suspects showed: the edit is refused if the word is something else now. One undo step.")
+            .cmd("ocr.correct")
+            .with(schema(
+                json!({
+                    "doc": doc(),
+                    "page": { "type": "integer", "minimum": 1 },
+                    "index": { "type": "integer", "minimum": 1, "description": "The `index` of an ocr_suspects entry." },
+                    "text": { "type": "string", "description": "The word's right text (one line, up to 200 characters)." },
+                    "was": { "type": "string", "description": "The word's text as ocr_suspects listed it, to refuse the edit if it changed." },
+                    "repaint": { "type": "boolean", "description": "Also paint the corrected word into the scan, as text_edit does (default false)." },
+                }),
+                &["doc", "page", "index", "text"],
+            )),
         t("ocr_status", "OCR status", "Whether text recognition is available (its models are installed: release packages include them; a source build fetches them with `cargo xtask models`; PDFCRAFT_MODELS overrides), where it looks for them, whether the larger models of the accurate setting are installed, and the languages it reads (\"auto\" detects the script), each with whether its recognition model is installed.")
             .ro()
             .cmd("ocr.recognize")

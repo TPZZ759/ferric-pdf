@@ -1,12 +1,12 @@
 //! Accessibility tools: the full check, the accessibility report, and the automatic fixes.
 
-use pdfcraft_engine::DocId;
 use pdfcraft_engine::a11y::{Category, Options, Report, Rule, Status};
+use pdfcraft_engine::{DocId, Edit};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-use crate::{Args, Automation, Result, ToolError, child, failed, unused, write_atomic};
+use crate::{Args, Automation, Result, ToolError, child, failed, summary, unused, write_atomic};
 
 fn status_id(s: Status) -> &'static str {
     match s {
@@ -576,6 +576,7 @@ impl Automation {
             .map(|w| {
                 let (u, v) = (info.user_to_view(w.rect[0] as f32, w.rect[1] as f32), info.user_to_view(w.rect[2] as f32, w.rect[3] as f32));
                 json!({
+                    "index": w.index + 1,
                     "text": w.text,
                     "rect": [r(u[0].min(v[0])), r(u[1].min(v[1])), r(u[0].max(v[0])), r(u[1].max(v[1]))],
                     "confidence": (f64::from(w.confidence) * 1000.0).round() / 1000.0,
@@ -583,6 +584,52 @@ impl Automation {
             })
             .collect();
         Ok(json!({ "page": page + 1, "below": below, "count": words.len(), "suspects": words }))
+    }
+
+    /// A 1-based recognised word number from `index` (an `ocr_suspects` entry's) → 0-based, checked
+    /// against the page's recognised words.
+    fn ocr_word(&self, a: &Args, page: usize, index: i64) -> Result<usize> {
+        let count = self.doc(a)?.ocr_suspects(page, 1.5).map_err(failed)?.len();
+        if index < 1 || index as usize > count {
+            return Err(ToolError::InvalidArgs(format!(
+                "index {index} is out of range: page {} has {count} recognised words (see ocr_suspects)",
+                page + 1
+            )));
+        }
+        Ok(index as usize - 1)
+    }
+
+    pub(crate) fn ocr_accept(&mut self, a: &Args) -> Result<Value> {
+        let page = self.page(a)?;
+        let words = match (a.opt_ints("indexes")?, a.opt_num("below")?) {
+            (Some(_), Some(_)) => return Err(ToolError::InvalidArgs("give indexes or below, not both".into())),
+            (Some(list), None) => list.into_iter().map(|i| self.ocr_word(a, page, i)).collect::<Result<Vec<_>>>()?,
+            (None, Some(b)) if (0.0..=1.0).contains(&b) => {
+                self.doc(a)?.ocr_suspects(page, b as f32).map_err(failed)?.iter().map(|w| w.index).collect()
+            }
+            (None, Some(b)) => return Err(ToolError::InvalidArgs(format!("below must be between 0 and 1, not {b}"))),
+            (None, None) => return Err(ToolError::InvalidArgs("give indexes (from ocr_suspects) or below (a confidence threshold)".into())),
+        };
+        let accepted = words.len();
+        if words.is_empty() {
+            let mut out = summary(self.doc(a)?);
+            out["accepted"] = json!(0);
+            return Ok(out);
+        }
+        let mut out = self.apply(a, Edit::AcceptOcrWords { page, words })?;
+        out["accepted"] = json!(accepted);
+        Ok(out)
+    }
+
+    pub(crate) fn ocr_correct(&mut self, a: &Args) -> Result<Value> {
+        let page = self.page(a)?;
+        let index = self.ocr_word(a, page, a.int("index")?)?;
+        let text = a.str("text")?.to_owned();
+        let was = a.opt_str("was")?.map(str::to_owned);
+        let repaint = a.opt_bool("repaint")?.unwrap_or(false);
+        let mut out = self.apply(a, Edit::CorrectOcrWord { page, index, was, text: text.clone(), repaint })?;
+        out["corrected"] = json!({ "page": page + 1, "index": index + 1, "text": text, "repainted": repaint });
+        Ok(out)
     }
 
     pub(crate) fn ocr_status(&self) -> Result<Value> {

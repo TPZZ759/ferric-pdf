@@ -2400,6 +2400,24 @@ animation effects	Off	Вимкнено
 	The objects are already in place.	Об’єкти вже на своїх місцях.
 	Text cannot be deleted with the selection; select only shapes and images.	Текст не можна видалити з цим виділенням; виберіть лише фігури й зображення.
 	Select an object to delete.	Виберіть об’єкт для видалення.
+	Correct recognized text…	Виправити розпізнаний текст…
+	Accept recognized text	Прийняти розпізнаний текст
+	Confidence below {pct}%	Упевненість нижче {pct} %
+	Suspects: {n}	Сумнівних слів: {n}
+	Checking page {done} of {total}…	Перевірка сторінки {done} з {total}…
+	No suspects below this confidence	Немає сумнівних слів із такою упевненістю
+	Recognized with {pct}% confidence	Розпізнано з упевненістю {pct} %
+	Correct text	Виправлений текст
+	Accept	Прийняти
+	Correct	Виправити
+	Accept all	Прийняти все
+	Also repaint the scan	Також перемалювати скан
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Намалювати виправлене слово і в скані. Залиште вимкненим, якщо на зображенні вже правильне слово.
+	Previous suspect	Попереднє сумнівне слово
+	Next suspect	Наступне сумнівне слово
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter приймає або виправляє слово. Tab переходить до наступного сумнівного слова.
+	Show suspects	Показувати сумнівні слова
+	Underline recognized words that text recognition was unsure of	Підкреслювати розпізнані слова, у яких розпізнавання тексту було невпевнене
 
 # Edit text ▸ Find and replace
 	Find and replace	Знайти та замінити

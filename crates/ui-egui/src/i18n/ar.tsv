@@ -2399,6 +2399,24 @@ animation effects	Off	معطّلة
 	The objects are already in place.	الكائنات في مكانها بالفعل.
 	Text cannot be deleted with the selection; select only shapes and images.	لا يمكن حذف النص مع التحديد؛ حدّد الأشكال والصور فقط.
 	Select an object to delete.	حدّد كائنًا لحذفه.
+	Correct recognized text…	تصحيح النص المتعرَّف عليه…
+	Accept recognized text	قبول النص المتعرَّف عليه
+	Confidence below {pct}%	الثقة أقل من {pct}%
+	Suspects: {n}	كلمات مشكوك فيها: {n}
+	Checking page {done} of {total}…	جارٍ فحص الصفحة {done} من {total}…
+	No suspects below this confidence	لا توجد كلمات مشكوك فيها دون هذه الثقة
+	Recognized with {pct}% confidence	تم التعرف عليها بثقة {pct}%
+	Correct text	النص المصحَّح
+	Accept	قبول
+	Correct	تصحيح
+	Accept all	قبول الكل
+	Also repaint the scan	إعادة رسم الصورة الممسوحة أيضًا
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	يرسم الكلمة المصحَّحة داخل الصورة الممسوحة أيضًا. اتركه معطَّلًا إذا كانت الصورة تُظهر الكلمة الصحيحة بالفعل.
+	Previous suspect	الكلمة المشكوك فيها السابقة
+	Next suspect	الكلمة المشكوك فيها التالية
+	Enter accepts or corrects the word. Tab goes to the next suspect.	يقبل Enter الكلمة أو يصحّحها، وينتقل Tab إلى الكلمة المشكوك فيها التالية.
+	Show suspects	إظهار الكلمات المشكوك فيها
+	Underline recognized words that text recognition was unsure of	وضع خط تحت الكلمات المتعرَّف عليها التي لم يكن التعرف على النص متأكدًا منها
 
 # Edit text ▸ Find and replace
 	Find and replace	بحث واستبدال
