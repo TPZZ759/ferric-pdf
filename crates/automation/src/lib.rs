@@ -624,6 +624,7 @@ impl Automation {
                     char_spacing: a.opt_num("char_spacing")?,
                     scale: a.opt_num("scale")?,
                     width: a.opt_num("width")?,
+                    scan_ink: scan_ink(&a)?,
                     ..Default::default()
                 };
                 let (dx, dy) = (a.opt_num("dx")?, a.opt_num("dy")?);
@@ -665,17 +666,27 @@ impl Automation {
                     return Err(ToolError::InvalidArgs(format!("line {line} is out of range: page {} has {n} lines", page + 1)));
                 }
                 let text = a.str("text")?.to_owned();
-                let edit = match a.opt_int("word")? {
+                let scanned = self.doc(&a)?.text_lines(page).get(line as usize - 1).is_some_and(|l| l.scanned);
+                let ink = scan_ink(&a)?;
+                if ink.is_some() && !scanned {
+                    return Err(ToolError::InvalidArgs(format!("scan_ink applies to scanned text only, and line {line} is not over a scan")));
+                }
+                let word = match a.opt_int("word")? {
                     Some(word) => {
                         let words = self.doc(&a)?.text_lines(page).get(line as usize - 1).map_or(0, |l| l.text.split_whitespace().count());
                         if word < 1 || word as usize > words {
                             return Err(ToolError::InvalidArgs(format!("word {word} is out of range: line {line} has {words} words")));
                         }
-                        Edit::EditTextWord { page, line: line as usize - 1, word: word as usize - 1, text }
+                        Some(word as usize - 1)
                     }
-                    None => Edit::EditTextLine { page, line: line as usize - 1, text },
+                    None => None,
                 };
-                let scanned = self.doc(&a)?.text_lines(page).get(line as usize - 1).is_some_and(|l| l.scanned);
+                let line0 = line as usize - 1;
+                let edit = match (ink, word) {
+                    (Some(ink), word) => Edit::EditScanText { page, line: line0, word, text, ink },
+                    (None, Some(word)) => Edit::EditTextWord { page, line: line0, word, text },
+                    (None, None) => Edit::EditTextLine { page, line: line0, text },
+                };
                 let mut out = self.apply(&a, edit)?;
                 let after = self.doc(&a)?.text_lines(page);
                 if let Some(l) = after.get(line as usize - 1) {
@@ -1954,6 +1965,17 @@ fn foreign_share(path: &Path, root: &Path) -> bool {
 }
 
 // ---- JSON helpers ----------------------------------------------------------------------------
+
+/// The `scan_ink` argument of `text_edit`: how new letters on a scan are drawn.
+fn scan_ink(a: &Args) -> Result<Option<pdfcraft_engine::ScanInk>> {
+    Ok(match a.opt_str("scan_ink")? {
+        None => None,
+        Some("auto") => Some(pdfcraft_engine::ScanInk::Auto),
+        Some("raster") => Some(pdfcraft_engine::ScanInk::Raster),
+        Some("vector") => Some(pdfcraft_engine::ScanInk::Vector),
+        Some(other) => return Err(ToolError::InvalidArgs(format!("unknown scan_ink {other:?} (auto, raster, vector)"))),
+    })
+}
 
 fn parse_style_ranges(value: Option<&Value>) -> Result<Vec<pdfcraft_engine::RangeStyle>> {
     let Some(value) = value else { return Ok(Vec::new()) };

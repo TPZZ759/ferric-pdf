@@ -55,7 +55,7 @@ pub use pdfcraft_forms::{
 };
 
 pub use pdfcraft_a11y as a11y;
-pub use pdfcraft_edit::{BlockStyle, PageImage, RangeStyle, TextBlock, TextLine, WordBox, first_undrawable, word_boxes};
+pub use pdfcraft_edit::{BlockStyle, PageImage, RangeStyle, ScanInk, ScanLook, TextBlock, TextLine, WordBox, first_undrawable, word_boxes};
 pub use pdfcraft_measure as measure;
 pub use pdfcraft_xfa::Report as XfaLayout;
 
@@ -226,6 +226,7 @@ fn scope_of(edit: &Edit) -> Scope {
         | Edit::EditPageShape { .. }
         | Edit::EditTextLine { .. }
         | Edit::EditTextWord { .. }
+        | Edit::EditScanText { .. }
         | Edit::EditTextBlock { .. }
         | Edit::EditPageImage { .. }
         | Edit::AddText { .. }
@@ -1303,6 +1304,16 @@ pub enum Edit {
         word: usize,
         text: String,
     },
+    /// Edit text on a scan: replace scanned line `line` on `page` (or its word `word`, 0-based)
+    /// with `text`, the new letters drawn as `ink` says (into the scan's pixels, as outlines
+    /// over it, or automatically; see `pdfcraft_edit::ScanInk`).
+    EditScanText {
+        page: usize,
+        line: usize,
+        word: Option<usize>,
+        text: String,
+        ink: pdfcraft_edit::ScanInk,
+    },
     /// Edit a PDF ▸ an existing image on `page` (index from `Document::page_images`).
     EditPageImage {
         page: usize,
@@ -1760,7 +1771,7 @@ impl Edit {
             Edit::SetFieldScript { name, .. } => Label::with("Edit script of {name}", name.as_str()),
             Edit::SetDocumentScript { script: None, .. } => Label::of("Delete document JavaScript"),
             Edit::SetDocumentScript { .. } => Label::of("Edit document JavaScript"),
-            Edit::EditTextLine { .. } | Edit::EditTextWord { .. } | Edit::EditTextBlock { .. } => Label::of("Edit text"),
+            Edit::EditTextLine { .. } | Edit::EditTextWord { .. } | Edit::EditScanText { .. } | Edit::EditTextBlock { .. } => Label::of("Edit text"),
             Edit::RegisterTextFont { .. } => Label::of("Load document font"),
             Edit::MoveObjects { objects, .. } => plural("Move object", "Move objects", objects.len()),
             Edit::MoveObjectsEach { distribute: true, .. } => Label::of("Distribute objects"),
@@ -1963,6 +1974,7 @@ fn check_permission(edit: &Edit, p: &pdfcraft_cos::Permissions) -> Result<(), Ed
         | Edit::ConvertPdfA { .. }
         | Edit::EditTextLine { .. }
         | Edit::EditTextWord { .. }
+        | Edit::EditScanText { .. }
         | Edit::EditTextBlock { .. }
         | Edit::RegisterTextFont { .. }
         | Edit::EditPageImage { .. }
@@ -2243,6 +2255,10 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
         }
         Edit::EditTextWord { page, line, word, text } => {
             pdfcraft_edit::replace_word(doc, *page, *line, *word, text)?;
+        }
+        Edit::EditScanText { page, line, word, text, ink } => {
+            let style = pdfcraft_edit::BlockStyle { scan_ink: Some(*ink), ..Default::default() };
+            pdfcraft_edit::edit_scanned(doc, *page, *line, *word, text, &style)?;
         }
         Edit::SetFieldScript { name, event, script } => {
             pdfcraft_forms::set_field_script(doc, name, event, script.as_deref())?;

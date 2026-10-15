@@ -408,6 +408,50 @@ fn scan_edit_timing_a4_300_dpi() {
     assert!(read.contains("orange") && read.contains("vex"), "{read}");
 }
 
+/// The scan ink mode chosen per edit: outlines over the scan (with the look they were drawn in
+/// stored beside them) or letters drawn into its pixels; undoable like any edit.
+#[test]
+fn scan_edit_ink_mode_is_chosen_per_edit() {
+    let Some(_ocr) = ocr_engine() else { return };
+    let dpi = 200.0;
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let text = text_pdf(&s, PARAGRAPH, (432.0, 230.0));
+    let (w, h, rgba) = render(&text, 0, dpi);
+    let id = scanned(&mut s, "scan.png", png_grey(w, h, &grey(&rgba)), dpi);
+    let contents = |s: &Session| {
+        let doc = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+        let page = pdfcraft_model::pages(&doc).into_iter().next().unwrap();
+        let list = match page.dict.get(b"Contents").map(|c| doc.resolve(c)) {
+            Some(o) => match &*o {
+                pdfcraft_cos::Object::Array(a) => a.clone(),
+                other => vec![other.clone()],
+            },
+            None => Vec::new(),
+        };
+        list.iter()
+            .filter_map(|o| match &*doc.resolve(o) {
+                pdfcraft_cos::Object::Stream(st) => st.decoded().ok().map(|b| String::from_utf8_lossy(&b).into_owned()),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    let (li, line) = line_with(&s, id, "liquor");
+    let wi = line.text.split_whitespace().position(|w| w.to_lowercase().contains("liquor")).unwrap();
+    s.apply(id, Edit::EditScanText { page: 0, line: li, word: Some(wi), text: "orange".into(), ink: ScanInk::Vector }).unwrap();
+    let vector = contents(&s);
+    assert!(vector.contains("/PCScanInk") && vector.contains("/PCLook"), "outlines with their look");
+    assert!(page_texts(&s, id)[0].contains("orange"));
+    s.undo(id).unwrap();
+    let (li, _) = line_with(&s, id, "liquor");
+    s.apply(id, Edit::EditScanText { page: 0, line: li, word: Some(wi), text: "orange".into(), ink: ScanInk::Raster }).unwrap();
+    assert!(!contents(&s).contains("/PCScanInk"), "drawn into the scan, no outlines");
+    assert!(page_texts(&s, id)[0].contains("orange"));
+    let (li, _) = line_with(&s, id, "orange");
+    s.apply(id, Edit::EditScanText { page: 0, line: li, word: None, text: "A whole new line".into(), ink: ScanInk::Auto }).unwrap();
+    assert!(page_texts(&s, id)[0].contains("A whole new line"));
+    assert!(s.apply(id, Edit::EditScanText { page: 0, line: 999, word: None, text: "x".into(), ink: ScanInk::Auto }).is_err());
+}
+
 /// One truth line of a corpus scan: its box (user space), source font, bold and italic.
 struct TruthLine {
     rect: [f64; 4],
