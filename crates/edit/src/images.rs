@@ -38,6 +38,11 @@ pub struct PageImage {
 }
 
 impl PageImage {
+    /// The content stream and the operator in it that draw this image (for rewriting it).
+    pub(crate) fn location(&self) -> (usize, usize) {
+        (self.stream, self.op)
+    }
+
     /// Whether a user-space point belongs to the placed artwork and every active clip.
     pub fn contains(&self, point: [f64; 2]) -> bool {
         if !point.iter().all(|v| v.is_finite()) {
@@ -374,6 +379,12 @@ pub enum ImageChange {
     Transform([f64; 6]),
     /// Draw this image XObject instead, in the same place.
     Replace(ObjRef),
+    /// Hide everything outside this user-space box with a clipping path (non-destructive: the
+    /// pixels stay in the file, and a later crop can only trim further).
+    Crop([f64; 4]),
+    /// Draw this image XObject, which holds a part of the original, where that part was: the matrix
+    /// maps its unit square to the part's place in the original's unit square.
+    ReplaceCropped(ObjRef, [f64; 6]),
     Delete,
 }
 
@@ -396,6 +407,15 @@ pub fn turn_about_centre(rect: [f64; 4], quarters: i32, flip_h: bool, flip_v: bo
     let (fx, fy) = (if flip_h { -1.0 } else { 1.0 }, if flip_v { -1.0 } else { 1.0 });
     let (a, b, c, d) = (a * fx, b * fy, c * fx, d * fy);
     // Translate the centre to the origin, turn, translate back.
+    [a, b, c, d, cx - a * cx - c * cy, cy - b * cx - d * cy]
+}
+
+/// Turn the image `degrees` clockwise about the centre of `rect` (any angle).
+pub fn rotate_about_centre(rect: [f64; 4], degrees: f64) -> [f64; 6] {
+    let (cx, cy) = ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
+    let radians = if degrees.is_finite() { degrees.rem_euclid(360.0).to_radians() } else { 0.0 };
+    let (sin, cos) = radians.sin_cos();
+    let (a, b, c, d) = (cos, -sin, sin, cos);
     [a, b, c, d, cx - a * cx - c * cy, cy - b * cx - d * cy]
 }
 
@@ -444,7 +464,7 @@ pub fn change_image(doc: &mut Document, page: usize, index: usize, change: &Imag
         ImageChange::Transform(t) => {
             return transform_image(doc, &p, &all, &img, *t);
         }
-        ImageChange::Replace(r) => {
+        ImageChange::Replace(r) | ImageChange::ReplaceCropped(r, _) => {
             if img.is_form {
                 return Err(EditError::Invalid(
                     "grouped Form artwork can be moved, resized, rotated, flipped or deleted; replacing it with a bitmap is not supported".into(),
@@ -456,7 +476,38 @@ pub fn change_image(doc: &mut Document, page: usize, index: usize, change: &Imag
             xo.set(name.clone().into_bytes(), Object::Ref(*r));
             res.set(b"XObject".to_vec(), Object::Dict(xo));
             resources = Some(res);
-            vec![Op::new("Do", vec![Object::name(&name)])]
+            let draw = Op::new("Do", vec![Object::name(&name)]);
+            match change {
+                ImageChange::ReplaceCropped(_, sub) => {
+                    if !sub.iter().all(|v| v.is_finite() && v.abs() <= 1e12) {
+                        return Err(EditError::Invalid("the crop is out of range".into()));
+                    }
+                    vec![Op::new("q", vec![]), Op::new("cm", sub.map(Object::Real).to_vec()), draw, Op::new("Q", vec![])]
+                }
+                _ => vec![draw],
+            }
+        }
+        ImageChange::Crop(rect) => {
+            if !rect.iter().all(|v| v.is_finite() && v.abs() <= 1e12) || rect[2] <= rect[0] || rect[3] <= rect[1] {
+                return Err(EditError::Invalid("the crop box must be a non-empty rectangle".into()));
+            }
+            if intersection(*rect, img.rect).is_none() {
+                return Err(EditError::Invalid("the crop box does not overlap the image".into()));
+            }
+            let inverse = Matrix(img.draw_matrix).invert().ok_or_else(|| EditError::Invalid("the image has no area".into()))?;
+            let at = |x: f64, y: f64| {
+                let (x, y) = inverse.apply(x, y);
+                [Object::Real(x), Object::Real(y)]
+            };
+            let mut out = vec![Op::new("q", vec![])];
+            out.push(Op::new("m", at(rect[0], rect[1]).to_vec()));
+            out.push(Op::new("l", at(rect[2], rect[1]).to_vec()));
+            out.push(Op::new("l", at(rect[2], rect[3]).to_vec()));
+            out.push(Op::new("l", at(rect[0], rect[3]).to_vec()));
+            out.extend([Op::new("h", vec![]), Op::new("W", vec![]), Op::new("n", vec![])]);
+            out.extend(ops.get(img.op).cloned());
+            out.push(Op::new("Q", vec![]));
+            out
         }
     };
     ops.splice(img.op..=img.op, replacement);
@@ -628,14 +679,20 @@ fn transform_image(
 /// Plan all transforms before changing a stream; indexes refer to the original inventory.
 /// Splice only the chosen Do operators and preserve all other bytes and stream dictionaries.
 pub(crate) fn translate_images(doc: &mut Document, page: usize, indexes: &[usize], offset: [f64; 2]) -> Result<(), EditError> {
-    if indexes.is_empty() {
+    let moves: Vec<_> = indexes.iter().map(|i| (*i, offset)).collect();
+    translate_images_each(doc, page, &moves)
+}
+
+/// [`translate_images`] with an offset of its own for each image (align and distribute).
+pub(crate) fn translate_images_each(doc: &mut Document, page: usize, moves: &[(usize, [f64; 2])]) -> Result<(), EditError> {
+    if moves.is_empty() {
         return Ok(());
     }
     let images = page_images(doc, page)?;
     let p = page_of(doc, page)?;
     let all = streams(doc, &p.dict);
     let mut plans = std::collections::BTreeMap::new();
-    for index in indexes {
+    for (index, offset) in moves.iter().map(|(i, o)| (i, *o)) {
         let image = images.get(*index).ok_or_else(|| EditError::Invalid("a selected image no longer exists".into()))?;
         let placement = Matrix(image.draw_matrix);
         let inverse = placement.invert().ok_or_else(|| EditError::Invalid("a selected image has no area".into()))?;
@@ -644,7 +701,9 @@ pub(crate) fn translate_images(doc: &mut Document, page: usize, indexes: &[usize
         if !movement.0.iter().all(|v| v.is_finite() && v.abs() <= 1e12) {
             return Err(EditError::Invalid("the image move is too large".into()));
         }
-        plans.insert((image.stream, image.op), (movement, placement, offset));
+        if plans.insert((image.stream, image.op), (movement, placement, offset)).is_some() {
+            return Err(EditError::Invalid("an image was selected more than once".into()));
+        }
     }
     let mut data = Vec::with_capacity(all.len());
     let mut inside_text = false;

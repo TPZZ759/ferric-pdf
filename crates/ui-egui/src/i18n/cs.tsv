@@ -2427,3 +2427,28 @@ animation effects	Off	Vypnuto
 	This page is a scan. Recognize its text to edit it.	Tato stránka je sken. Rozpoznejte její text, abyste ho mohli upravit.
 	Not now	Teď ne
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Slovo nebo řádek skenu si ponechává písmo skenu. Odstavec naformátujete jedním kliknutím na něj.
+	Object	Objekt
+	Fill color	Barva výplně
+	Line width	Tloušťka čáry
+	Rotate by (degrees)	Otočit o (stupně)
+	Arrange	Uspořádat
+	Middle	Na střed (svisle)
+	Distribute horizontally	Rozmístit vodorovně
+	Distribute vertically	Rozmístit svisle
+	Crop image	Oříznout obrázek
+	Crop	Oříznout
+	Crop and discard hidden pixels	Oříznout a zahodit skryté pixely
+	Align objects	Zarovnat objekty
+	Distribute objects	Rozmístit objekty
+	Bring to front	Přenést do popředí
+	Bring forward	Posunout vpřed
+	Send backward	Posunout zpět
+	Send to back	Přenést do pozadí
+	Delete objects	Odstranit objekty
+	Delete shape	Odstranit tvar
+	Transform shape	Transformovat tvar
+	Change shape style	Změnit styl tvaru
+	Hides the rest. The pixels stay in the file.	Skryje zbytek. Pixely zůstanou v souboru.
+	The objects are already in place.	Objekty už jsou na svém místě.
+	Text cannot be deleted with the selection; select only shapes and images.	Text nelze s tímto výběrem odstranit; vyberte jen tvary a obrázky.
+	Select an object to delete.	Vyberte objekt, který chcete odstranit.

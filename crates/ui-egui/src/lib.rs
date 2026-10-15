@@ -62,6 +62,7 @@ pub mod marks {
 }
 mod content_ui;
 mod link_ui;
+mod object_panel;
 mod object_ui;
 pub use create_ui::Clip;
 pub use link_ui::LinkDraft;

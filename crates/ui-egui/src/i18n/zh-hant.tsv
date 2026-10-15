@@ -2227,3 +2227,28 @@ animation effects	Off	關
 	This page is a scan. Recognize its text to edit it.	此頁面是掃描檔。辨識其中的文字即可編輯。
 	Not now	稍後再說
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	掃描檔中的字詞或行會保留掃描檔的字形。按一下其段落即可設定格式。
+	Object	物件
+	Fill color	填滿色彩
+	Line width	線寬
+	Rotate by (degrees)	旋轉角度（度）
+	Arrange	排列
+	Middle	垂直置中
+	Distribute horizontally	水平分散
+	Distribute vertically	垂直分散
+	Crop image	裁切影像
+	Crop	裁切
+	Crop and discard hidden pixels	裁切並捨棄隱藏的像素
+	Align objects	對齊物件
+	Distribute objects	分散物件
+	Bring to front	移至最上層
+	Bring forward	上移一層
+	Send backward	下移一層
+	Send to back	移至最下層
+	Delete objects	刪除物件
+	Delete shape	刪除圖形
+	Transform shape	變形圖形
+	Change shape style	變更圖形樣式
+	Hides the rest. The pixels stay in the file.	隱藏其餘部分。像素仍保留在檔案中。
+	The objects are already in place.	物件已在原位。
+	Text cannot be deleted with the selection; select only shapes and images.	無法透過此選取刪除文字；請只選取圖形和影像。
+	Select an object to delete.	請選取要刪除的物件。

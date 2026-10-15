@@ -2266,3 +2266,28 @@ animation effects	Off	ఆఫ్
 	This page is a scan. Recognize its text to edit it.	ఈ పేజీ ఒక స్కాన్. దీన్ని సవరించడానికి దీని టెక్స్ట్‌ను గుర్తించండి.
 	Not now	ఇప్పుడు కాదు
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	స్కాన్‌లోని పదం లేదా పంక్తి స్కాన్ అక్షరాలనే ఉంచుకుంటుంది. ఫార్మాట్ చేయడానికి దాని పేరాపై ఒకసారి క్లిక్ చేయండి.
+	Object	వస్తువు
+	Fill color	నింపు రంగు
+	Line width	గీత మందం
+	Rotate by (degrees)	తిప్పు కోణం (డిగ్రీలు)
+	Arrange	అమర్చు
+	Middle	మధ్య
+	Distribute horizontally	అడ్డంగా పంపిణీ చేయి
+	Distribute vertically	నిలువుగా పంపిణీ చేయి
+	Crop image	చిత్రాన్ని కత్తిరించు
+	Crop	కత్తిరించు
+	Crop and discard hidden pixels	కత్తిరించి దాచిన పిక్సెల్‌లను విస్మరించు
+	Align objects	వస్తువులను సర్దుబాటు చేయి
+	Distribute objects	వస్తువులను పంపిణీ చేయి
+	Bring to front	ముందుకు తెచ్చు
+	Bring forward	ఒక అడుగు ముందుకు
+	Send backward	ఒక అడుగు వెనుకకు
+	Send to back	వెనుకకు పంపు
+	Delete objects	వస్తువులను తొలగించు
+	Delete shape	ఆకారాన్ని తొలగించు
+	Transform shape	ఆకారాన్ని మార్చు
+	Change shape style	ఆకార శైలిని మార్చు
+	Hides the rest. The pixels stay in the file.	మిగతా భాగాన్ని దాస్తుంది. పిక్సెల్‌లు ఫైల్‌లోనే ఉంటాయి.
+	The objects are already in place.	వస్తువులు ఇప్పటికే సరైన స్థానంలో ఉన్నాయి.
+	Text cannot be deleted with the selection; select only shapes and images.	ఈ ఎంపికతో వచనాన్ని తొలగించలేరు; ఆకారాలు మరియు చిత్రాలను మాత్రమే ఎంచుకోండి.
+	Select an object to delete.	తొలగించడానికి ఒక వస్తువును ఎంచుకోండి.

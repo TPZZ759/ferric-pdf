@@ -2316,3 +2316,28 @@ animation effects	Off	Изключени
 	This page is a scan. Recognize its text to edit it.	Тази страница е сканирана. Разпознайте текста на страницата, за да го редактирате.
 	Not now	Не сега
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Дума или ред от сканиране запазва буквите на сканирането. Щракнете веднъж върху абзаца, за да го форматирате.
+	Object	Обект
+	Fill color	Цвят на запълване
+	Line width	Дебелина на линията
+	Rotate by (degrees)	Завъртане на (градуси)
+	Arrange	Подреждане
+	Middle	Среда
+	Distribute horizontally	Разпределяне хоризонтално
+	Distribute vertically	Разпределяне вертикално
+	Crop image	Изрязване на изображение
+	Crop	Изрязване
+	Crop and discard hidden pixels	Изрязване и изхвърляне на скритите пиксели
+	Align objects	Подравняване на обекти
+	Distribute objects	Разпределяне на обекти
+	Bring to front	Изнасяне най-отпред
+	Bring forward	Преместване напред
+	Send backward	Преместване назад
+	Send to back	Изнасяне най-отзад
+	Delete objects	Изтриване на обекти
+	Delete shape	Изтриване на фигура
+	Transform shape	Трансформиране на фигура
+	Change shape style	Промяна на стила на фигура
+	Hides the rest. The pixels stay in the file.	Скрива останалото. Пикселите остават във файла.
+	The objects are already in place.	Обектите вече са на място.
+	Text cannot be deleted with the selection; select only shapes and images.	Текстът не може да се изтрие с тази селекция; изберете само фигури и изображения.
+	Select an object to delete.	Изберете обект за изтриване.

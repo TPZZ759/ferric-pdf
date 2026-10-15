@@ -2374,3 +2374,28 @@ animation effects	Off	معطّلة
 	This page is a scan. Recognize its text to edit it.	هذه الصفحة مسح ضوئي. تعرّف على نصها لتحريره.
 	Not now	ليس الآن
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	تحتفظ الكلمة أو السطر من المسح الضوئي بحروف المسح. انقر فقرتها مرة واحدة لتنسيقها.
+	Object	كائن
+	Fill color	لون التعبئة
+	Line width	عرض الخط
+	Rotate by (degrees)	تدوير بمقدار (درجات)
+	Arrange	ترتيب
+	Middle	المنتصف
+	Distribute horizontally	توزيع أفقيًا
+	Distribute vertically	توزيع عموديًا
+	Crop image	اقتصاص الصورة
+	Crop	اقتصاص
+	Crop and discard hidden pixels	اقتصاص وتجاهل البكسلات المخفية
+	Align objects	محاذاة الكائنات
+	Distribute objects	توزيع الكائنات
+	Bring to front	إحضار إلى الأمام
+	Bring forward	تقديم خطوة
+	Send backward	إرسال خطوة للخلف
+	Send to back	إرسال إلى الخلف
+	Delete objects	حذف الكائنات
+	Delete shape	حذف الشكل
+	Transform shape	تحويل الشكل
+	Change shape style	تغيير نمط الشكل
+	Hides the rest. The pixels stay in the file.	يخفي الباقي. تبقى البكسلات في الملف.
+	The objects are already in place.	الكائنات في مكانها بالفعل.
+	Text cannot be deleted with the selection; select only shapes and images.	لا يمكن حذف النص مع التحديد؛ حدّد الأشكال والصور فقط.
+	Select an object to delete.	حدّد كائنًا لحذفه.

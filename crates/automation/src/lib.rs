@@ -23,6 +23,7 @@ mod measure;
 mod printing;
 mod reading;
 mod redact;
+mod shapes;
 mod signing;
 mod tools;
 
@@ -475,7 +476,20 @@ impl Automation {
                             let (u0, u1) = (info.view_to_user(r[0] as f32, r[1] as f32), info.view_to_user(r[2] as f32, r[3] as f32));
                             ImageEdit::Move([u0[0].min(u1[0]) as f64, u0[1].min(u1[1]) as f64, u0[0].max(u1[0]) as f64, u0[1].max(u1[1]) as f64])
                         }
-                        "rotate" => ImageEdit::Rotate(a.opt_int("quarters")?.unwrap_or(1) as i32),
+                        "rotate" => match a.opt_num("degrees")? {
+                            Some(d) if d.is_finite() => ImageEdit::RotateBy(d),
+                            Some(_) => return Err(ToolError::InvalidArgs("degrees must be a finite number".into())),
+                            None => ImageEdit::Rotate(a.opt_int("quarters")?.unwrap_or(1) as i32),
+                        },
+                        "crop" | "crop_pixels" => {
+                            let r = a
+                                .nums::<4>("rect")?
+                                .ok_or_else(|| ToolError::InvalidArgs("crop needs rect: the part to keep, in top-left-origin points".into()))?;
+                            let info = &self.doc(&a)?.info.pages[page];
+                            let (u0, u1) = (info.view_to_user(r[0] as f32, r[1] as f32), info.view_to_user(r[2] as f32, r[3] as f32));
+                            let b = [u0[0].min(u1[0]) as f64, u0[1].min(u1[1]) as f64, u0[0].max(u1[0]) as f64, u0[1].max(u1[1]) as f64];
+                            if a.str("action")? == "crop_pixels" { ImageEdit::CropPixels(b) } else { ImageEdit::Crop(b) }
+                        }
                         "flip_horizontal" => ImageEdit::Flip { horizontal: true },
                         "flip_vertical" => ImageEdit::Flip { horizontal: false },
                         "delete" => ImageEdit::Delete,
@@ -721,6 +735,10 @@ impl Automation {
             "links_remove" => self.links_remove(&a)?,
             "object_list" => self.object_list(&a)?,
             "object_move" => self.object_move(&a)?,
+            "shape_list" => self.shape_list(&a)?,
+            "shape_edit" => self.shape_edit(&a)?,
+            "object_align" => self.object_align(&a)?,
+            "object_arrange" => self.object_arrange(&a)?,
             "content_list" => self.content_list(&a)?,
             "page_add_text" => self.page_add_text(&a)?,
             "page_add_image" => self.page_add_image(&a)?,

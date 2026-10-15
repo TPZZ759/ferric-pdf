@@ -104,10 +104,10 @@ update the numbers.
 - **Missing:** robust in-place editing of text PdfCraft didn't write: look-alikes for fonts
   beyond Calibri, Cambria, Arial/Helvetica, Times and Courier; complex-script shaping beyond the
   source font's own tables (Indic, Thai), rotated text, lists, superscript/subscript, keeping
-  structure tags, find and replace in edit mode; vector and object editing; arrange and align.
+  structure tags, find and replace in edit mode; resize handles and point editing for vector shapes, shapes inside Form XObjects, arranging text.
 - **Evidence:** `edit.text-edit` is partial (font reused or Helvetica substituted);
   `edit.rtl-cjk-editing`, `edit.rotated-text-editing`, `edit.keep-tags-on-edit`,
-  `edit.vector-edit`, `edit.edit-object-tool` are planned. Users:
+  `edit.vector-edit` and `edit.edit-object-tool` are partial (shapes, align, arrange and crop shipped, see [editing-objects.md](editing-objects.md)). Users:
   [#766](https://github.com/storytold/pdfcraft/issues/766) (editing Arabic text),
   [#844](https://github.com/storytold/pdfcraft/issues/844) (several elements now move together on
   one page, not across pages),
@@ -342,6 +342,7 @@ update the numbers.
 | 2026-10-11 | minor | Gap 8: Excel, PowerPoint and exact-layout Word export; Create PDF from Office |
 | 2026-10-11 | minor | Gap 3: right-to-left and CJK (and vertical) text can be edited |
 | 2026-10-11 | minor | Gap 3: edits keep a subset font word by word; the fallback matches its cap height |
+| 2026-10-13 | minor | Gap 3: vector shapes and inline images are page objects (select, move, turn, recolour, line width, delete); align, distribute and arrange (z-order) for shapes and images; crop and free rotation for page images. Synthetic regressions in edit, automation and the UI; estimates unchanged |
 | 2026-10-13 | minor | Gap 7: OCR scan clean-up, second opinion for script packs, automatic language, word confidence; measured on bad scans |
 | 2026-10-11 | minor | Gap 7: OCR reads 66 languages (PP-OCR models); remaining work is clean-up, output modes, Hebrew and Vietnamese |
 | 2026-10-11 | minor | Closed gap 4: the web build prints through the browser's print dialog (sheets drawn by PdfCraft at 150–300 dpi, one per printed page); number kept |

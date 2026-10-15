@@ -2375,3 +2375,28 @@ animation effects	Off	Вимкнено
 	This page is a scan. Recognize its text to edit it.	Ця сторінка — скан. Розпізнайте її текст, щоб редагувати його.
 	Not now	Не зараз
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Слово або рядок скану зберігає накреслення скану. Клацніть один раз абзац, щоб відформатувати його.
+	Object	Об’єкт
+	Fill color	Колір заливки
+	Line width	Товщина лінії
+	Rotate by (degrees)	Повернути на (градуси)
+	Arrange	Впорядкувати
+	Middle	По центру (вертикально)
+	Distribute horizontally	Розподілити по горизонталі
+	Distribute vertically	Розподілити по вертикалі
+	Crop image	Обрізати зображення
+	Crop	Обрізати
+	Crop and discard hidden pixels	Обрізати й відкинути приховані пікселі
+	Align objects	Вирівняти об’єкти
+	Distribute objects	Розподілити об’єкти
+	Bring to front	На передній план
+	Bring forward	Перемістити вперед
+	Send backward	Перемістити назад
+	Send to back	На задній план
+	Delete objects	Видалити об’єкти
+	Delete shape	Видалити фігуру
+	Transform shape	Перетворити фігуру
+	Change shape style	Змінити стиль фігури
+	Hides the rest. The pixels stay in the file.	Приховує решту. Пікселі лишаються у файлі.
+	The objects are already in place.	Об’єкти вже на своїх місцях.
+	Text cannot be deleted with the selection; select only shapes and images.	Текст не можна видалити з цим виділенням; виберіть лише фігури й зображення.
+	Select an object to delete.	Виберіть об’єкт для видалення.

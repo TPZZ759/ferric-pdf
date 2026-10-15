@@ -2352,3 +2352,28 @@ animation effects	Off	Ki
 	This page is a scan. Recognize its text to edit it.	Ez az oldal beolvasott kép. A szerkesztéshez ismertesse fel a szövegét.
 	Not now	Most nem
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	A beolvasás egy szava vagy sora megtartja a beolvasás betűit. A formázáshoz kattintson egyszer a bekezdésére.
+	Object	Objektum
+	Fill color	Kitöltőszín
+	Line width	Vonalvastagság
+	Rotate by (degrees)	Forgatás (fok)
+	Arrange	Elrendezés
+	Middle	Közép
+	Distribute horizontally	Elosztás vízszintesen
+	Distribute vertically	Elosztás függőlegesen
+	Crop image	Kép körbevágása
+	Crop	Körbevágás
+	Crop and discard hidden pixels	Körbevágás és a rejtett képpontok elvetése
+	Align objects	Objektumok igazítása
+	Distribute objects	Objektumok elosztása
+	Bring to front	Előtérbe hozás
+	Bring forward	Egy szinttel előre
+	Send backward	Egy szinttel hátra
+	Send to back	Hátraküldés
+	Delete objects	Objektumok törlése
+	Delete shape	Alakzat törlése
+	Transform shape	Alakzat átalakítása
+	Change shape style	Alakzat stílusának módosítása
+	Hides the rest. The pixels stay in the file.	Elrejti a többit. A képpontok megmaradnak a fájlban.
+	The objects are already in place.	Az objektumok már a helyükön vannak.
+	Text cannot be deleted with the selection; select only shapes and images.	A szöveg nem törölhető ezzel a kijelöléssel; csak alakzatokat és képeket jelöljön ki.
+	Select an object to delete.	Jelöljön ki egy törlendő objektumot.

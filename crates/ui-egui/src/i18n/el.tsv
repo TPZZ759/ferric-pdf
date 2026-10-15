@@ -2369,3 +2369,28 @@ animation effects	Off	Ανενεργά
 	This page is a scan. Recognize its text to edit it.	Αυτή η σελίδα είναι σάρωση. Αναγνωρίστε το κείμενό της για να το επεξεργαστείτε.
 	Not now	Όχι τώρα
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Μια λέξη ή γραμμή σάρωσης κρατά τα γράμματα της σάρωσης. Κάντε μία φορά κλικ στην παράγραφό της για να τη μορφοποιήσετε.
+	Object	Αντικείμενο
+	Fill color	Χρώμα γεμίσματος
+	Line width	Πάχος γραμμής
+	Rotate by (degrees)	Περιστροφή κατά (μοίρες)
+	Arrange	Τακτοποίηση
+	Middle	Μέση
+	Distribute horizontally	Οριζόντια κατανομή
+	Distribute vertically	Κάθετη κατανομή
+	Crop image	Περικοπή εικόνας
+	Crop	Περικοπή
+	Crop and discard hidden pixels	Περικοπή και απόρριψη κρυφών εικονοστοιχείων
+	Align objects	Στοίχιση αντικειμένων
+	Distribute objects	Κατανομή αντικειμένων
+	Bring to front	Μεταφορά μπροστά
+	Bring forward	Μία θέση μπροστά
+	Send backward	Μία θέση πίσω
+	Send to back	Μεταφορά πίσω
+	Delete objects	Διαγραφή αντικειμένων
+	Delete shape	Διαγραφή σχήματος
+	Transform shape	Μετασχηματισμός σχήματος
+	Change shape style	Αλλαγή στυλ σχήματος
+	Hides the rest. The pixels stay in the file.	Κρύβει τα υπόλοιπα. Τα εικονοστοιχεία μένουν στο αρχείο.
+	The objects are already in place.	Τα αντικείμενα είναι ήδη στη θέση τους.
+	Text cannot be deleted with the selection; select only shapes and images.	Το κείμενο δεν μπορεί να διαγραφεί με αυτή την επιλογή· επιλέξτε μόνο σχήματα και εικόνες.
+	Select an object to delete.	Επιλέξτε ένα αντικείμενο για διαγραφή.

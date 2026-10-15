@@ -2358,3 +2358,28 @@ animation effects	Off	Izklopljeni
 	This page is a scan. Recognize its text to edit it.	Ta stran je sken. Prepoznajte njeno besedilo, da ga boste lahko urejali.
 	Not now	Ne zdaj
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Beseda ali vrstica skena ohrani črke skena. Za oblikovanje enkrat kliknite njen odstavek.
+	Object	Predmet
+	Fill color	Barva zapolnitve
+	Line width	Debelina črte
+	Rotate by (degrees)	Zasukaj za (stopinje)
+	Arrange	Razporedi
+	Middle	Sredina
+	Distribute horizontally	Porazdeli vodoravno
+	Distribute vertically	Porazdeli navpično
+	Crop image	Obreži sliko
+	Crop	Obreži
+	Crop and discard hidden pixels	Obreži in zavrzi skrite slikovne pike
+	Align objects	Poravnaj predmete
+	Distribute objects	Porazdeli predmete
+	Bring to front	Premakni v ospredje
+	Bring forward	Premakni naprej
+	Send backward	Premakni nazaj
+	Send to back	Premakni v ozadje
+	Delete objects	Izbriši predmete
+	Delete shape	Izbriši lik
+	Transform shape	Preoblikuj lik
+	Change shape style	Spremeni slog lika
+	Hides the rest. The pixels stay in the file.	Skrije preostanek. Slikovne pike ostanejo v datoteki.
+	The objects are already in place.	Predmeti so že na svojem mestu.
+	Text cannot be deleted with the selection; select only shapes and images.	Besedila s to izbiro ni mogoče izbrisati; izberite samo like in slike.
+	Select an object to delete.	Izberite predmet za brisanje.
