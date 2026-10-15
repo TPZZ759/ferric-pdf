@@ -604,3 +604,22 @@ fn the_same_text_set_again_further_along_is_not_a_copy() {
     let texts: Vec<String> = text_lines(&doc, 0).unwrap().into_iter().map(|l| l.text).collect();
     assert_eq!(texts, ["Hello dlrow", "Hello world"]);
 }
+
+#[test]
+fn a_one_row_styled_paragraph_rewritten_longer_grows_instead_of_wrapping() {
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    let mut doc = page_with(
+        "BT /F1 12 Tf 72 700 Td (Hi ) Tj /F2 12 Tf (ab) Tj ET",
+        "<< /Font << /F1 5 0 R /F2 6 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding >>".into(),
+        ],
+    );
+    // "z" isn't in the subset: the styled paragraph is rewritten, three times as long, on one row.
+    replace_block(&mut doc, 0, 0, "Hi abz abz abz").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "Hi abz abz abz");
+    let baselines: Vec<f64> = text_lines(&doc, 0).unwrap().iter().map(|l| l.baseline()[1]).collect();
+    assert!(baselines.iter().all(|y| (y - 700.0).abs() < 0.01), "{baselines:?}");
+}

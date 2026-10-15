@@ -340,7 +340,15 @@ pub(super) fn rewrite_styled_block(
     if !dx.is_finite() || !dy.is_finite() || style.width.is_some_and(|w| !w.is_finite()) {
         return Err(EditError::Invalid("the paragraph's position and width must be finite".into()));
     }
-    let width = style.width.unwrap_or(block.rect[2] - block.rect[0]).clamp(1.0, 14_400.0);
+    // A paragraph keeps its width; a one-row paragraph (upright, left to right) may grow to the
+    // page's margin instead of wrapping into a second row, as a one-line one does.
+    let own_width = block.rect[2] - block.rect[0];
+    let own_width = if block.rows.len() == 1 && first.upright() && !block.rtl && style.offset.is_none() {
+        own_width.max(geometry::room_to_grow(&first.origin.frame, false, [0.0, 0.0], page_dict(doc, page)?.crop(doc)))
+    } else {
+        own_width
+    };
+    let width = style.width.unwrap_or(own_width).clamp(1.0, 14_400.0);
     // Each tuple is a character, its source style and an encodable resource name.
     let mut chars = Vec::new();
     let mut substituted = None;
