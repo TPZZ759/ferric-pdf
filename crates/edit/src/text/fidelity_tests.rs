@@ -554,3 +554,19 @@ fn two_words_of_different_runs_swapped_are_patched_each_in_its_run() {
     let c = content(&doc).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(c.contains("(defined R ) Tj /F2 12 Tf (on) Tj /F1 12 Tf ( here) Tj"), "{c}");
 }
+
+#[test]
+fn invisible_words_not_over_an_image_are_patched_and_stay_invisible() {
+    // A recognised layer (each word in a confidence span) over no picture: it is ordinary text
+    // drawn invisibly, patched in place in its own font and rendering mode, not repainted.
+    let mut doc =
+        helvetica_page("BT 3 Tr /F1 12 Tf 72 700 Td /Span << /PCConf 90 >> BDC (Hello) Tj EMC ( ) Tj /Span << /PCConf 80 >> BDC (world) Tj EMC ET");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert!(lines[0].invisible && !lines[0].scanned, "{lines:?}");
+    replace_block(&mut doc, 0, 0, "Hello dlrow").unwrap();
+    let doc = reopen(&doc);
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!((lines[0].text.as_str(), lines[0].invisible, lines[0].font.as_str()), ("Hello dlrow", true, "F1"));
+    let c = content(&doc);
+    assert!(c.contains("3 Tr") && c.contains("PCConf 80"), "{c}");
+}
