@@ -2654,6 +2654,14 @@ pub(crate) fn rewrite_block_with_limit(
         return Ok(LineEdit { substituted: None });
     }
     if b.scanned {
+        // Words changed on one line only: only those are repainted (the word, else its line), and
+        // the paragraph's other lines and words stay as they are in the scan.
+        if *style == BlockStyle::default()
+            && let Some(new) = text.filter(|t| !t.contains('\n'))
+            && let Some((target, new)) = scanned_change(doc, page, &lines, &b, &words(new))?
+        {
+            return crate::scan::edit(doc, page, &lines, target, &new, style);
+        }
         let target = match b.lines.as_slice() {
             [one] => crate::scan::Target::Line(*one),
             many => crate::scan::Target::Paragraph(many.to_vec()),
@@ -3108,6 +3116,32 @@ pub(crate) fn rewrite_block_with_limit(
         }
     })?;
     Ok(LineEdit { substituted })
+}
+
+/// A change to scanned paragraph `b` (to read `new`, its words separated by single spaces) that
+/// touches one line only: the word it changes when it replaces one word by one, with the new word,
+/// else that line, with its new text. `None` when it crosses lines (the paragraph is rewrapped).
+fn scanned_change(
+    doc: &Document,
+    page: usize,
+    lines: &[TextLine],
+    b: &TextBlock,
+    new: &str,
+) -> Result<Option<(crate::scan::Target, String)>, EditError> {
+    let crop = page_dict(doc, page)?.crop(doc);
+    let Some((li, line_text, _)) = one_line_change(lines, b, new, crop) else { return Ok(None) };
+    let Some(line) = lines.get(li) else { return Ok(None) };
+    let old: Vec<&str> = line.text.split_whitespace().collect();
+    let now: Vec<&str> = line_text.split_whitespace().collect();
+    if old.len() == now.len() {
+        let changed: Vec<(usize, &str)> = old.iter().zip(&now).enumerate().filter(|(_, (a, b))| a != b).map(|(i, (_, b))| (i, *b)).collect();
+        if let [(k, word)] = changed.as_slice()
+            && let Some(words) = crate::scan::word_range(line, *k)
+        {
+            return Ok(Some((crate::scan::Target::Word { line: li, words }, (*word).to_string())));
+        }
+    }
+    Ok(Some((crate::scan::Target::Line(li), line_text)))
 }
 
 /// `draft` (a paragraph's words separated by single spaces) laid onto `editor` (the paragraph's
