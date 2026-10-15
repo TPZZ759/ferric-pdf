@@ -2394,3 +2394,21 @@ animation effects	Off	Ανενεργά
 	The objects are already in place.	Τα αντικείμενα είναι ήδη στη θέση τους.
 	Text cannot be deleted with the selection; select only shapes and images.	Το κείμενο δεν μπορεί να διαγραφεί με αυτή την επιλογή· επιλέξτε μόνο σχήματα και εικόνες.
 	Select an object to delete.	Επιλέξτε ένα αντικείμενο για διαγραφή.
+	Correct recognized text…	Διόρθωση αναγνωρισμένου κειμένου…
+	Accept recognized text	Αποδοχή αναγνωρισμένου κειμένου
+	Confidence below {pct}%	Βεβαιότητα κάτω από {pct}%
+	Suspects: {n}	Ύποπτες λέξεις: {n}
+	Checking page {done} of {total}…	Έλεγχος σελίδας {done} από {total}…
+	No suspects below this confidence	Καμία ύποπτη λέξη κάτω από αυτή τη βεβαιότητα
+	Recognized with {pct}% confidence	Αναγνωρίστηκε με βεβαιότητα {pct}%
+	Correct text	Διορθωμένο κείμενο
+	Accept	Αποδοχή
+	Correct	Διόρθωση
+	Accept all	Αποδοχή όλων
+	Also repaint the scan	Επανασχεδίαση και της σάρωσης
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Σχεδιάζει τη διορθωμένη λέξη και μέσα στη σάρωση. Αφήστε το απενεργοποιημένο αν η εικόνα δείχνει ήδη τη σωστή λέξη.
+	Previous suspect	Προηγούμενη ύποπτη λέξη
+	Next suspect	Επόμενη ύποπτη λέξη
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Το Enter αποδέχεται ή διορθώνει τη λέξη. Το Tab πηγαίνει στην επόμενη ύποπτη λέξη.
+	Show suspects	Εμφάνιση ύποπτων λέξεων
+	Underline recognized words that text recognition was unsure of	Υπογράμμιση των αναγνωρισμένων λέξεων για τις οποίες η αναγνώριση κειμένου δεν ήταν βέβαιη

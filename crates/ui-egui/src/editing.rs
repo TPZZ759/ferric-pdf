@@ -859,6 +859,8 @@ fn content_page(edit: &Edit) -> Option<usize> {
         | Edit::EditPageShape { page, .. }
         | Edit::EditTextLine { page, .. }
         | Edit::EditTextWord { page, .. }
+        | Edit::AcceptOcrWords { page, .. }
+        | Edit::CorrectOcrWord { page, .. }
         | Edit::EditTextBlock { page, .. }
         | Edit::EditPageImage { page, .. }
         | Edit::AddText { page, .. }

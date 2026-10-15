@@ -2378,3 +2378,21 @@ animation effects	Off	オフ
 	The objects are already in place.	オブジェクトはすでに整列しています。
 	Text cannot be deleted with the selection; select only shapes and images.	この選択ではテキストを削除できません。図形と画像だけを選択してください。
 	Select an object to delete.	削除するオブジェクトを選択してください。
+	Correct recognized text…	認識したテキストを修正…
+	Accept recognized text	認識したテキストを承認
+	Confidence below {pct}%	信頼度が {pct}% 未満
+	Suspects: {n}	疑わしい単語: {n}
+	Checking page {done} of {total}…	{total} ページ中 {done} ページ目を確認中…
+	No suspects below this confidence	この信頼度未満の疑わしい単語はありません
+	Recognized with {pct}% confidence	信頼度 {pct}% で認識
+	Correct text	修正後のテキスト
+	Accept	承認
+	Correct	修正
+	Accept all	すべて承認
+	Also repaint the scan	スキャンも描き直す
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	修正した単語をスキャン画像にも描き込みます。画像にすでに正しい単語が写っている場合はオフのままにしてください。
+	Previous suspect	前の疑わしい単語
+	Next suspect	次の疑わしい単語
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter で単語を承認または修正し、Tab で次の疑わしい単語に進みます。
+	Show suspects	疑わしい単語を表示
+	Underline recognized words that text recognition was unsure of	テキスト認識の自信が低かった単語に下線を引く

@@ -2291,3 +2291,21 @@ animation effects	Off	Выкл
 	The objects are already in place.	Объекты уже на своих местах.
 	Text cannot be deleted with the selection; select only shapes and images.	Текст нельзя удалить вместе с этим выделением; выберите только фигуры и изображения.
 	Select an object to delete.	Выберите объект для удаления.
+	Correct recognized text…	Исправить распознанный текст…
+	Accept recognized text	Принять распознанный текст
+	Confidence below {pct}%	Уверенность ниже {pct} %
+	Suspects: {n}	Сомнительных слов: {n}
+	Checking page {done} of {total}…	Проверка страницы {done} из {total}…
+	No suspects below this confidence	Нет сомнительных слов с такой уверенностью
+	Recognized with {pct}% confidence	Распознано с уверенностью {pct} %
+	Correct text	Исправленный текст
+	Accept	Принять
+	Correct	Исправить
+	Accept all	Принять все
+	Also repaint the scan	Также перерисовать скан
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Нарисовать исправленное слово и в скане. Оставьте выключенным, если на изображении уже верное слово.
+	Previous suspect	Предыдущее сомнительное слово
+	Next suspect	Следующее сомнительное слово
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter принимает или исправляет слово. Tab переходит к следующему сомнительному слову.
+	Show suspects	Показывать сомнительные слова
+	Underline recognized words that text recognition was unsure of	Подчёркивать распознанные слова, в которых распознавание текста не было уверено

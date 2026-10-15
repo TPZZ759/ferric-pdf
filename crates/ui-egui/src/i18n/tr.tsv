@@ -2374,3 +2374,21 @@ animation effects	Off	Kapalı
 	The objects are already in place.	Nesneler zaten yerinde.
 	Text cannot be deleted with the selection; select only shapes and images.	Metin bu seçimle silinemez; yalnızca şekilleri ve görüntüleri seçin.
 	Select an object to delete.	Silmek için bir nesne seçin.
+	Correct recognized text…	Tanınan metni düzelt…
+	Accept recognized text	Tanınan metni kabul et
+	Confidence below {pct}%	Güven düzeyi %{pct} altında
+	Suspects: {n}	Şüpheli sözcükler: {n}
+	Checking page {done} of {total}…	Sayfa {done} / {total} denetleniyor…
+	No suspects below this confidence	Bu güven düzeyinin altında şüpheli sözcük yok
+	Recognized with {pct}% confidence	%{pct} güvenle tanındı
+	Correct text	Düzeltilmiş metin
+	Accept	Kabul et
+	Correct	Düzelt
+	Accept all	Tümünü kabul et
+	Also repaint the scan	Taramayı da yeniden boya
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Düzeltilen sözcüğü taramaya da çizer. Görüntü zaten doğru sözcüğü gösteriyorsa kapalı bırakın.
+	Previous suspect	Önceki şüpheli sözcük
+	Next suspect	Sonraki şüpheli sözcük
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter sözcüğü kabul eder veya düzeltir. Tab sonraki şüpheli sözcüğe geçer.
+	Show suspects	Şüpheli sözcükleri göster
+	Underline recognized words that text recognition was unsure of	Metin tanımanın emin olamadığı tanınan sözcüklerin altını çiz

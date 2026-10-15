@@ -2452,3 +2452,21 @@ animation effects	Off	Vypnuto
 	The objects are already in place.	Objekty už jsou na svém místě.
 	Text cannot be deleted with the selection; select only shapes and images.	Text nelze s tímto výběrem odstranit; vyberte jen tvary a obrázky.
 	Select an object to delete.	Vyberte objekt, který chcete odstranit.
+	Correct recognized text…	Opravit rozpoznaný text…
+	Accept recognized text	Přijmout rozpoznaný text
+	Confidence below {pct}%	Jistota pod {pct} %
+	Suspects: {n}	Podezřelá slova: {n}
+	Checking page {done} of {total}…	Kontrola strany {done} z {total}…
+	No suspects below this confidence	Pod touto jistotou nejsou žádná podezřelá slova
+	Recognized with {pct}% confidence	Rozpoznáno s jistotou {pct} %
+	Correct text	Opravený text
+	Accept	Přijmout
+	Correct	Opravit
+	Accept all	Přijmout vše
+	Also repaint the scan	Překreslit i sken
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Nakreslí opravené slovo i do skenu. Nechte vypnuté, pokud obrázek již ukazuje správné slovo.
+	Previous suspect	Předchozí podezřelé slovo
+	Next suspect	Další podezřelé slovo
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter slovo přijme nebo opraví. Tab přejde na další podezřelé slovo.
+	Show suspects	Zobrazit podezřelá slova
+	Underline recognized words that text recognition was unsure of	Podtrhnout rozpoznaná slova, u kterých si rozpoznávání textu nebylo jisté
