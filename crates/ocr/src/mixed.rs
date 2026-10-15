@@ -307,8 +307,13 @@ pub(crate) fn merge_span(
             }
         })
     };
-    // Digits and punctuation from another model only fill gaps in the first reading.
-    let fills = |r: &Reading| r.writing.is_some() || !first.iter().any(|f| overlaps(f, r));
+    // Digits and punctuation from another model only fill gaps in the first reading, well clear
+    // of its letters (the ink between two wide Chinese characters is no gap).
+    let clear = if line.ink.is_empty() { 0.0 } else { 0.6 * crate::rec::HEIGHT as f32 / line.ink.len() as f32 };
+    let near = |r: &Reading| {
+        line.glyphs.iter().filter(|g| !g.text.trim().is_empty()).any(|g| (g.fu0 + g.fu1) / 2.0 > r.lo - clear && (g.fu0 + g.fu1) / 2.0 < r.hi + clear)
+    };
+    let fills = |r: &Reading| r.writing.is_some() || (!first.iter().any(|f| overlaps(f, r)) && !near(r));
     let others: Vec<Reading> = others.iter().filter(|r| !doubtful(r) && fills(r)).cloned().collect();
     if others.is_empty() {
         return None;
@@ -593,6 +598,10 @@ mod tests {
         let gap = read(vec![g("a", 0.0, 0.99), g(" ", 0.1, 0.9), g("b", 0.9, 0.99)]);
         let digits = [cand(Script::Arabic, &[("12", 0.3, 0.97)])];
         assert_eq!(text(&merge_span(Script::Main, &gap, span, &digits, &installed).unwrap().0), "a 12 b");
+        // Ink between two wide characters that wasn't read is no gap: no digit goes in there.
+        let cjk = read(vec![g("研", 0.25, 0.99), g("修", 0.45, 0.99)]);
+        let one = [cand(Script::Arabic, &[("1", 0.4, 0.97)])];
+        assert!(merge_span(Script::Main, &cjk, (0.3, 0.42), &one, &installed).is_none());
     }
 
     #[test]
