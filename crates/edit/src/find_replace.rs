@@ -131,12 +131,17 @@ pub struct ReplaceReport {
 /// The piece of a unit (a paragraph or a line) searched, and which of its text came from which line.
 struct Unit {
     block: Option<usize>,
-    /// The text searched (a paragraph's rows joined by a space).
+    /// The text searched (a paragraph's rows joined by one space, or by none where a row already
+    /// ends, or the next begins, with white space).
     hay: String,
+    /// The paragraph's own editor text, to tell that it still reads as it did.
+    source: String,
     /// Byte ranges of `hay` and the line each is the text of. Text between ranges (the space a
     /// row break stands for) belongs to no line.
     spans: Vec<(Range<usize>, usize)>,
     first_line: usize,
+    /// A paragraph whose rows are evenly spaced (one paragraph, not several the grouping joined).
+    uniform: bool,
 }
 
 struct Hit {
@@ -245,7 +250,6 @@ fn units(doc: &Document, page: usize, lines: &[TextLine], across: bool) -> Resul
     let mut covered = vec![false; lines.len()];
     if across {
         for (bi, b) in crate::forms::text_blocks(doc, page)?.iter().enumerate() {
-            let hay = b.editor_text.replace('\n', " ");
             let consistent = !b.spans.is_empty()
                 && b.spans.iter().all(|(r, l)| lines.get(*l).is_some_and(|line| b.editor_text.get(r.clone()) == Some(line.text.as_str())))
                 && b.spans.iter().all(|(_, l)| covered.get(*l) == Some(&false));
@@ -258,16 +262,59 @@ fn units(doc: &Document, page: usize, lines: &[TextLine], across: bool) -> Resul
                 }
             }
             let first_line = b.spans.iter().map(|(_, l)| *l).min().unwrap_or(0);
-            units.push(Unit { block: Some(bi), hay, spans: b.spans.clone(), first_line });
+            let (hay, spans) = joined(b);
+            units.push(Unit { block: Some(bi), hay, source: b.editor_text.clone(), spans, first_line, uniform: uniform_rows(b, lines) });
         }
     }
     for (i, line) in lines.iter().enumerate() {
         if covered.get(i) == Some(&false) {
-            units.push(Unit { block: None, hay: line.text.clone(), spans: vec![(0..line.text.len(), i)], first_line: i });
+            units.push(Unit {
+                block: None,
+                hay: line.text.clone(),
+                source: line.text.clone(),
+                spans: vec![(0..line.text.len(), i)],
+                first_line: i,
+                uniform: false,
+            });
         }
     }
     units.sort_by_key(|u| u.first_line);
     Ok(units)
+}
+
+/// Whether a paragraph's rows are evenly spaced, so one paragraph and safe to lay out again.
+fn uniform_rows(b: &crate::text::TextBlock, lines: &[TextLine]) -> bool {
+    let mut base: Vec<f64> = Vec::new();
+    for row in &b.rows {
+        let Some(l) = row.first().and_then(|i| lines.get(*i)) else { return false };
+        if !l.upright() {
+            return false;
+        }
+        base.push(l.baseline()[1]);
+    }
+    let pitches: Vec<f64> = base.windows(2).map(|w| (w[0] - w[1]).abs()).collect();
+    let min = pitches.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = pitches.iter().copied().fold(0.0, f64::max);
+    pitches.is_empty() || (min > 0.5 && max <= min * 1.25)
+}
+
+/// A paragraph's text for searching: its lines in order, a row break standing for one space
+/// (none when white space is already there), and where each line's text sits in it.
+fn joined(b: &crate::text::TextBlock) -> (String, Vec<(Range<usize>, usize)>) {
+    let (mut hay, mut spans) = (String::new(), Vec::new());
+    let mut prev_end = 0usize;
+    for (r, line) in &b.spans {
+        let gap = b.editor_text.get(prev_end..r.start).unwrap_or_default();
+        let text = b.editor_text.get(r.clone()).unwrap_or_default();
+        if !gap.is_empty() && !hay.is_empty() && !hay.ends_with(char::is_whitespace) && !text.starts_with(char::is_whitespace) {
+            hay.push(' ');
+        }
+        let start = hay.len();
+        hay.push_str(text);
+        spans.push((start..hay.len(), *line));
+        prev_end = r.end;
+    }
+    (hay, spans)
 }
 
 fn scan_page(doc: &Document, page: usize, matcher: &Matcher, options: &FindOptions) -> Result<PageScan, EditError> {
@@ -313,6 +360,23 @@ fn segment_rect(line: &TextLine, bytes: &Range<usize>) -> [f64; 4] {
     [x0 + (x1 - x0) * c0 as f64 / n, y0, x0 + (x1 - x0) * c1 as f64 / n, y1]
 }
 
+/// A typical advance of `c` in a proportional face, in ems: enough to place a match inside a word.
+fn char_width(c: char) -> f64 {
+    match c {
+        'i' | 'j' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | ' ' | '1' => 0.28,
+        't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '-' => 0.34,
+        'm' => 0.83,
+        'M' => 0.83,
+        'w' => 0.72,
+        'W' => 0.94,
+        c if c.is_ascii_digit() => 0.556,
+        c if c.is_ascii_uppercase() => 0.67,
+        c if c.is_ascii_lowercase() => 0.52,
+        c if (c as u32) >= 0x2E80 => 1.0,
+        _ => 0.55,
+    }
+}
+
 fn word_span(line: &TextLine, c0: usize, c1: usize) -> Option<[f64; 4]> {
     let chars: Vec<char> = line.text.chars().collect();
     let mut at = 0usize;
@@ -336,8 +400,10 @@ fn word_span(line: &TextLine, c0: usize, c1: usize) -> Option<[f64; 4]> {
             continue;
         }
         let [bl, br, tl] = w.quad;
-        let len = (b - a) as f64;
-        let (t0, t1) = ((s - a) as f64 / len, (e - a) as f64 / len);
+        // Where along the word: by the characters' typical widths, not their number.
+        let weight = |from: usize, to: usize| -> f64 { chars.get(from..to).unwrap_or_default().iter().map(|c| char_width(*c)).sum() };
+        let total = weight(a, b).max(1e-6);
+        let (t0, t1) = (weight(a, s) / total, weight(a, e) / total);
         let up = [tl[0] - bl[0], tl[1] - bl[1]];
         let at_t = |t: f64| [bl[0] + (br[0] - bl[0]) * t, bl[1] + (br[1] - bl[1]) * t];
         let (p0, p1) = (at_t(t0), at_t(t1));
@@ -547,42 +613,37 @@ fn replace_page(doc: &mut Document, page: usize, scan: &PageScan, selected: &[us
     for (ui, mut idx) in by_unit.into_iter().rev() {
         let Some(unit) = scan.units.get(ui) else { continue };
         idx.sort_unstable();
-        // A phrase across a line break needs the paragraph laid out again; the paragraph's other
-        // matches go with it.
-        let crossing: Vec<usize> = idx.iter().copied().filter(|i| scan.hits.get(*i).is_some_and(|(_, h)| h.crosses())).collect();
-        let mut rest = idx.clone();
-        if let (Some(block), false) = (unit.block, crossing.is_empty()) {
+        // A phrase across a line break in a paragraph of evenly spaced rows is laid out again as
+        // the paragraph it is; the paragraph's other matches go with it.
+        if let (Some(block), true, true) = (unit.block, unit.uniform, idx.iter().any(|i| scan.hits.get(*i).is_some_and(|(_, h)| h.crosses()))) {
             let snapshot = doc.clone();
             match replace_block(doc, page, block, unit, &idx, &mut cx) {
                 Ok(edit) => {
                     cx.ok(idx.len(), &edit);
                     continue;
                 }
+                // Not laid out again: the same matches are made one by one below.
+                Err(_) => *doc = snapshot,
+            }
+        }
+        // One match at a time, from the end, each its own transaction: the text before a match
+        // is as it was found when it is replaced.
+        for i in idx.into_iter().rev() {
+            let snapshot = doc.clone();
+            match replace_hit(doc, page, i, &cx) {
+                Ok(edit) => cx.ok(1, &edit),
                 Err(reason) => {
                     *doc = snapshot;
-                    for i in &crossing {
-                        cx.fail(*i, &reason);
-                    }
-                    rest.retain(|i| !crossing.contains(i));
+                    cx.fail(i, &reason);
                 }
             }
-        }
-        // Single-line matches, line by line from the last.
-        let mut by_line: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for i in rest {
-            if let Some(line) = scan.hits.get(i).and_then(|(_, h)| h.segs.first()).map(|(l, _)| *l) {
-                by_line.entry(line).or_default().push(i);
-            }
-        }
-        for (line, idx) in by_line.into_iter().rev() {
-            replace_in_line(doc, page, line, &idx, &mut cx);
         }
     }
 }
 
 fn replace_block(doc: &mut Document, page: usize, block: usize, unit: &Unit, idx: &[usize], cx: &mut Ctx) -> Result<crate::LineEdit, String> {
     let current = crate::forms::text_blocks(doc, page).map_err(|e| e.to_string())?;
-    let same = current.get(block).is_some_and(|b| b.editor_text.replace('\n', " ") == unit.hay);
+    let same = current.get(block).is_some_and(|b| b.editor_text == unit.source);
     if !same {
         return Err("the paragraph no longer reads as it did when it was found".into());
     }
@@ -592,58 +653,34 @@ fn replace_block(doc: &mut Document, page: usize, block: usize, unit: &Unit, idx
     crate::forms::rewrite_block(doc, page, block, Some(&draft), &BlockStyle::default()).map_err(|e| e.to_string())
 }
 
-fn replace_in_line(doc: &mut Document, page: usize, line: usize, idx: &[usize], cx: &mut Ctx) {
-    let Some(source) = cx.scan.lines.get(line) else { return };
-    let current = match crate::forms::text_lines(doc, page) {
-        Ok(l) => l,
-        Err(e) => return idx.iter().for_each(|i| cx.fail(*i, &e.to_string())),
-    };
-    if current.get(line).map(|l| l.text.as_str()) != Some(source.text.as_str()) {
-        return idx.iter().for_each(|i| cx.fail(*i, "the line no longer reads as it did when it was found"));
-    }
-    let scanned = source.scanned;
-    // Local byte ranges inside the line, last first.
-    let mut parts: Vec<(usize, Range<usize>, &str)> = idx
-        .iter()
-        .filter_map(|i| cx.scan.hits.get(*i).and_then(|(_, h)| h.segs.first().map(|(_, r)| (*i, r.clone(), h.replacement.as_str()))))
-        .collect();
-    parts.sort_by_key(|(_, r, _)| std::cmp::Reverse(r.start));
-    // All of the line's matches in one edit: the engine patches the words that change.
-    if !scanned {
-        let snapshot = doc.clone();
-        let mut edits: Vec<(Range<usize>, &str)> = parts.iter().map(|(_, r, w)| (r.clone(), *w)).collect();
-        let new = replaced_text(&source.text, &mut edits);
-        match crate::forms::replace_line(doc, page, line, &new) {
-            Ok(edit) => return cx.ok(parts.len(), &edit),
-            Err(e) => {
-                *doc = snapshot;
-                if parts.len() == 1 {
-                    return cx.fail(parts[0].0, &e.to_string());
-                }
-            }
+/// Replace one occurrence. A match inside a line changes that line; one across line breaks puts
+/// the replacement where it starts and takes the matched words out of the lines that follow (the
+/// paragraph is not laid out again: its other paragraphs and breaks stay where they are). An
+/// error leaves a partial change for the caller to undo.
+fn replace_hit(doc: &mut Document, page: usize, index: usize, cx: &Ctx) -> Result<crate::LineEdit, String> {
+    let (_, hit) = cx.scan.hits.get(index).ok_or("the occurrence is gone")?;
+    let mut edit = crate::LineEdit { substituted: None };
+    // The last line first: what is edited later in the text never moves what is edited next.
+    for (n, (line, range)) in hit.segs.iter().enumerate().rev() {
+        let source = cx.scan.lines.get(*line).ok_or("the line is gone")?;
+        let current = crate::forms::text_lines(doc, page).map_err(|e| e.to_string())?;
+        let now = current.get(*line).map(|l| l.text.as_str()).unwrap_or_default();
+        if now.get(..range.end) != source.text.get(..range.end) {
+            return Err("the line no longer reads as it did when it was found".into());
+        }
+        let with = if n == 0 { hit.replacement.as_str() } else { "" };
+        let mut text = now.to_owned();
+        text.replace_range(range.clone(), with);
+        let done = match source.scanned.then(|| word_edit(now, range, with)).flatten() {
+            Some((word, new_word)) => crate::forms::replace_word(doc, page, *line, word, &new_word),
+            None => crate::forms::replace_line(doc, page, *line, &text),
+        }
+        .map_err(|e| e.to_string())?;
+        if done.substituted.is_some() {
+            edit.substituted = done.substituted;
         }
     }
-    // Scanned text, or a line that could not take them all at once: one match at a time.
-    let mut text = source.text.clone();
-    for (i, range, with) in parts {
-        let snapshot = doc.clone();
-        let mut one = [(range.clone(), with)];
-        let new = replaced_text(&text, &mut one);
-        let result = match scanned.then(|| word_edit(&text, &range, with)).flatten() {
-            Some((word, new_word)) => crate::forms::replace_word(doc, page, line, word, &new_word),
-            None => crate::forms::replace_line(doc, page, line, &new),
-        };
-        match result {
-            Ok(edit) => {
-                text = new;
-                cx.ok(1, &edit);
-            }
-            Err(e) => {
-                *doc = snapshot;
-                cx.fail(i, &e.to_string());
-            }
-        }
-    }
+    Ok(edit)
 }
 
 /// When `range` of `text` lies inside one space-separated word: the word's number and the word

@@ -50,6 +50,9 @@ pub struct ReplaceUi {
     pub failed: Vec<ReplaceFailure>,
     pub warnings: Vec<String>,
     pending: Option<Pending>,
+    /// Match → its boxes from the page's text layer (view space, exact glyph positions), once that
+    /// page's text has been read; the engine's own boxes are the fallback.
+    refined: std::collections::HashMap<usize, Vec<[f32; 4]>>,
     /// Scroll to the current match on the next frame.
     reveal: bool,
     /// Find next has been used since the query last changed.
@@ -91,6 +94,7 @@ impl ReplaceUi {
             self.stepped = false;
         }
         self.matches.clear();
+        self.refined.clear();
         self.current = None;
         self.error = None;
         if self.find.is_empty() {
@@ -110,6 +114,34 @@ impl ReplaceUi {
             .or_else(|| self.matches.iter().position(|m| m.page >= page))
             .or(if self.matches.is_empty() { None } else { Some(0) });
         self.searched = Some(key);
+    }
+
+    /// Take exact boxes for the matches from the text layers that are loaded: a plain search of the
+    /// layer finds the same words, each is paired with the occurrence it sits in.
+    fn refine(&mut self, view_texts: &std::collections::HashMap<usize, std::sync::Arc<pdfcraft_render::PageText>>, doc: &Document) {
+        if self.regex || self.find.is_empty() {
+            return;
+        }
+        let mut pages: Vec<usize> = self.matches.iter().map(|m| m.page).collect();
+        pages.dedup();
+        for page in pages {
+            let Some(text) = view_texts.get(&page) else { continue };
+            let Some(info) = doc.info.pages.get(page) else { continue };
+            if self.matches.iter().enumerate().all(|(k, m)| m.page != page || self.refined.contains_key(&k)) {
+                continue;
+            }
+            let found: Vec<Vec<[f32; 4]>> =
+                text.find_opts(&self.find, self.case_sensitive, self.whole_word).into_iter().map(|r| text.line_rects(r)).collect();
+            for (k, m) in self.matches.iter().enumerate().filter(|(_, m)| m.page == page) {
+                // The occurrence's centre in view space, and the word of the layer around it.
+                let [x0, y0, x1, y1] = m.rect.map(|v| v as f32);
+                let (a, b) = (info.user_to_view(x0, y0), info.user_to_view(x1, y1));
+                let (cx, cy) = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0);
+                let hit =
+                    found.iter().find(|rects| rects.iter().any(|r| cx >= r[0] - 1.0 && cx <= r[2] + 1.0 && cy >= r[1] - 1.0 && cy <= r[3] + 1.0));
+                self.refined.insert(k, hit.cloned().unwrap_or_default());
+            }
+        }
     }
 
     fn step(&mut self, forward: bool) {
@@ -141,6 +173,12 @@ pub(crate) fn paint_matches(painter: &egui::Painter, view: &DocView, xf: &PageXf
         }
         let current = r.current == Some(k);
         let fill = if current { Color32::from_rgba_unmultiplied(255, 140, 0, 110) } else { Color32::from_rgba_unmultiplied(255, 214, 0, 90) };
+        if let Some(exact) = r.refined.get(&k).filter(|v| !v.is_empty()) {
+            for g in exact {
+                painter.rect_filled(xf.view_rect(*g).expand(1.0), CornerRadius::same(2), fill);
+            }
+            continue;
+        }
         for rect in m.rects.iter().chain(m.rects.is_empty().then_some(&m.rect)) {
             let user = [rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32];
             if user.iter().all(|v| v.is_finite()) {
@@ -184,6 +222,7 @@ pub(crate) fn panel(ctx: &egui::Context, view: &mut DocView, doc: &Document, are
         }
     }
     r.refresh(doc, page, pages, force);
+    r.refine(&view.texts, doc);
 
     let mut close = false;
     let mut step: Option<bool> = None;
@@ -202,7 +241,7 @@ pub(crate) fn panel(ctx: &egui::Context, view: &mut DocView, doc: &Document, are
                 .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if t.dark() { 90 } else { 30 }) })
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.set_width(340.0);
+                    ui.set_width(360.0);
                     widgets::begin_dialog(ui);
                     ui.horizontal(|ui| {
                         ui.add(icons::image("replace", 16.0, t.text_muted));
@@ -242,19 +281,21 @@ pub(crate) fn panel(ctx: &egui::Context, view: &mut DocView, doc: &Document, are
                     }
                     ui.add_space(4.0);
                     let mut changed = false;
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         changed |= ui.add(widgets::checkbox(&mut r.case_sensitive, tl!("Case-sensitive"))).changed();
+                        ui.add_space(8.0);
                         changed |= ui.add(widgets::checkbox(&mut r.whole_word, tl!("Whole words only"))).changed();
-                        changed |= ui.add(widgets::checkbox(&mut r.regex, tl!("Regular expression"))).changed();
                     });
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(widgets::checkbox(&mut r.regex, tl!("Regular expression"))).changed();
+                        ui.add_space(8.0);
                         let mut across = !r.within_lines;
                         if ui.add(widgets::checkbox(&mut across, tl!("Across line breaks"))).changed() {
                             r.within_lines = !across;
                             changed = true;
                         }
-                        changed |= ui.add(widgets::checkbox(&mut r.this_page, tl!("This page only"))).changed();
                     });
+                    changed |= ui.add(widgets::checkbox(&mut r.this_page, tl!("This page only"))).changed();
                     if changed {
                         search_now = true;
                     }

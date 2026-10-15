@@ -366,3 +366,49 @@ fn a_search_can_preview_what_each_occurrence_would_become() {
     let found = find_replacing(&doc, None, "and", "$1", &opts()).unwrap();
     assert_eq!(found.occurrences[0].replacement, "$1");
 }
+
+#[test]
+fn a_row_that_ends_in_a_space_does_not_break_a_phrase_across_the_line() {
+    // Word writes the space at the end of a wrapped line; the phrase still reads with one space.
+    let para = "BT /F1 12 Tf 72 700 Td (The quick brown ) Tj 0 -14 Td (fox jumps over ) Tj 0 -14 Td (the lazy dog.) Tj ET";
+    let mut doc = doc_of(&[para], &[], "", "");
+    let found = find(&doc, None, "brown fox jumps", &opts()).unwrap();
+    assert_eq!(found.occurrences.len(), 1);
+    assert_eq!(found.occurrences[0].text, "brown fox jumps");
+    assert_eq!(found.occurrences[0].lines, vec![0, 1]);
+    let report = replace(&mut doc, None, "brown fox jumps", "red panda sleeps", &opts(), None).unwrap();
+    assert_eq!((report.replaced, report.failed.len()), (1, 0), "{:?}", report.failed);
+    assert_eq!(page_text(&doc, 0).join(" ").split_whitespace().collect::<Vec<_>>().join(" "), "The quick red panda sleeps over the lazy dog.");
+}
+
+#[test]
+fn a_phrase_across_a_break_in_joined_paragraphs_does_not_reflow_the_others() {
+    // Two paragraphs the grouping joins into one block (rows 14 pt apart, then a 26 pt gap): laying
+    // the block out again would run them together, so the match is edited line by line.
+    let two = "BT /F1 12 Tf 72 700 Td (The quick brown) Tj 0 -14 Td (fox jumps over) Tj 0 -26 Td (A second paragraph) Tj 0 -14 Td (with its own lines.) Tj ET";
+    let mut doc = doc_of(&[two], &[], "", "");
+    assert_eq!(crate::text_blocks(&doc, 0).unwrap().len(), 1, "joined into one block");
+    let before = crate::text_lines(&doc, 0).unwrap();
+    let report = replace(&mut doc, None, "brown fox", "red panda", &opts(), None).unwrap();
+    assert_eq!((report.replaced, report.failed.len()), (1, 0), "{:?}", report.failed);
+    let after = crate::text_lines(&doc, 0).unwrap();
+    assert_eq!(
+        after.iter().map(|l| l.text.trim()).collect::<Vec<_>>(),
+        vec!["The quick red panda", "jumps over", "A second paragraph", "with its own lines."]
+    );
+    // The other paragraph did not move, and the edited lines are on their own baselines.
+    for i in [2, 3] {
+        assert_eq!(after[i].rect, before[i].rect);
+    }
+    assert_eq!((after[0].baseline()[1], after[1].baseline()[1]), (before[0].baseline()[1], before[1].baseline()[1]));
+}
+
+#[test]
+fn the_box_of_a_match_inside_a_word_follows_the_letters_widths() {
+    // Helvetica 12 pt: the advance before "mmmm" is H e l l o ␠ i i i i ␠ = 3.722 em.
+    let doc = doc_of(&["BT /F1 12 Tf 72 700 Td (Hello iiii mmmm) Tj ET"], &[], "", "");
+    let o = &find(&doc, None, "mmmm", &opts()).unwrap().occurrences[0];
+    let (start, end) = (72.0 + 3.722 * 12.0, 72.0 + (3.722 + 3.332) * 12.0);
+    assert!((o.rect[0] - start).abs() < 2.5, "{:?} starts near {start}", o.rect);
+    assert!((o.rect[2] - end).abs() < 2.5, "{:?} ends near {end}", o.rect);
+}
