@@ -494,3 +494,17 @@ fn a_retyped_word_keeps_the_glyphs_its_line_shows_when_the_font_has_two_for_a_le
     let c = content(&doc);
     assert!(c.contains("ereht"), "the line's own \"e\" (code 0x65) is used: {c}");
 }
+
+#[test]
+fn two_words_swapped_between_placed_runs_are_set_in_place() {
+    // Each word its own run (words of one width), placed on a grid narrower than the runs'
+    // advances (a CJK grid shown through a Latin encoding): swapping two words sets each in the
+    // other's run, not one run grown by a moved word.
+    let mut doc = helvetica_page("BT /F1 12 Tf 72 700 Td (ab ) Tj 10 0 Td (de ) Tj 10 0 Td (ef ) Tj ET");
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text.trim_end(), "ab de ef");
+    replace_line(&mut doc, 0, 0, "de ab ef ").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text.trim_end(), "de ab ef");
+    let c = content(&doc).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(c.contains("(de ) Tj 10 0 Td (ab ) Tj 10 0 Td (ef ) Tj"), "{c}");
+}

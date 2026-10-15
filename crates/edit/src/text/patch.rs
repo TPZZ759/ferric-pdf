@@ -107,7 +107,7 @@ impl Run<'_> {
 
 /// Operators that move the text position to a new place (the operators after them don't flow on
 /// from the ones before).
-fn positions(op: &Op) -> bool {
+pub(super) fn positions(op: &Op) -> bool {
     matches!(op.op.as_slice(), b"Td" | b"TD" | b"Tm" | b"T*" | b"'" | b"\"" | b"BT" | b"ET")
 }
 
@@ -379,6 +379,55 @@ pub(super) fn patch_line(
     if steps.iter().all(|s| matches!(s, Step::Keep(_))) {
         return Ok(Patch::Same);
     }
+    let tokens = Tokens { units: &units, old: &old_tokens, new: &new_tokens };
+    let first = patch_steps(line, ops, shown, cx, &mut *fallback, &by_op, &tokens, &steps);
+    // Words rearranged (two swapped): the shortest edit script keeps one of them and moves the
+    // other into a run it wasn't in, which may not fit there. Set word for word in place instead,
+    // each word in the run of the one it replaces.
+    match (first, in_place(&a, &b)) {
+        (Err(e), Some(again)) if again != steps => patch_steps(line, ops, shown, cx, fallback, &by_op, &tokens, &again).map_err(|_| e),
+        (result, _) => result,
+    }
+}
+
+/// A line's units with its old words and spaces, and the new ones.
+struct Tokens<'a> {
+    units: &'a [Unit],
+    old: &'a [(Range<usize>, bool, String)],
+    new: &'a [(bool, String)],
+}
+
+/// The edit script that replaces each token by the one in its place (`None` unless both lists
+/// have their words and spaces in the same places).
+fn in_place(a: &[(bool, &str)], b: &[(bool, &str)]) -> Option<Vec<Step>> {
+    if a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.0 != y.0) {
+        return None;
+    }
+    let mut steps = Vec::new();
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if x.0 || x.1 == y.1 {
+            steps.push(Step::Keep(i));
+        } else {
+            steps.push(Step::Delete(i));
+            steps.push(Step::Insert(i));
+        }
+    }
+    Some(steps)
+}
+
+/// [`patch_line`] with the edit script `steps` from the line's tokens to the new ones.
+#[allow(clippy::too_many_arguments)]
+fn patch_steps(
+    line: &TextLine,
+    ops: &[Op],
+    shown: &[Shown],
+    cx: &Context,
+    fallback: WordFallback,
+    by_op: &HashMap<usize, &Shown>,
+    tokens: &Tokens,
+    steps: &[Step],
+) -> Result<Patch, &'static str> {
+    let (units, old_tokens, new_tokens) = (tokens.units, tokens.old, tokens.new);
     // The units the line will show, in order.
     let mut seq: Vec<Unit> = Vec::new();
     let mut deleted: Vec<Range<usize>> = Vec::new();
@@ -393,7 +442,7 @@ pub(super) fn patch_line(
     let mut in_region = false;
     // /ActualText spans deleted whole.
     let mut gone_spans: Vec<(usize, usize)> = Vec::new();
-    for step in &steps {
+    for step in steps {
         if matches!(step, Step::Keep(_)) {
             replaced = None;
             seq.append(&mut trail);
@@ -493,7 +542,7 @@ pub(super) fn patch_line(
         .filter(|t| !t.1 && t.2.chars().any(char::is_alphabetic) && t.2.chars().all(char::is_alphanumeric))
         .map(|t| t.0.clone())
         .collect();
-    let tracking = average_tracking(&units, &deleted).or_else(|| average_tracking(&units, &word_ranges)).unwrap_or(0.0);
+    let tracking = average_tracking(units, &deleted).or_else(|| average_tracking(units, &word_ranges)).unwrap_or(0.0);
     // Line operators that don't flow on from the one before (placed with Td, Tm, ...).
     let mut placed: Vec<usize> = Vec::new();
     let mut prev_op: Option<usize> = None;
@@ -699,12 +748,15 @@ pub(super) fn patch_line(
         }
         let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
         let mut advances: HashMap<usize, Option<f64>> = HashMap::new();
+        // Each operator's advance as the page shows it.
+        let mut olds: HashMap<usize, f64> = HashMap::new();
         let mut leads: HashMap<usize, f64> = HashMap::new();
         for &oi in line.ops.iter().filter(|oi| by_op.contains_key(oi)) {
             let now: Vec<&Unit> = per_op.remove(&oi).unwrap_or_default();
             leads.insert(oi, now.iter().take_while(|u| matches!(u.kind, Kind::Number(_))).map(|u| u.adv).sum());
             let before: Vec<&Unit> = units.iter().filter(|u| u.op == oi && !matches!(u.kind, Kind::Join)).collect();
             advances.insert(oi, (!now.is_empty()).then(|| now.iter().map(|u| u.adv).sum()));
+            olds.insert(oi, before.iter().map(|u| u.adv).sum());
             if same_units(&before, &now) {
                 continue;
             }
@@ -719,11 +771,11 @@ pub(super) fn patch_line(
         }
         let mut moved: HashMap<usize, f64> = HashMap::new();
         for (b_op, by) in moves {
-            if move_run(ops, &by_op, b_op, by, &mut edits).is_some() {
+            if move_run(ops, by_op, b_op, by, &mut edits).is_some() {
                 moved.insert(b_op, by);
             }
         }
-        match fits(line, ops, &by_op, &advances, &leads, &moved) {
+        match fits(line, ops, by_op, (&olds, &advances), &leads, &moved) {
             // A right-to-left line keeps its right edge: one that would end elsewhere is laid out
             // again (from the right).
             Ok(right) if line.rtl && (right - line.origin.frame.u[1]).abs() > line.size.max(1.0) * 0.05 => {
@@ -959,7 +1011,7 @@ fn fits(
     line: &TextLine,
     ops: &[Op],
     by_op: &HashMap<usize, &Shown>,
-    advances: &HashMap<usize, Option<f64>>,
+    (olds, advances): (&HashMap<usize, f64>, &HashMap<usize, Option<f64>>),
     leads: &HashMap<usize, f64>,
     moved: &HashMap<usize, f64>,
 ) -> Result<f64, (usize, f64)> {
@@ -976,7 +1028,10 @@ fn fits(
         let k = s.frame.kx;
         // The run's start and end along the line's baseline.
         let at = line.origin.frame.coords(s.frame.origin).0;
-        let (start_x, end_x) = (at + s.frame.u[0], at + s.frame.u[1]);
+        let start_x = at + s.frame.u[0];
+        // Where its advance ended (a trailing space or closing move included, as in the new
+        // advance), else where its glyphs did.
+        let end_x = olds.get(&oi).map_or(at + s.frame.u[1], |adv| start_x + adv * k);
         let flows = prev_op.is_some_and(|p| !ops.get(p + 1..oi).unwrap_or_default().iter().any(positions));
         prev_op = Some(oi);
         // A run whose placing move the patch changed starts where it now goes.
