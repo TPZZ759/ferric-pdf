@@ -428,3 +428,47 @@ fn every_copy_of_a_line_drawn_over_itself_is_patched_alike() {
     let c = content(&doc);
     assert_eq!(c.matches("BT").count(), 3, "{c}");
 }
+
+#[test]
+fn a_kerned_new_pair_takes_the_font_s_kerning_over_what_the_page_sets_after_its_first_glyph() {
+    use pdfcraft_cos::{Dict, ObjRef, Object, Stream};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Inter-Regular.ttf");
+    let face = pdfcraft_fonts::faces::Face::from_file(std::path::Path::new(path), "Inter", pdfcraft_fonts::faces::Source::LookAlike).unwrap();
+    let kern = face.kerning().expect("Inter kerns");
+    let n = |a: char, b: char| -kern.chars(a, b) * 1000.0;
+    assert!(n('A', 'V') > 5.0 && n('V', 'A') > 5.0 && n('T', 'A') > 5.0);
+    // Two pairs after "T" the font doesn't kern, set alike on the page.
+    let plain: Vec<char> = "hilmnbk".chars().filter(|c| n('T', *c).abs() < 0.5).take(2).collect();
+    assert_eq!(plain.len(), 2, "Inter kerns every candidate after T");
+    // The page kerns "AV" and "VA" as the font does (Chrome places every glyph at its kerned
+    // advance). "old" is retyped as "TA": what the page sets after "T" (nothing) says nothing about
+    // the kerned pair "TA".
+    let stream =
+        format!("BT /F1 20 Tf 72 700 Td [(A) {} (V)] TJ ( ) Tj [(V) {} (A)] TJ ( T{} T{} old) Tj ET", n('A', 'V'), n('V', 'A'), plain[0], plain[1]);
+    let mut doc = page_with(&stream, "<< /Font << /F1 5 0 R >> >>", &["<< >>".into()]);
+    let program = doc.add(Object::Stream(Stream::flate(Dict::new(), &std::fs::read(path).unwrap())));
+    let mut descriptor = Dict::new();
+    descriptor.set(b"Type".to_vec(), Object::name("FontDescriptor"));
+    descriptor.set(b"FontName".to_vec(), Object::name("Inter"));
+    descriptor.set(b"Flags".to_vec(), Object::Int(32));
+    descriptor.set(b"FontFile2".to_vec(), Object::Ref(program));
+    let mut font = Dict::new();
+    for (k, v) in [("Type", "Font"), ("Subtype", "TrueType"), ("BaseFont", "Inter"), ("Encoding", "WinAnsiEncoding")] {
+        font.set(k.as_bytes().to_vec(), Object::name(v));
+    }
+    font.set(b"FirstChar".to_vec(), Object::Int(32));
+    font.set(b"LastChar".to_vec(), Object::Int(126));
+    let widths = (32u8..=126).map(|c| Object::Real((face.advance(char::from(c)).unwrap_or(0.5) * 1000.0).round())).collect();
+    font.set(b"Widths".to_vec(), Object::Array(widths));
+    font.set(b"FontDescriptor".to_vec(), Object::Dict(descriptor));
+    doc.set(ObjRef::new(5, 0), Object::Dict(font));
+    let new = format!("AV VA T{} T{} TA", plain[0], plain[1]);
+    replace_line(&mut doc, 0, 0, &new).unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, new);
+    let ops = pdfcraft_content::parse(content(&doc).as_bytes()).ops;
+    let tj = ops.iter().rev().find(|o| o.is("TJ")).and_then(|o| o.operands.first()).and_then(Object::as_array).cloned().unwrap();
+    let at = tj.iter().position(|o| o.as_string().is_some_and(|s| s.bytes.ends_with(b"T"))).unwrap();
+    let between = tj.get(at + 1).and_then(Object::as_f64).unwrap();
+    assert!((between - n('T', 'A')).abs() < 1.0, "{tj:?}");
+}

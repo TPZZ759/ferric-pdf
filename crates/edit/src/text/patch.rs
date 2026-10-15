@@ -591,7 +591,19 @@ pub(super) fn patch_line(
                 at += len;
                 if let Some(a) = prev {
                     let kerned = || Some(-kern?(a, code) * 1000.0 + kern_tracking?);
-                    let n = cx.spacing.adjust(&key, a, code).or_else(kerned).unwrap_or(tracking) + extra;
+                    // The page's own setting of this very pair, else the font's kerning when the page
+                    // follows it and the font kerns the pair (what the page sets after the first glyph
+                    // of the pair elsewhere says nothing about a kerned pair), else what the page sets
+                    // after the first glyph, else the font's kerning, else the tracking.
+                    let kerns_pair = kern.is_some_and(|k| k(a, code).abs() * 1000.0 >= 5.0) && kern_tracking.is_some();
+                    let n = cx
+                        .spacing
+                        .pair(&key, a, code)
+                        .or_else(|| kerned().filter(|_| kerns_pair))
+                        .or_else(|| cx.spacing.after(&key, a))
+                        .or_else(kerned)
+                        .unwrap_or(tracking)
+                        + extra;
                     *new_pairs.entry(u.op).or_insert(0) += 1;
                     if n.abs() >= 0.5 {
                         push(Kind::Number(pdfcraft_content::num(n)), String::new(), run.number_advance(n));
