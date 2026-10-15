@@ -694,3 +694,19 @@ fn a_tagged_actual_text_span_replaced_whole_keeps_its_mcid_around_the_new_text()
         .collect();
     assert_eq!(String::from_utf8_lossy(&inside).replace(' ', ""), "Hithere", "{}", content(&doc));
 }
+
+#[test]
+fn a_patch_that_would_split_its_paragraph_lays_it_out_again() {
+    // Letters centred in table cells (each its own text object), close enough to read as one
+    // line. Swapping the narrow "l" and the wide "m" in place would leave a gap too wide after
+    // the "l" for the line to hold together; the paragraph is laid out again instead, and reads as
+    // one paragraph with the new text.
+    let mut doc = helvetica_page(
+        "BT /F1 16 Tf 439.37 524 Td (l) Tj ET BT /F1 16 Tf 466.4 524 Td (m) Tj ET BT /F1 16 Tf 500.5 524 Td (n) Tj ET BT /F1 16 Tf 532.4 524 Td (o) Tj ET",
+    );
+    assert_eq!(text_blocks(&doc, 0).unwrap().iter().map(|b| b.text.clone()).collect::<Vec<_>>(), ["l m n o"]);
+    replace_block(&mut doc, 0, 0, "m l n o").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_blocks(&doc, 0).unwrap().iter().map(|b| b.text.clone()).collect::<Vec<_>>(), ["m l n o"]);
+    assert!(text_lines(&doc, 0).unwrap().iter().all(|l| l.font == "F1"));
+}
