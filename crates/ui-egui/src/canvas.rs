@@ -543,6 +543,11 @@ impl DocView {
         }
     }
 
+    /// How many objects of the page are selected with the Edit tool (mixed selection).
+    pub fn objects_selected(&self) -> usize {
+        self.objects.count()
+    }
+
     /// Where `page` is drawn on screen this frame (`None` when it is not on screen).
     pub fn page_screen_rect(&self, page: usize) -> Option<Rect> {
         self.screen_xforms.iter().find(|(p, _)| *p == page).map(|(_, xf)| xf.rect)

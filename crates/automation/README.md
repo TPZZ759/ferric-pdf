@@ -85,6 +85,12 @@ moves 1–1000 references atomically in displayed points (right/down), preservin
 and fonts. A refusal changes nothing; success is one undo step. See
 [the selection and movement guide](../../docs/editing-multiple-objects.md) for limits and examples.
 
+Shapes (vector paths, inline images) are objects of kind `path` there. `shape_list` and `shape_edit`
+list and change them (move, resize, rotate, flip, style, delete); `object_align` lines up or
+distributes a selection as displayed; `object_arrange` changes the drawing order of shapes and images;
+`image_edit` also crops (`crop`, `crop_pixels`) and rotates by any angle. See
+[editing-objects.md](../../docs/editing-objects.md).
+
 ## Accessibility review record
 
 Open the original and edited PDFs as separate documents, then call

@@ -2266,3 +2266,28 @@ animation effects	Off	Выкл
 	This page is a scan. Recognize its text to edit it.	Эта страница — скан. Распознайте её текст, чтобы его редактировать.
 	Not now	Не сейчас
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Слово или строка скана сохраняет начертание скана. Щёлкните один раз по абзацу, чтобы отформатировать его.
+	Object	Объект
+	Fill color	Цвет заливки
+	Line width	Толщина линии
+	Rotate by (degrees)	Повернуть на (градусы)
+	Arrange	Порядок
+	Middle	По центру (вертикально)
+	Distribute horizontally	Распределить по горизонтали
+	Distribute vertically	Распределить по вертикали
+	Crop image	Обрезать изображение
+	Crop	Обрезать
+	Crop and discard hidden pixels	Обрезать и удалить скрытые пиксели
+	Align objects	Выровнять объекты
+	Distribute objects	Распределить объекты
+	Bring to front	На передний план
+	Bring forward	Переместить вперёд
+	Send backward	Переместить назад
+	Send to back	На задний план
+	Delete objects	Удалить объекты
+	Delete shape	Удалить фигуру
+	Transform shape	Преобразовать фигуру
+	Change shape style	Изменить стиль фигуры
+	Hides the rest. The pixels stay in the file.	Скрывает остальное. Пиксели остаются в файле.
+	The objects are already in place.	Объекты уже на своих местах.
+	Text cannot be deleted with the selection; select only shapes and images.	Текст нельзя удалить вместе с этим выделением; выберите только фигуры и изображения.
+	Select an object to delete.	Выберите объект для удаления.

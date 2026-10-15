@@ -189,6 +189,7 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
                 ui.label(tl!("Shift-click to select several objects. Drag empty space to select an area."));
             }
             ui.add_space(6.0);
+            crate::object_panel::section(app, ui, t);
         }
         format_section(app, ui, t);
     }

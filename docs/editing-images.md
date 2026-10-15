@@ -40,3 +40,16 @@ with the selected image; shared clips stay fixed without moving neighbouring tex
 the full placement rectangle used by `image_edit` and adds `visible_rect` for selection (null
 when fully clipped). `object_list` reports visible artwork bounds while keeping the original
 source indexes. A selection frame does not create, remove or enlarge the PDF's clipping path.
+
+## Crop, rotate by any angle, arrange
+
+With a picture selected, the Edit panel offers **Crop image**: type how much to trim from each side
+(in points, as displayed). The page previews the box that stays. **Crop** hides everything outside it
+with a clipping path around the picture, so the pixels remain in the file, the placement is
+unchanged and the crop is one undo step; cropping again can only trim further. **Crop and discard
+hidden pixels** cuts the pixels themselves: a smaller picture (JPEG stays JPEG, anything else
+becomes PNG) is embedded and drawn where that part was, while the original image object stays in the
+file for its other placements. `image_edit` takes the same two actions (`crop`, `crop_pixels`, with
+`rect` the part to keep in top-left-origin points). **Rotate by (degrees)** turns a picture about
+the centre of its visible frame by any angle (`image_edit` `rotate` with `degrees`). The panel's
+Arrange buttons change its place in the drawing order (see [editing-objects.md](editing-objects.md)).

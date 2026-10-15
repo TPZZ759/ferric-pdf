@@ -2353,3 +2353,28 @@ animation effects	Off	Désactivés
 	This page is a scan. Recognize its text to edit it.	Cette page est une numérisation. Reconnaissez son texte pour le modifier.
 	Not now	Pas maintenant
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Un mot ou une ligne d'une numérisation garde le lettrage de la numérisation. Cliquez une fois sur son paragraphe pour le mettre en forme.
+	Object	Objet
+	Fill color	Couleur de remplissage
+	Line width	Épaisseur du trait
+	Rotate by (degrees)	Pivoter de (degrés)
+	Arrange	Organiser
+	Middle	Milieu
+	Distribute horizontally	Répartir horizontalement
+	Distribute vertically	Répartir verticalement
+	Crop image	Rogner l’image
+	Crop	Rogner
+	Crop and discard hidden pixels	Rogner et supprimer les pixels masqués
+	Align objects	Aligner les objets
+	Distribute objects	Répartir les objets
+	Bring to front	Premier plan
+	Bring forward	Avancer
+	Send backward	Reculer
+	Send to back	Arrière-plan
+	Delete objects	Supprimer les objets
+	Delete shape	Supprimer la forme
+	Transform shape	Transformer la forme
+	Change shape style	Modifier le style de la forme
+	Hides the rest. The pixels stay in the file.	Masque le reste. Les pixels restent dans le fichier.
+	The objects are already in place.	Les objets sont déjà en place.
+	Text cannot be deleted with the selection; select only shapes and images.	Le texte ne peut pas être supprimé avec cette sélection ; ne sélectionnez que des formes et des images.
+	Select an object to delete.	Sélectionnez un objet à supprimer.

@@ -220,33 +220,8 @@ impl Automation {
     }
 
     pub(crate) fn object_move(&mut self, a: &Args) -> Result<Value> {
-        use pdfcraft_engine::{MAX_MOVE_OBJECTS, ObjectKind, ObjectTarget};
         let page = self.page(a)?;
-        let rows = a
-            .get("objects")
-            .and_then(Value::as_array)
-            .filter(|r| !r.is_empty() && r.len() <= MAX_MOVE_OBJECTS)
-            .ok_or_else(|| bad("objects must contain 1–1000 references from object_list"))?;
-        let mut targets = Vec::with_capacity(rows.len());
-        for row in rows {
-            let row = row.as_object().ok_or_else(|| bad("each object must contain kind and index"))?;
-            if row.keys().any(|k| k != "kind" && k != "index") {
-                return Err(bad("an object reference accepts only kind and index"));
-            }
-            let kind = match row.get("kind").and_then(Value::as_str) {
-                Some("added") => ObjectKind::Added,
-                Some("text") => ObjectKind::Text,
-                Some("image") => ObjectKind::Image,
-                _ => return Err(bad("object kind must be added, text or image (see object_list)")),
-            };
-            let index = row
-                .get("index")
-                .and_then(Value::as_u64)
-                .and_then(|i| i.checked_sub(1))
-                .and_then(|i| usize::try_from(i).ok())
-                .ok_or_else(|| bad("object index must be a positive integer from object_list"))?;
-            targets.push(ObjectTarget { kind, index });
-        }
+        let targets = crate::shapes::parse_targets(a, pdfcraft_engine::MAX_MOVE_OBJECTS)?;
         let delta = a
             .get("offset")
             .and_then(Value::as_array)

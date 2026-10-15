@@ -701,12 +701,16 @@ pub fn marks_present(doc: &Document) -> Vec<MarkKind> {
 }
 
 pub mod objects;
-pub use objects::{EditableObject, MAX_MOVE_OBJECTS, ObjectKind, ObjectTarget, editable_objects, move_objects};
+pub use objects::{EditableObject, MAX_MOVE_OBJECTS, ObjectKind, ObjectTarget, editable_objects, move_objects, move_objects_each};
+pub mod arrange;
+pub mod pageobj;
+pub use arrange::{Arrange, arrange_objects};
+pub use pageobj::{PathChange, PathObject, PathStyle, edit_path, edit_paths, path_objects};
 
 mod flatten;
 pub use flatten::{flatten, flatten_fill_sign};
 pub mod images;
-pub use images::{ImageChange, PageImage, change_image, page_images, reading_images, rect_to_rect, turn_about_centre};
+pub use images::{ImageChange, PageImage, change_image, page_images, reading_images, rect_to_rect, rotate_about_centre, turn_about_centre};
 pub mod bidi;
 mod fallback;
 mod geometry;
@@ -729,5 +733,7 @@ pub use added::{
     update_content,
 };
 
+#[cfg(test)]
+mod pageobj_tests;
 #[cfg(test)]
 mod tests;

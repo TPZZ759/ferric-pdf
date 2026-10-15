@@ -152,14 +152,37 @@ pub fn tools() -> Vec<ToolDef> {
             .with(schema(json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 }, "dpi": { "type": "number", "minimum": 1, "maximum": 600 },
                 "hide_text_block": { "type": "integer", "minimum": 1, "description": "Render an inline editor background without this paragraph (index from text_paragraphs). Does not modify the document." }
             }), &["doc", "page"])),
-        t("object_list", "List editable objects", "List existing paragraphs, Image/Form artwork and added content once, with source kind/index references, displayed rectangles and document generation. Indexes change when content changes; use generation in object_move to reject stale references.")
+        t("object_list", "List editable objects", "List existing paragraphs, Image/Form artwork, vector shapes and inline images (kind path) and added content once, with source kind/index references, displayed rectangles and document generation. Indexes change when content changes; use generation in object_move to reject stale references.")
             .ro().with(schema(json!({"doc":doc(),"page":{"type":"integer","minimum":1}}), &["doc","page"])),
         t("object_move", "Move objects together", "Atomically translate 1–1000 mixed references from object_list by [dx, dy] in displayed points (right/down). Preserves glyph codes, fonts, image data and relative spacing; success is one undo step. Clipping and vertical text are refused. A bad/stale reference refuses the entire move.")
             .with(schema(json!({"doc":doc(),"page":{"type":"integer","minimum":1},
                 "objects":{"type":"array","minItems":1,"maxItems":1000,"uniqueItems":true,"items":{
-                    "type":"object","properties":{"kind":{"type":"string","enum":["added","text","image"]},"index":{"type":"integer","minimum":1}},"required":["kind","index"],"additionalProperties":false}},
+                    "type":"object","properties":{"kind":{"type":"string","enum":["added","text","image","path"]},"index":{"type":"integer","minimum":1}},"required":["kind","index"],"additionalProperties":false}},
                 "offset":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
                 "generation":{"type":"integer","minimum":0,"description":"Use generation returned by object_list to reject a stale selection."}}), &["doc","page","objects","offset"])),
+        t("shape_list", "List vector shapes", "The vector paths (fill/stroke groups) and inline images a page draws (Edit a PDF ▸ Edit object): number, type, visible rect (top-left-origin points), fill and stroke colours (#RRGGBB, other for patterns, null if not painted), line width, editable and clips (the shape also clips what follows; it can be deleted only). Numbers count paths and inline images in drawing order; take them from a fresh call.")
+            .ro()
+            .cmd("edit.edit_text")
+            .with(schema(json!({"doc":doc(),"page":{"type":"integer","minimum":1}}), &["doc","page"])),
+        t("shape_edit", "Edit a vector shape", "Change one vector shape or inline image (number from shape_list): action move (offset [dx, dy] in displayed points, right/down), resize (rect: the new box), rotate (degrees clockwise, default 90, about the centre), flip_horizontal, flip_vertical, style (fill and/or stroke as #RRGGBB, a colour name or none; line_width in points; inline images have none) or delete. A group the shape is alone in moves with it, clip included. Everything else on the page is left as it was. Undoable.")
+            .cmd("edit.edit_text")
+            .with(schema(json!({"doc":doc(),"page":{"type":"integer","minimum":1},"shape":{"type":"integer","minimum":1},
+                "action":{"type":"string","enum":["move","resize","rotate","flip_horizontal","flip_vertical","style","delete"]},
+                "offset":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+                "rect":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},
+                "degrees":{"type":"number"},"fill":{"type":"string"},"stroke":{"type":"string"},"line_width":{"type":"number","minimum":0,"maximum":10000}}), &["doc","page","shape","action"])),
+        t("object_align", "Align or distribute objects", "Line up 2–1000 objects from object_list as displayed: align left, center (horizontal centres), right, top, middle (vertical centres) or bottom to the selection's edges, or distribute_horizontal / distribute_vertical (three or more) to equal gaps between the outermost objects. Atomic; one undo step. Objects already in place are not touched.")
+            .with(schema(json!({"doc":doc(),"page":{"type":"integer","minimum":1},
+                "objects":{"type":"array","minItems":2,"maxItems":1000,"uniqueItems":true,"items":{
+                    "type":"object","properties":{"kind":{"type":"string","enum":["added","text","image","path"]},"index":{"type":"integer","minimum":1}},"required":["kind","index"],"additionalProperties":false}},
+                "align":{"type":"string","enum":["left","center","right","top","middle","bottom","distribute_horizontal","distribute_vertical"]},
+                "generation":{"type":"integer","minimum":0,"description":"Use generation returned by object_list to reject a stale selection."}}), &["doc","page","objects","align"])),
+        t("object_arrange", "Arrange objects (z-order)", "Change the drawing order of shapes and images (kind path or image from object_list): front, forward (one step), backward or back. The page content is reordered with each object's inherited state (transform, colours, line style, transparency, clips) kept, so nothing changes look; text counts as a step but is not itself moved. Objects inside a layer are refused. One undo step.")
+            .with(schema(json!({"doc":doc(),"page":{"type":"integer","minimum":1},
+                "objects":{"type":"array","minItems":1,"maxItems":1000,"uniqueItems":true,"items":{
+                    "type":"object","properties":{"kind":{"type":"string","enum":["image","path"]},"index":{"type":"integer","minimum":1}},"required":["kind","index"],"additionalProperties":false}},
+                "order":{"type":"string","enum":["front","forward","backward","back"]},
+                "generation":{"type":"integer","minimum":0}}), &["doc","page","objects","order"])),
         t("text_extract", "Extract text", "Extract the text of some or all pages, in reading order. With rect, only the text inside that rectangle on each page, as Column select takes it: one row per visual line, side-by-side pieces (table cells) separated by a tab.")
             .ro()
             .cmd("edit.column_select")
@@ -1160,14 +1183,15 @@ pub fn tools() -> Vec<ToolDef> {
             .ro()
             .cmd("edit.edit_text")
             .with(schema(json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 } }), &["doc", "page"])),
-        t("image_edit", "Edit an image", "Change one of a page's images (number from page_images): action move (rect: new full placement box in top-left-origin points, based on page_images.rect), rotate (quarters clockwise, default 1), flip_horizontal, flip_vertical, replace (path: an image file, drawn in the same place) or delete. Undoable. The selected image crop transforms with its pixels, isolating shared path scopes while retaining neighboring painting. Text-outline clips return a clear error. Rotation/flip use the visible centre. Form artwork supports move/resize/rotate/flip/delete as a group; replace and image_save only support raster images.")
+        t("image_edit", "Edit an image", "Change one of a page's images (number from page_images): action move (rect: new full placement box in top-left-origin points, based on page_images.rect), rotate (quarters clockwise, default 1, or degrees: any angle), crop (rect: the part to keep in top-left-origin points; hides the rest with a clipping path and keeps the pixels), crop_pixels (rect: the same, but discards the hidden pixels), flip_horizontal, flip_vertical, replace (path: an image file, drawn in the same place) or delete. Undoable. The selected image crop transforms with its pixels, isolating shared path scopes while retaining neighboring painting. Text-outline clips return a clear error. Rotation/flip use the visible centre. Form artwork supports move/resize/rotate/flip/delete as a group; replace and image_save only support raster images.")
             .cmd("edit.edit_text")
             .with(schema(
                 json!({
                     "doc": doc(),
                     "page": { "type": "integer", "minimum": 1 },
                     "image": { "type": "integer", "minimum": 1 },
-                    "action": { "type": "string", "enum": ["move", "rotate", "flip_horizontal", "flip_vertical", "replace", "delete"] },
+                    "action": { "type": "string", "enum": ["move", "rotate", "flip_horizontal", "flip_vertical", "replace", "delete", "crop", "crop_pixels"] },
+                    "degrees": { "type": "number", "description": "rotate: any angle clockwise instead of quarters." },
                     "rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                     "quarters": { "type": "integer" },
                     "path": { "type": "string" },

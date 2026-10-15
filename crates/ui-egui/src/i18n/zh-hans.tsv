@@ -2317,3 +2317,28 @@ animation effects	Off	关
 	This page is a scan. Recognize its text to edit it.	此页面是扫描件。识别其中的文本即可编辑。
 	Not now	以后再说
 	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	扫描件中的单词或行保留扫描件的字形。单击一次其段落即可设置格式。
+	Object	对象
+	Fill color	填充颜色
+	Line width	线宽
+	Rotate by (degrees)	旋转角度（度）
+	Arrange	排列
+	Middle	垂直居中
+	Distribute horizontally	水平分布
+	Distribute vertically	垂直分布
+	Crop image	裁剪图像
+	Crop	裁剪
+	Crop and discard hidden pixels	裁剪并丢弃隐藏的像素
+	Align objects	对齐对象
+	Distribute objects	分布对象
+	Bring to front	置于顶层
+	Bring forward	上移一层
+	Send backward	下移一层
+	Send to back	置于底层
+	Delete objects	删除对象
+	Delete shape	删除形状
+	Transform shape	变换形状
+	Change shape style	更改形状样式
+	Hides the rest. The pixels stay in the file.	隐藏其余部分。像素仍保留在文件中。
+	The objects are already in place.	对象已在原位。
+	Text cannot be deleted with the selection; select only shapes and images.	无法通过此选择删除文本；请只选择形状和图像。
+	Select an object to delete.	请选择要删除的对象。

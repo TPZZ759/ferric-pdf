@@ -19,6 +19,8 @@ pub enum ObjectKind {
     Added,
     Text,
     Image,
+    /// A vector path or an inline image of the page content (see `pageobj`).
+    Path,
 }
 
 impl ObjectKind {
@@ -27,6 +29,7 @@ impl ObjectKind {
             Self::Added => "added",
             Self::Text => "text",
             Self::Image => "image",
+            Self::Path => "path",
         }
     }
 }
@@ -89,6 +92,14 @@ pub fn editable_objects(doc: &Document, page: usize) -> Result<Vec<EditableObjec
             text: None,
         });
     }
+    for p in crate::pageobj::selectable_paths(doc, page)?.into_iter().filter(|p| p.editable) {
+        objects.push(EditableObject {
+            target: ObjectTarget { kind: ObjectKind::Path, index: p.index },
+            rect: p.visible_rect,
+            content_type: if p.inline_image { "inline_image" } else { "path" },
+            text: None,
+        });
+    }
     if objects.len() > MAX_PAGE_OBJECTS {
         return Err(EditError::Invalid("this page has too many objects to select together".into()));
     }
@@ -124,9 +135,85 @@ pub fn move_objects(doc: &mut Document, page: usize, targets: &[ObjectTarget], o
     let mut work = doc.clone();
     crate::text::translate_blocks(&mut work, page, &indexes(ObjectKind::Text), offset)?;
     crate::images::translate_images(&mut work, page, &indexes(ObjectKind::Image), offset)?;
-    translate_added(&mut work, page, &indexes(ObjectKind::Added), offset)?;
+    let shapes: Vec<_> = indexes(ObjectKind::Path)
+        .into_iter()
+        .map(|i| (i, crate::pageobj::PathChange::Transform(Matrix::translate(offset[0], offset[1]).0)))
+        .collect();
+    crate::pageobj::edit_paths(&mut work, page, &shapes)?;
+    let added: Vec<_> = indexes(ObjectKind::Added).into_iter().map(|i| (i, offset)).collect();
+    translate_added(&mut work, page, &added)?;
     // Placement operators add to size/depth/work budgets, and moving paragraphs can change
     // their grouping. Keep the resulting inventory usable; refuse before swapping otherwise.
+    editable_objects(&work, page)?;
+    *doc = work;
+    Ok(())
+}
+
+/// Move objects by an offset of their own each (align and distribute) as one atomic operation.
+/// Offsets are user-space vectors; zero offsets are skipped. A refusal leaves the document as it
+/// was. Text paragraphs share an offset per pass and are found again between passes by their
+/// text and place, because moving one paragraph can regroup its neighbours.
+pub fn move_objects_each(doc: &mut Document, page: usize, moves: &[(ObjectTarget, [f64; 2])]) -> Result<(), EditError> {
+    if moves.is_empty() || moves.len() > MAX_MOVE_OBJECTS {
+        return Err(EditError::Invalid("select between 1 and 1000 objects to move".into()));
+    }
+    let inventory: BTreeMap<_, _> = editable_objects(doc, page)?.into_iter().map(|o| (o.target, o)).collect();
+    let mut unique = BTreeSet::new();
+    let mut live = Vec::new();
+    for (target, offset) in moves {
+        if !unique.insert(*target) {
+            return Err(EditError::Invalid("an object was selected more than once".into()));
+        }
+        if !offset.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORDINATE) {
+            return Err(EditError::Invalid("the move must be finite".into()));
+        }
+        let object =
+            inventory.get(target).ok_or_else(|| EditError::Invalid("a selected object no longer exists; select the objects again".into()))?;
+        let r = object.rect;
+        if !valid_rect([r[0] + offset[0], r[1] + offset[1], r[2] + offset[0], r[3] + offset[1]]) {
+            return Err(EditError::Invalid("the object move is too large".into()));
+        }
+        if *offset != [0.0, 0.0] {
+            live.push((*target, *offset, object.clone()));
+        }
+    }
+    if live.is_empty() {
+        return Err(EditError::Invalid("the objects are already in place".into()));
+    }
+    let mut work = doc.clone();
+    // Text first: paragraph numbers can shift after each pass, so find each again by its text.
+    let mut groups: Vec<([f64; 2], Vec<EditableObject>)> = Vec::new();
+    for (target, offset, object) in live.iter().filter(|(t, _, _)| t.kind == ObjectKind::Text) {
+        let _ = target;
+        match groups.iter_mut().find(|(o, _)| o == offset) {
+            Some((_, list)) => list.push(object.clone()),
+            None => groups.push((*offset, vec![object.clone()])),
+        }
+    }
+    if groups.len() > 64 {
+        return Err(EditError::Invalid("too many different text moves at once".into()));
+    }
+    for (offset, objects) in groups {
+        let current = editable_objects(&work, page)?;
+        let mut indexes = Vec::new();
+        for old in objects {
+            let mut found = current.iter().filter(|o| {
+                o.target.kind == ObjectKind::Text && o.text == old.text && o.rect.iter().zip(old.rect).all(|(a, b)| (a - b).abs() < 0.01)
+            });
+            let object = found.next().ok_or_else(|| EditError::Invalid("a text object changed while moving; select again".into()))?;
+            if found.next().is_some() {
+                return Err(EditError::Invalid("two identical text objects cannot be moved separately".into()));
+            }
+            indexes.push(object.target.index);
+        }
+        crate::text::translate_blocks(&mut work, page, &indexes, offset)?;
+    }
+    let pick = |kind| live.iter().filter(|(t, _, _)| t.kind == kind).map(|(t, o, _)| (t.index, *o)).collect::<Vec<_>>();
+    crate::images::translate_images_each(&mut work, page, &pick(ObjectKind::Image))?;
+    let shapes: Vec<_> =
+        pick(ObjectKind::Path).into_iter().map(|(i, o)| (i, crate::pageobj::PathChange::Transform(Matrix::translate(o[0], o[1]).0))).collect();
+    crate::pageobj::edit_paths(&mut work, page, &shapes)?;
+    translate_added(&mut work, page, &pick(ObjectKind::Added))?;
     editable_objects(&work, page)?;
     *doc = work;
     Ok(())
@@ -231,8 +318,8 @@ fn added_geometry(doc: &Document, page: usize) -> Result<(Pieces, Vec<AddedGeome
     Ok((pieces, geometry))
 }
 
-fn translate_added(doc: &mut Document, page: usize, indexes: &[usize], offset: [f64; 2]) -> Result<(), EditError> {
-    if indexes.is_empty() {
+fn translate_added(doc: &mut Document, page: usize, moves: &[(usize, [f64; 2])]) -> Result<(), EditError> {
+    if moves.is_empty() {
         return Ok(());
     }
     let p = pdfcraft_model::pages(doc).into_iter().nth(page).ok_or(EditError::NoSuchPage(page))?;
@@ -241,14 +328,14 @@ fn translate_added(doc: &mut Document, page: usize, indexes: &[usize], offset: [
     let ops = pieces.parse().ops;
     let mut replacements = BTreeMap::new();
     let mut parameters = Vec::new();
-    let linear = |inverse: Matrix| {
+    let linear = |inverse: Matrix, offset: [f64; 2]| {
         let [a, b, c, d, _, _] = inverse.0;
         [a * offset[0] + c * offset[1], b * offset[0] + d * offset[1]]
     };
-    for index in indexes {
+    for (index, offset) in moves {
         let g = geometry.get(*index).ok_or_else(|| EditError::Invalid("a selected added item no longer exists".into()))?;
-        let delta = linear(g.origin.then(&g.outside).invert().ok_or_else(|| EditError::Invalid("an added item has no area".into()))?);
-        let outer_delta = linear(g.outside.invert().ok_or_else(|| EditError::Invalid("an added item has no area".into()))?);
+        let delta = linear(g.origin.then(&g.outside).invert().ok_or_else(|| EditError::Invalid("an added item has no area".into()))?, *offset);
+        let outer_delta = linear(g.outside.invert().ok_or_else(|| EditError::Invalid("an added item has no area".into()))?, *offset);
         let current = g.current.then(&Matrix([1.0, 0.0, 0.0, 1.0, outer_delta[0], outer_delta[1]]));
         let r = g.local_rect;
         let rect = [r[0] + delta[0], r[1] + delta[1], r[2] + delta[0], r[3] + delta[1]];
@@ -290,7 +377,7 @@ fn translate_added(doc: &mut Document, page: usize, indexes: &[usize], offset: [
 
 /// A missing or undecodable preceding stream can hide graphics state that affects every
 /// later item. Refuse group editing rather than inventing an inventory from partial data.
-fn checked_streams(doc: &Document, page: usize) -> Result<Vec<(Object, Vec<u8>)>, EditError> {
+pub(crate) fn checked_streams(doc: &Document, page: usize) -> Result<Vec<(Object, Vec<u8>)>, EditError> {
     let p = pdfcraft_model::pages(doc).into_iter().nth(page).ok_or(EditError::NoSuchPage(page))?;
     let contents = match p.dict.get(b"Contents") {
         None => Vec::new(),

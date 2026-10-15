@@ -23,6 +23,7 @@ pub mod dates;
 pub mod export;
 pub mod js;
 pub mod links;
+mod object_layout;
 pub mod ocr;
 pub mod optimizer;
 pub mod signature_image;
@@ -58,7 +59,9 @@ pub use pdfcraft_edit::{BlockStyle, PageImage, RangeStyle, TextBlock, TextLine, 
 pub use pdfcraft_measure as measure;
 pub use pdfcraft_xfa::Report as XfaLayout;
 
-pub use pdfcraft_edit::{EditableObject, MAX_MOVE_OBJECTS, ObjectKind, ObjectTarget};
+pub use object_layout::ObjectAlign;
+pub use pdfcraft_edit::{Arrange, EditableObject, MAX_MOVE_OBJECTS, ObjectKind, ObjectTarget, PathChange, PathObject, PathStyle};
+pub use pdfcraft_edit::{rect_to_rect, rotate_about_centre, turn_about_centre};
 
 /// A change to an existing page image.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +73,12 @@ pub enum ImageEdit {
     Flip {
         horizontal: bool,
     },
+    /// Degrees clockwise about its centre (any angle).
+    RotateBy(f64),
+    /// Hide what is outside this user-space box with a clipping path; the pixels stay in the file.
+    Crop([f64; 4]),
+    /// Keep only the pixels inside this user-space box: a new, smaller picture takes the place.
+    CropPixels([f64; 4]),
     /// Draw this image file (PNG, JPEG, TIFF, GIF, BMP, JPEG 2000) in its place.
     Replace {
         name: String,
@@ -212,6 +221,9 @@ fn scope_of(edit: &Edit) -> Scope {
         // Page content, resources and added content/marks only: the page tree, annotations,
         // fields, links and document metadata are untouched (see `refresh_content`).
         Edit::MoveObjects { .. }
+        | Edit::MoveObjectsEach { .. }
+        | Edit::ArrangeObjects { .. }
+        | Edit::EditPageShape { .. }
         | Edit::EditTextLine { .. }
         | Edit::EditTextWord { .. }
         | Edit::EditTextBlock { .. }
@@ -1304,6 +1316,24 @@ pub enum Edit {
         objects: Vec<ObjectTarget>,
         offset: [f64; 2],
     },
+    /// Move objects by an offset each (align and distribute), user-space vectors.
+    MoveObjectsEach {
+        page: usize,
+        moves: Vec<(ObjectTarget, [f64; 2])>,
+        distribute: bool,
+    },
+    /// Change the drawing order of shapes and images.
+    ArrangeObjects {
+        page: usize,
+        objects: Vec<ObjectTarget>,
+        how: Arrange,
+    },
+    /// Change one vector shape or inline image of the page (index from `Document::path_objects`).
+    EditPageShape {
+        page: usize,
+        index: usize,
+        change: PathChange,
+    },
     /// Edit text in a paragraph box: replace paragraph `block` (from `Document::text_blocks`),
     /// rewrapped to the box's width.
     EditTextBlock {
@@ -1599,6 +1629,16 @@ pub const EDIT_LABELS: &[&str] = &[
     "Load document font",
     "Move object",
     "Move objects",
+    "Align objects",
+    "Distribute objects",
+    "Bring to front",
+    "Bring forward",
+    "Send backward",
+    "Send to back",
+    "Transform shape",
+    "Change shape style",
+    "Delete shape",
+    "Crop image",
     "Move image",
     "Rotate image",
     "Flip image",
@@ -1723,9 +1763,23 @@ impl Edit {
             Edit::EditTextLine { .. } | Edit::EditTextWord { .. } | Edit::EditTextBlock { .. } => Label::of("Edit text"),
             Edit::RegisterTextFont { .. } => Label::of("Load document font"),
             Edit::MoveObjects { objects, .. } => plural("Move object", "Move objects", objects.len()),
+            Edit::MoveObjectsEach { distribute: true, .. } => Label::of("Distribute objects"),
+            Edit::MoveObjectsEach { .. } => Label::of("Align objects"),
+            Edit::ArrangeObjects { how, .. } => Label::of(match how {
+                Arrange::Front => "Bring to front",
+                Arrange::Forward => "Bring forward",
+                Arrange::Backward => "Send backward",
+                Arrange::Back => "Send to back",
+            }),
+            Edit::EditPageShape { change, .. } => Label::of(match change {
+                PathChange::Transform(_) => "Transform shape",
+                PathChange::Style(_) => "Change shape style",
+                PathChange::Delete => "Delete shape",
+            }),
             Edit::EditPageImage { change, .. } => Label::of(match change {
                 ImageEdit::Move(_) => "Move image",
-                ImageEdit::Rotate(_) => "Rotate image",
+                ImageEdit::Rotate(_) | ImageEdit::RotateBy(_) => "Rotate image",
+                ImageEdit::Crop(_) | ImageEdit::CropPixels(_) => "Crop image",
                 ImageEdit::Flip { .. } => "Flip image",
                 ImageEdit::Replace { .. } => "Replace image",
                 ImageEdit::Delete => "Delete image",
@@ -1879,6 +1933,9 @@ fn check_permission(edit: &Edit, p: &pdfcraft_cos::Permissions) -> Result<(), Ed
         | Edit::AddImage { .. }
         | Edit::UpdateContent { .. }
         | Edit::MoveObjects { .. }
+        | Edit::MoveObjectsEach { .. }
+        | Edit::ArrangeObjects { .. }
+        | Edit::EditPageShape { .. }
         | Edit::DeleteContent { .. }
         | Edit::ReplaceImage { .. }
         | Edit::ClearRedactions
@@ -2227,11 +2284,19 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
                     }
                     pdfcraft_edit::ImageChange::Replace(embed_image(doc, name, bytes)?.0)
                 }
+                ImageEdit::RotateBy(degrees) => {
+                    pdfcraft_edit::ImageChange::Transform(pdfcraft_edit::rotate_about_centre(img.visible_rect.unwrap_or(img.rect), *degrees))
+                }
+                ImageEdit::Crop(rect) => pdfcraft_edit::ImageChange::Crop(*rect),
+                ImageEdit::CropPixels(rect) => object_layout::crop_pixels(doc, &img, *rect)?,
                 ImageEdit::Delete => pdfcraft_edit::ImageChange::Delete,
             };
             pdfcraft_edit::change_image(doc, *page, *index, &c)?;
         }
         Edit::MoveObjects { page, objects, offset } => pdfcraft_edit::move_objects(doc, *page, objects, *offset)?,
+        Edit::MoveObjectsEach { page, moves, .. } => pdfcraft_edit::move_objects_each(doc, *page, moves)?,
+        Edit::ArrangeObjects { page, objects, how } => pdfcraft_edit::arrange_objects(doc, *page, objects, *how)?,
+        Edit::EditPageShape { page, index, change } => pdfcraft_edit::edit_path(doc, *page, *index, change)?,
         Edit::EditTextBlock { page, block, text, style } => {
             pdfcraft_edit::rewrite_block(doc, *page, *block, Some(text), style)?;
         }
@@ -3410,6 +3475,7 @@ impl Session {
                 e,
                 Edit::AddText { .. } | Edit::AddImage { .. } | Edit::UpdateContent { .. } | Edit::DeleteContent { .. } | Edit::ReplaceImage { .. }
             ) || matches!(e, Edit::MoveObjects { objects, .. } if objects.iter().any(|o| o.kind == ObjectKind::Added))
+                || matches!(e, Edit::MoveObjectsEach { moves, .. } if moves.iter().any(|(o, _)| o.kind == ObjectKind::Added))
         });
         let touches_marks = edit.is_none_or(|e| {
             matches!(e, Edit::AddHeaderFooter { .. } | Edit::AddWatermark { .. } | Edit::AddBackground { .. } | Edit::RemoveMarks { .. })
