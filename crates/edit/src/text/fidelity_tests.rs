@@ -570,3 +570,26 @@ fn invisible_words_not_over_an_image_are_patched_and_stay_invisible() {
     let c = content(&doc);
     assert!(c.contains("3 Tr") && c.contains("PCConf 80"), "{c}");
 }
+
+#[test]
+fn a_standard_stand_in_in_a_styled_paragraph_matches_the_source_s_capitals() {
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    // A styled paragraph (Helvetica, then a subset with "a" and "b" only and small capitals): a
+    // "z" the subset lacks, with no face to draw it with here, is set in Helvetica at the size
+    // that matches the subset's capitals (500 / 718 of 12 pt, at most a quarter smaller: 9 pt).
+    let mut doc = page_with(
+        "BT /F1 12 Tf 72 700 Td (Hi ) Tj /F2 12 Tf (ab) Tj ET",
+        "<< /Font << /F1 5 0 R /F2 6 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding /FontDescriptor 7 0 R >>".into(),
+            "<< /Type /FontDescriptor /FontName /ABCDEF+Arial /Flags 32 /CapHeight 500 /Ascent 900 /Descent -200 /ItalicAngle 0 /StemV 80 /FontBBox [0 -200 1000 900] >>".into(),
+        ],
+    );
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "Hi ab");
+    replace_block(&mut doc, 0, 0, "Hi abz").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "Hi abz");
+    let c = content(&doc);
+    assert!(c.contains("/PCEdHelvetica 9 Tf"), "{c}");
+}
