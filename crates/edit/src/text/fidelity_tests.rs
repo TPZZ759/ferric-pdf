@@ -593,3 +593,14 @@ fn a_standard_stand_in_in_a_styled_paragraph_matches_the_source_s_capitals() {
     let c = content(&doc);
     assert!(c.contains("/PCEdHelvetica 9 Tf"), "{c}");
 }
+
+#[test]
+fn the_same_text_set_again_further_along_is_not_a_copy() {
+    // The same words drawn again 28 pt further along (overlapping boxes, as columns of vertical
+    // text read as horizontal runs do): only the edited one changes.
+    let mut doc = helvetica_page("BT /F1 12 Tf 72 700 Td (Hello world) Tj ET BT /F1 12 Tf 100 700 Td (Hello world) Tj ET");
+    replace_block(&mut doc, 0, 0, "Hello dlrow").unwrap();
+    let doc = reopen(&doc);
+    let texts: Vec<String> = text_lines(&doc, 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert_eq!(texts, ["Hello dlrow", "Hello world"]);
+}

@@ -2581,7 +2581,7 @@ fn coincident_ops(lines: &[TextLine], members: &[&TextLine]) -> std::collections
     for l in lines {
         // Overlap is measured between the lines' own (frame-aligned) boxes: the bounding boxes of
         // neighbouring lines of rotated text overlap, the lines themselves don't.
-        let covered = members.iter().any(|m| geometry::overlap(&m.origin.frame, &l.origin.frame) > 0.5);
+        let covered = members.iter().any(|m| shared_area(m, l) > 0.5);
         if covered {
             drop.extend(l.ops.iter().copied());
         }
@@ -2589,16 +2589,35 @@ fn coincident_ops(lines: &[TextLine], members: &[&TextLine]) -> std::collections
     drop
 }
 
+/// How much of the smaller of two lines' boxes the other covers: their own (frame-aligned) boxes,
+/// as [`geometry::overlap`] measures them; for vertical lines (whose frames run along the line's
+/// advance) their bounding boxes.
+fn shared_area(a: &TextLine, b: &TextLine) -> f64 {
+    if !(a.vertical || b.vertical) {
+        return geometry::overlap(&a.origin.frame, &b.origin.frame);
+    }
+    let (ra, rb) = (a.rect, b.rect);
+    let w = (ra[2].min(rb[2]) - ra[0].max(rb[0])).max(0.0);
+    let h = (ra[3].min(rb[3]) - ra[1].max(rb[1])).max(0.0);
+    let smaller = ((ra[2] - ra[0]) * (ra[3] - ra[1])).min((rb[2] - rb[0]) * (rb[3] - rb[1]));
+    if smaller > 1e-9 && (w * h).is_finite() { w * h / smaller } else { 0.0 }
+}
+
 /// The other lines drawn over line `index` with the same text: a fake-bold second copy, a shadow,
-/// an outline in another colour or font. Their own boxes cover more than half of the smaller one,
-/// as in [`coincident_ops`].
+/// an outline in another colour or font. They start less than half an em away, and their own boxes
+/// cover more than half of the smaller one, as in [`coincident_ops`].
 fn line_copies(lines: &[TextLine], index: usize) -> Vec<usize> {
     let Some(target) = lines.get(index) else { return Vec::new() };
     let text = target.text.trim();
     lines
         .iter()
         .enumerate()
-        .filter(|(i, l)| *i != index && !l.scanned && l.text.trim() == text && geometry::overlap(&target.origin.frame, &l.origin.frame) > 0.5)
+        .filter(|(i, l)| {
+            // Drawn from nearly the same place (fake bold and shadows are offset by a fraction of an
+            // em): runs of the same text set side by side in columns are not copies.
+            let (dx, dy) = (l.origin.x - target.origin.x, l.origin.baseline - target.origin.baseline);
+            *i != index && !l.scanned && l.text.trim() == text && dx.hypot(dy) < target.size.max(1.0) * 0.5 && shared_area(target, l) > 0.5
+        })
         .map(|(i, _)| i)
         .collect()
 }
