@@ -866,6 +866,8 @@ fn content_page(edit: &Edit) -> Option<usize> {
         | Edit::UpdateContent { page, .. }
         | Edit::DeleteContent { page, .. }
         | Edit::ReplaceImage { page, .. } => Some(*page),
+        // One occurrence changes one page; replacing many may change any.
+        Edit::FindReplace { only: Some((page, _)), .. } => Some(*page),
         _ => None,
     }
 }

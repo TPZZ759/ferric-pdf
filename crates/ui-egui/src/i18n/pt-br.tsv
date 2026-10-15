@@ -2392,3 +2392,19 @@ animation effects	Off	Desativados
 	The objects are already in place.	Os objetos já estão no lugar.
 	Text cannot be deleted with the selection; select only shapes and images.	O texto não pode ser excluído com esta seleção; selecione apenas formas e imagens.
 	Select an object to delete.	Selecione um objeto para excluir.
+
+# Edit text ▸ Find and replace
+	Find and replace	Localizar e substituir
+	Find and replace…	Localizar e substituir…
+	Replace with	Substituir por
+	Regular expression	Expressão regular
+	Across line breaks	Entre quebras de linha
+	This page only	Somente esta página
+	Match {c} of {n}	Resultado {c} de {n}
+	Previous match	Resultado anterior
+	Next match	Próximo resultado
+	Find next	Localizar próximo
+	Replace all	Substituir tudo
+	Replaced {n}	Substituídos: {n}
+	Replaced {n}, could not replace {failed}	Substituídos: {n}; não foi possível substituir: {failed}
+	Could not replace {n}:	Não foi possível substituir {n}:

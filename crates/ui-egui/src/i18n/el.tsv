@@ -2394,3 +2394,19 @@ animation effects	Off	Ανενεργά
 	The objects are already in place.	Τα αντικείμενα είναι ήδη στη θέση τους.
 	Text cannot be deleted with the selection; select only shapes and images.	Το κείμενο δεν μπορεί να διαγραφεί με αυτή την επιλογή· επιλέξτε μόνο σχήματα και εικόνες.
 	Select an object to delete.	Επιλέξτε ένα αντικείμενο για διαγραφή.
+
+# Edit text ▸ Find and replace
+	Find and replace	Εύρεση και αντικατάσταση
+	Find and replace…	Εύρεση και αντικατάσταση…
+	Replace with	Αντικατάσταση με
+	Regular expression	Κανονική έκφραση
+	Across line breaks	Πέρα από αλλαγές γραμμής
+	This page only	Μόνο αυτή η σελίδα
+	Match {c} of {n}	Αποτέλεσμα {c} από {n}
+	Previous match	Προηγούμενο αποτέλεσμα
+	Next match	Επόμενο αποτέλεσμα
+	Find next	Εύρεση επόμενου
+	Replace all	Αντικατάσταση όλων
+	Replaced {n}	Αντικαταστάθηκαν: {n}
+	Replaced {n}, could not replace {failed}	Αντικαταστάθηκαν: {n}· δεν ήταν δυνατή η αντικατάσταση: {failed}
+	Could not replace {n}:	Δεν ήταν δυνατή η αντικατάσταση ({n}):

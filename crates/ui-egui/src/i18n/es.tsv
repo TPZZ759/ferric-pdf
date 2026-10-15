@@ -2508,3 +2508,19 @@ animation effects	Off	Desactivados
 	The objects are already in place.	Los objetos ya están en su sitio.
 	Text cannot be deleted with the selection; select only shapes and images.	No se puede eliminar texto con esta selección; seleccione solo formas e imágenes.
 	Select an object to delete.	Seleccione un objeto para eliminarlo.
+
+# Edit text ▸ Find and replace
+	Find and replace	Buscar y reemplazar
+	Find and replace…	Buscar y reemplazar…
+	Replace with	Reemplazar con
+	Regular expression	Expresión regular
+	Across line breaks	Entre saltos de línea
+	This page only	Solo esta página
+	Match {c} of {n}	Coincidencia {c} de {n}
+	Previous match	Coincidencia anterior
+	Next match	Coincidencia siguiente
+	Find next	Buscar siguiente
+	Replace all	Reemplazar todo
+	Replaced {n}	Reemplazadas: {n}
+	Replaced {n}, could not replace {failed}	Reemplazadas: {n}; no se pudieron reemplazar: {failed}
+	Could not replace {n}:	No se pudieron reemplazar {n}:

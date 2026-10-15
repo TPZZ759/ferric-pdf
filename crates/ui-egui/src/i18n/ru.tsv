@@ -2291,3 +2291,19 @@ animation effects	Off	Выкл
 	The objects are already in place.	Объекты уже на своих местах.
 	Text cannot be deleted with the selection; select only shapes and images.	Текст нельзя удалить вместе с этим выделением; выберите только фигуры и изображения.
 	Select an object to delete.	Выберите объект для удаления.
+
+# Edit text ▸ Find and replace
+	Find and replace	Найти и заменить
+	Find and replace…	Найти и заменить…
+	Replace with	Заменить на
+	Regular expression	Регулярное выражение
+	Across line breaks	С учётом переносов строк
+	This page only	Только эта страница
+	Match {c} of {n}	Совпадение {c} из {n}
+	Previous match	Предыдущее совпадение
+	Next match	Следующее совпадение
+	Find next	Найти далее
+	Replace all	Заменить все
+	Replaced {n}	Заменено: {n}
+	Replaced {n}, could not replace {failed}	Заменено: {n}; не удалось заменить: {failed}
+	Could not replace {n}:	Не удалось заменить ({n}):

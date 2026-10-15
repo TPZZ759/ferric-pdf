@@ -94,6 +94,7 @@ mod panels;
 mod pickers;
 pub mod prepare;
 mod print_ui;
+pub mod replace_ui;
 mod signature_drag;
 pub mod units;
 mod web_print;

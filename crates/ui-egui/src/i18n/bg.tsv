@@ -2341,3 +2341,19 @@ animation effects	Off	Изключени
 	The objects are already in place.	Обектите вече са на място.
 	Text cannot be deleted with the selection; select only shapes and images.	Текстът не може да се изтрие с тази селекция; изберете само фигури и изображения.
 	Select an object to delete.	Изберете обект за изтриване.
+
+# Edit text ▸ Find and replace
+	Find and replace	Намиране и замяна
+	Find and replace…	Намиране и замяна…
+	Replace with	Замяна с
+	Regular expression	Регулярен израз
+	Across line breaks	През нови редове
+	This page only	Само тази страница
+	Match {c} of {n}	Съвпадение {c} от {n}
+	Previous match	Предишно съвпадение
+	Next match	Следващо съвпадение
+	Find next	Намери следващо
+	Replace all	Замени всички
+	Replaced {n}	Заменени: {n}
+	Replaced {n}, could not replace {failed}	Заменени: {n}; не можаха да се заменят: {failed}
+	Could not replace {n}:	Не можаха да се заменят ({n}):

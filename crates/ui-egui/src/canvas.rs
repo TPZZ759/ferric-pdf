@@ -353,6 +353,9 @@ pub struct DocView {
     pub(crate) texts: HashMap<usize, Arc<PageText>>,
     pub(crate) text_failed: HashSet<usize>,
     pub find: Option<Find>,
+    /// Edit text ▸ Find and replace (Ctrl+H), and the match it last scrolled to.
+    pub replace: Option<crate::replace_ui::ReplaceUi>,
+    pub(crate) replace_seen: Option<usize>,
     selection: Option<Selection>,
     /// Clicks in the current run on the text layer: two select a word, three the line, four the page.
     clicks: u32,
@@ -616,6 +619,8 @@ impl DocView {
             texts: HashMap::new(),
             text_failed: HashSet::new(),
             find: None,
+            replace: None,
+            replace_seen: None,
             selection: None,
             clicks: 0,
             last_press_time: 0.0,
@@ -726,6 +731,7 @@ impl DocView {
         fresh.back = std::mem::take(&mut self.back);
         fresh.forward = std::mem::take(&mut self.forward);
         fresh.find = self.find.take();
+        fresh.replace = self.replace.take();
         fresh.pages = std::mem::take(&mut self.pages);
         fresh.thumbs = std::mem::take(&mut self.thumbs);
         fresh.viewport_w = self.viewport_w;
@@ -2738,6 +2744,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             view.signature_drag.prepare(ui.ctx(), doc, preview_target, scale);
             view.signature_drag.paint(painter, &pcx, &view.comments, view.pending_edit.as_ref());
 
+            crate::replace_ui::paint_matches(painter, view, &xf, info, i);
             // Text layer: find matches, selection, I-beam and drag-to-select.
             let to_screen = |g: [f32; 4]| xf.view_rect(g);
             if let Some(text) = view.texts.get(&i).cloned() {
@@ -3199,6 +3206,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         });
     }
     find_bar(view, info.pages.len(), avail, ui, &t);
+    crate::replace_ui::panel(ui.ctx(), view, doc, avail, &t, can_modify);
     if tool == QuickTool::EnhanceCamera {
         crate::camera_ui::bar(ui.ctx(), view, avail, &t, can_modify);
     }
