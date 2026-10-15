@@ -9,6 +9,7 @@ mod craft;
 pub mod embedding;
 mod encodings;
 pub mod faces;
+pub mod kerning;
 pub mod pdf;
 mod script;
 mod shaping;

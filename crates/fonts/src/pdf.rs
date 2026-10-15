@@ -40,6 +40,9 @@ pub struct Metrics {
     cid_map: Vec<(u32, u32, u32)>,
     default: f64,
     std14: Option<Std14>,
+    /// A standard font without `/Widths`: each code's advance (em) from the font's metrics, when
+    /// its glyph has one (ISO 32000-2 §9.6.2.2).
+    std_widths: Vec<Option<f64>>,
     /// Glyph units → text space (0.001, or `/FontMatrix[0]` for Type 3).
     pub scale: f64,
     /// Glyph box in text space per unit of font size.
@@ -117,6 +120,23 @@ pub fn embedded_sfnt(doc: &Document, font: &Dict) -> Option<Vec<u8>> {
             && append_editor_cmap(&mut bytes, &mappings).is_some()
             && skrifa::FontRef::new(&bytes).is_ok_and(|font| font.charmap().mappings().next().is_some())
         {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// The font's embedded TrueType or OpenType program as stored (`/FontFile2`, or `/FontFile3` of
+/// subtype `/OpenType`), at most 16 MiB; `None` for Type 1 and bare CFF programs.
+pub fn embedded_program(doc: &Document, font: &Dict) -> Option<Vec<u8>> {
+    let descendant = dict(doc, font.get(b"DescendantFonts").and_then(|o| doc.resolve(o).as_array().and_then(|a| a.first()).cloned()).as_ref());
+    let descriptor = dict(doc, descendant.as_ref().unwrap_or(font).get(b"FontDescriptor"))?;
+    for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
+        let Some(object) = descriptor.get(key) else { continue };
+        let object = doc.resolve(object);
+        let Object::Stream(stream) = object.as_ref() else { continue };
+        let Ok(bytes) = stream.decoded_within(16 << 20) else { continue };
+        if skrifa::FontRef::from_index(&bytes, 0).is_ok() {
             return Some(bytes);
         }
     }
@@ -520,6 +540,7 @@ impl Metrics {
             cid_map: Vec::new(),
             default: 500.0,
             std14: Some(Std14::Helvetica),
+            std_widths: Vec::new(),
             scale: 0.001,
             ascent: 0.9,
             descent: -0.25,
@@ -658,6 +679,7 @@ impl Metrics {
                 } else {
                     Std14::Helvetica
                 });
+                m.std_widths = standard_widths(doc, font);
             }
         }
         if let Some(d) = descriptor {
@@ -708,6 +730,12 @@ impl Metrics {
         out
     }
 
+    /// The CID of `code` in a composite font (the code itself in a simple font, or with an
+    /// identity CMap).
+    pub fn cid_of(&self, code: u32) -> u32 {
+        self.cid(code)
+    }
+
     fn cid(&self, code: u32) -> u32 {
         if self.cid_map.is_empty() {
             return code;
@@ -724,6 +752,9 @@ impl Metrics {
         }
         if let Some(w) = code.checked_sub(self.first).and_then(|i| self.widths.get(i as usize)) {
             return w * self.scale;
+        }
+        if let Some(w) = usize::try_from(code).ok().and_then(|c| self.std_widths.get(c)).copied().flatten() {
+            return w;
         }
         match &self.std14 {
             Some(Std14::Courier) => 0.6,
@@ -1046,6 +1077,91 @@ pub fn glyph_unicode(name: &str) -> Option<char> {
     }
     let hex = name.strip_prefix("uni").filter(|h| h.len() == 4).or_else(|| name.strip_prefix('u').filter(|h| (4..=6).contains(&h.len())))?;
     u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+}
+
+/// The standard font a `/BaseFont` stands for: the font it names, or for another name (a font
+/// the PDF didn't embed and gave no widths), the standard font of its kind and style.
+pub fn standard_font(base_font: &str) -> Option<hayro_interpret::font::StandardFont> {
+    use hayro_interpret::font::StandardFont as S;
+    let name = base_font.rsplit('+').next().unwrap_or(base_font);
+    if let Some(f) = S::from_postscript_name(name) {
+        return Some(f);
+    }
+    let lower = name.to_ascii_lowercase();
+    let (bold, italic) = style_from_name(name);
+    let bold = bold || lower.contains("bold") || lower.contains("demi");
+    let italic = italic || lower.contains("italic") || lower.contains("oblique");
+    Some(if lower.contains("dingbats") {
+        S::ZapfDingBats
+    } else if lower.contains("symbol") {
+        S::Symbol
+    } else if lower.contains("courier") || lower.contains("mono") {
+        [[S::Courier, S::CourierOblique], [S::CourierBold, S::CourierBoldOblique]][usize::from(bold)][usize::from(italic)]
+    } else if lower.contains("times") || !lower.contains("sans") && lower.contains("serif") {
+        [[S::TimesRoman, S::TimesItalic], [S::TimesBold, S::TimesBoldItalic]][usize::from(bold)][usize::from(italic)]
+    } else {
+        [[S::Helvetica, S::HelveticaOblique], [S::HelveticaBold, S::HelveticaBoldOblique]][usize::from(bold)][usize::from(italic)]
+    })
+}
+
+/// The glyph name a Unicode character has in the Latin character set (Annex D).
+fn glyph_name_of(c: char) -> Option<&'static str> {
+    crate::encodings::NAMES.iter().find(|(_, u)| *u == u32::from(c)).map(|(n, _)| *n)
+}
+
+/// Each code's advance (em) in a standard font without `/Widths`, from the font's metrics and
+/// the glyph its encoding names (`/Differences`, the base encoding, else the font's own).
+fn standard_widths(doc: &Document, font: &Dict) -> Vec<Option<f64>> {
+    let Some(std) = standard_font(&String::from_utf8_lossy(font.name(b"BaseFont").unwrap_or(b""))) else { return Vec::new() };
+    let enc = font.get(b"Encoding").map(|e| doc.resolve(e));
+    let base_name = match enc.as_deref() {
+        Some(Object::Name(n)) => Some(n.clone()),
+        Some(Object::Dict(d)) => d.name(b"BaseEncoding").map(<[u8]>::to_vec),
+        _ => None,
+    };
+    let table: Option<&[u32; 256]> = match base_name.as_deref() {
+        Some(b"WinAnsiEncoding") => Some(&crate::encodings::WIN_ANSI),
+        Some(b"MacRomanEncoding") => Some(&crate::encodings::MAC_ROMAN),
+        Some(b"StandardEncoding") => Some(&crate::encodings::STANDARD),
+        _ => None,
+    };
+    let mut names: Vec<Option<String>> = (0u8..=255)
+        .map(|code| match table {
+            Some(t) => t.get(usize::from(code)).and_then(|u| char::from_u32(*u)).filter(|_| code != 0).and_then(glyph_name_of).map(str::to_owned),
+            None => std.builtin_glyph_name(code).map(str::to_owned),
+        })
+        .collect();
+    if let Some(Object::Dict(d)) = enc.as_deref()
+        && let Some(diffs) = d.get(b"Differences").map(|x| doc.resolve(x)).and_then(|x| x.as_array().cloned())
+    {
+        let mut code = 0usize;
+        for item in diffs.iter().take(4096) {
+            match item {
+                Object::Int(n) => code = usize::try_from(*n).unwrap_or(usize::MAX),
+                Object::Name(n) => {
+                    if let Some(slot) = names.get_mut(code) {
+                        *slot = Some(String::from_utf8_lossy(n).into_owned());
+                    }
+                    code = code.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    names.into_iter().map(|n| n.and_then(|n| std.glyph_width(&n)).map(|w| f64::from(w) / 1000.0)).collect()
+}
+
+/// The width of `text` set in the standard font `base_font` (WinAnsi), at `size`: what an edit
+/// that writes text in a standard font measures it by.
+pub fn standard_text_width(base_font: &str, text: &str, size: f64) -> f64 {
+    let Some(std) = standard_font(base_font) else { return crate::helvetica_width(text, size) };
+    text.chars()
+        .map(|c| {
+            let name = if c == ' ' { Some("space") } else { glyph_name_of(c) };
+            name.and_then(|n| std.glyph_width(n)).map_or_else(|| crate::helvetica_width(c.encode_utf8(&mut [0; 4]), 1.0), |w| f64::from(w) / 1000.0)
+        })
+        .sum::<f64>()
+        * size
 }
 
 /// Code → Unicode for a font: its ToUnicode CMap, else (simple fonts) its encoding.
@@ -1600,5 +1716,34 @@ mod tests {
         let covered: Vec<u32> = (0..0x70).filter(|&c| u.covering(c).is_some()).collect();
         assert_eq!(covered, [5, 6, 7, 100, 101]);
         assert_eq!((u.covering(0xFFFF).is_some(), u.covering(0x1_0001).is_some(), u.covering(0x1_0002).is_none()), (true, true, true));
+    }
+
+    #[test]
+    fn standard_fonts_without_widths_measure_with_their_metrics() {
+        let doc = Document::new_empty();
+        let font = |base: &str, encoding: Option<Object>| {
+            let mut d = Dict::new();
+            d.set(b"Type".to_vec(), Object::name("Font"));
+            d.set(b"Subtype".to_vec(), Object::name("Type1"));
+            d.set(b"BaseFont".to_vec(), Object::name(base));
+            if let Some(e) = encoding {
+                d.set(b"Encoding".to_vec(), e);
+            }
+            Metrics::from_dict(&doc, &d)
+        };
+        let helv = font("Helvetica", Some(Object::name("WinAnsiEncoding")));
+        // AFM: W 944, i 222, space 278; Helvetica-Bold a 556; Times-Roman a 444; Courier 600.
+        assert!((helv.width(u32::from(b'W')) - 0.944).abs() < 1e-9);
+        assert!((helv.width(u32::from(b'i')) - 0.222).abs() < 1e-9);
+        assert!((helv.width(32) - 0.278).abs() < 1e-9);
+        assert!((font("Helvetica-Bold", None).width(u32::from(b'a')) - 0.556).abs() < 1e-9);
+        assert!((font("Times-Roman", None).width(u32::from(b'a')) - 0.444).abs() < 1e-9);
+        assert!((font("Courier-Oblique", None).width(u32::from(b'W')) - 0.6).abs() < 1e-9);
+        // A name the PDF didn't embed takes its kind's standard font; Differences rename codes.
+        assert!((font("Arial,Bold", None).width(u32::from(b'a')) - 0.556).abs() < 1e-9);
+        let mut diffs = Dict::new();
+        diffs.set(b"Differences".to_vec(), Object::Array(vec![Object::Int(65), Object::name("W")]));
+        assert!((font("Helvetica", Some(Object::Dict(diffs))).width(65) - 0.944).abs() < 1e-9);
+        assert!((standard_text_width("Times-Roman", "aa", 10.0) - 8.88).abs() < 1e-9);
     }
 }

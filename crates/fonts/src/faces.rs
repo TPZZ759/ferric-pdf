@@ -1179,6 +1179,11 @@ impl Face {
         self
     }
 
+    /// The face's pair kerning (its `GPOS` or `kern` table), when it has any.
+    pub fn kerning(&self) -> Option<crate::kerning::PairKerning> {
+        crate::kerning::PairKerning::new(self.bytes.clone(), self.index)
+    }
+
     /// The first face in the font file at `path`, under `family`. For tests and tools.
     pub fn from_file(path: &Path, family: &str, source: Source) -> Option<Face> {
         let bytes = load(path)?;
