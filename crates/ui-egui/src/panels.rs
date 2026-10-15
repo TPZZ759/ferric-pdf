@@ -347,6 +347,13 @@ fn format_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some((i, _)) = app.active_ids()
         && let Some(ed) = app.views[i].line_editor.clone()
     {
+        // One word or line of a scan is repainted in the scan's own lettering: nothing to format.
+        if ed.target != crate::edit_text_ui::EditTarget::Paragraph {
+            ui.label(egui::RichText::new(tl!("A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.")).small());
+            ui.add_space(6.0);
+            ui.separator();
+            return;
+        }
         let mut ed = ed;
         let mut changed = false;
         let font_choices = app.session.get(app.views[i].id).map(|d| d.text_editor_fonts(ed.page)).unwrap_or_default();

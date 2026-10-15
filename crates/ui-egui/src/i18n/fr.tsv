@@ -2345,3 +2345,11 @@ animation effects	Off	Désactivés
 	Converting Office files needs LibreOffice or Microsoft Office installed	La conversion des fichiers Office nécessite LibreOffice ou Microsoft Office
 	Couldn't convert {name}: {e}	Impossible de convertir {name} : {e}
 	Converting Office files needs the desktop app	La conversion des fichiers Office nécessite l'application de bureau
+	Edit the turned text here; the page shows a live preview.	Modifiez ici le texte pivoté ; la page en affiche un aperçu en direct.
+	Edit this line of the scan here; only it is repainted.	Modifiez ici cette ligne de la numérisation ; elle seule est redessinée.
+	Edit this word of the scan here; only it is repainted.	Modifiez ici ce mot de la numérisation ; lui seul est redessiné.
+	{apply} or clicking away applies; Esc cancels.	{apply} ou un clic ailleurs applique ; Échap annule.
+	Recognizing text…	Reconnaissance du texte…
+	This page is a scan. Recognize its text to edit it.	Cette page est une numérisation. Reconnaissez son texte pour le modifier.
+	Not now	Pas maintenant
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Un mot ou une ligne d'une numérisation garde le lettrage de la numérisation. Cliquez une fois sur son paragraphe pour le mettre en forme.

@@ -2361,3 +2361,11 @@ animation effects	Off	Ανενεργά
 	Converting Office files needs LibreOffice or Microsoft Office installed	Για τη μετατροπή αρχείων Office απαιτείται εγκατεστημένο LibreOffice ή Microsoft Office
 	Couldn't convert {name}: {e}	Δεν ήταν δυνατή η μετατροπή του {name}: {e}
 	Converting Office files needs the desktop app	Η μετατροπή αρχείων Office απαιτεί την εφαρμογή υπολογιστή
+	Edit the turned text here; the page shows a live preview.	Επεξεργαστείτε εδώ το περιστραμμένο κείμενο· η σελίδα δείχνει ζωντανή προεπισκόπηση.
+	Edit this line of the scan here; only it is repainted.	Επεξεργαστείτε εδώ αυτή τη γραμμή της σάρωσης· επανασχεδιάζεται μόνο αυτή.
+	Edit this word of the scan here; only it is repainted.	Επεξεργαστείτε εδώ αυτή τη λέξη της σάρωσης· επανασχεδιάζεται μόνο αυτή.
+	{apply} or clicking away applies; Esc cancels.	Το {apply} ή ένα κλικ αλλού εφαρμόζει· το Esc ακυρώνει.
+	Recognizing text…	Αναγνώριση κειμένου…
+	This page is a scan. Recognize its text to edit it.	Αυτή η σελίδα είναι σάρωση. Αναγνωρίστε το κείμενό της για να το επεξεργαστείτε.
+	Not now	Όχι τώρα
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Μια λέξη ή γραμμή σάρωσης κρατά τα γράμματα της σάρωσης. Κάντε μία φορά κλικ στην παράγραφό της για να τη μορφοποιήσετε.

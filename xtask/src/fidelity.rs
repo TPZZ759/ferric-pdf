@@ -1,0 +1,1317 @@
+//! `cargo xtask edit-fidelity <dir>`: how faithfully Edit text keeps the original look, measured
+//! on real PDFs.
+//!
+//! Every PDF under `<dir>` (its first pages) is driven through `pdfcraft-cli mcp`, one child process
+//! per file, so a crash or a hang costs one file and is reported. Per page it measures:
+//! - **identity**: each paragraph (from `text_paragraphs`) and each line (`text_lines`) replaced
+//!   with its own text, the page rendered before and after; the share of changed pixels inside the
+//!   item's box (padded 2 pt) and on the whole page. Ideal: 0.
+//! - **retype**: one word of a paragraph replaced by another made only of its own characters (a
+//!   word reversed, or two words swapped). The paragraph must read the new text, keep its fonts (no
+//!   fallback font appears in its box), and leave the page outside its box unchanged.
+//! - **coverage**: words a reader extracts (`text_extract`) against words Edit text can reach
+//!   (`text_lines`); words inside Form XObjects (`page_images` kind form) are their own category.
+//! - **errors**: tool errors, timeouts and crashes.
+//!
+//! Writes a JSON report and a Markdown summary beside it, with the worst paragraphs and a guessed
+//! cause for each (from the page's content stream, read with lopdf).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::gates;
+
+/// Padding around a paragraph's box, in points.
+const PAD_PT: f64 = 2.0;
+/// A pixel counts as changed when a channel moved by more than this (out of 255).
+const DIFF_THRESHOLD: u8 = 16;
+/// Identity diffs below this share of the box count as faithful (0.1 %).
+const GOOD: f64 = 0.001;
+/// What a tool says when the document's permissions forbid changing it.
+const RESTRICTED: &str = "security settings don't allow changes";
+/// Most Form XObjects per page whose text is extracted for the coverage split.
+const MAX_FORMS: usize = 24;
+
+const USAGE: &str = "usage: cargo xtask edit-fidelity <dir>... [--report out.json] [--limit N] [--max-bytes 2000000] \
+[--cli path/to/pdfcraft-cli] [--pages 5] [--timeout 60] [--budget-minutes M] [--paragraphs 20] [--lines 20] \
+[--retype 6] [--dpi 100] [--jobs 3] [--label name]";
+
+struct Options {
+    /// Where file names are shown from: the folder, or the first folder's parent.
+    dir: PathBuf,
+    dirs: Vec<PathBuf>,
+    report: PathBuf,
+    limit: usize,
+    max_bytes: u64,
+    cli: Option<PathBuf>,
+    pages: u64,
+    timeout: Duration,
+    budget: Option<Duration>,
+    paragraphs: usize,
+    lines: usize,
+    retypes: usize,
+    dpi: f64,
+    jobs: usize,
+    label: String,
+}
+
+fn options(args: &[String]) -> anyhow::Result<Options> {
+    let mut o = Options {
+        dir: PathBuf::new(),
+        dirs: Vec::new(),
+        report: gates::target_dir().join("edit-fidelity.json"),
+        limit: usize::MAX,
+        max_bytes: 2_000_000,
+        cli: None,
+        pages: 5,
+        timeout: Duration::from_secs(60),
+        budget: None,
+        paragraphs: 20,
+        lines: 20,
+        retypes: 6,
+        dpi: 100.0,
+        jobs: 3,
+        label: String::new(),
+    };
+    let mut dirs = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if !a.starts_with("--") {
+            dirs.push(PathBuf::from(a));
+            continue;
+        }
+        let v = it.next().with_context(|| format!("{a} needs a value\n{USAGE}"))?;
+        let num = || v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).with_context(|| format!("{a}: expected a number, got {v:?}"));
+        match a.as_str() {
+            "--report" => o.report = PathBuf::from(v),
+            "--limit" => o.limit = num()? as usize,
+            "--max-bytes" => o.max_bytes = num()? as u64,
+            "--cli" => o.cli = Some(PathBuf::from(v)),
+            "--pages" => o.pages = (num()? as u64).max(1),
+            "--timeout" => o.timeout = Duration::from_secs_f64(num()?.max(1.0)),
+            "--budget-minutes" => o.budget = Some(Duration::from_secs_f64(num()? * 60.0)),
+            "--paragraphs" => o.paragraphs = num()? as usize,
+            "--lines" => o.lines = num()? as usize,
+            "--retype" => o.retypes = num()? as usize,
+            "--dpi" => o.dpi = num()?.clamp(36.0, 300.0),
+            "--jobs" => o.jobs = (num()? as usize).clamp(1, 16),
+            "--label" => o.label = v.clone(),
+            _ => bail!("unknown option {a}\n{USAGE}"),
+        }
+    }
+    if dirs.is_empty() {
+        bail!("missing folder\n{USAGE}");
+    }
+    if let Some(d) = dirs.iter().find(|d| !d.is_dir()) {
+        bail!("{} is not a folder", d.display());
+    }
+    o.dir = match dirs.as_slice() {
+        [one] => one.clone(),
+        [first, ..] => first.parent().map_or_else(|| first.clone(), Path::to_path_buf),
+        [] => PathBuf::new(),
+    };
+    o.dirs = dirs;
+    if o.label.is_empty() {
+        o.label = o.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    }
+    Ok(o)
+}
+
+pub fn run(args: &[String]) -> anyhow::Result<()> {
+    let o = options(args)?;
+    let cli = match &o.cli {
+        Some(c) => c.clone(),
+        None => {
+            gates::run_args(&["build", "--release", "-p", "pdfcraft-cli"])?;
+            gates::release_cli()
+        }
+    };
+    if !cli.is_file() {
+        bail!("{} not found", cli.display());
+    }
+    let all: Vec<PathBuf> = o.dirs.iter().flat_map(|d| pdfs(d)).collect();
+    let found = all.len();
+    let mut files: Vec<(PathBuf, u64)> = all.into_iter().filter_map(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len()))).collect();
+    let too_big = files.iter().filter(|(_, n)| *n > o.max_bytes).count();
+    files.retain(|(_, n)| *n <= o.max_bytes);
+    files.truncate(o.limit);
+    eprintln!("edit-fidelity: {found} PDFs under {}, {too_big} over {} bytes, measuring {}", o.dir.display(), o.max_bytes, files.len());
+    let started = Instant::now();
+    let total = files.len();
+    let queue = Mutex::new(files.into_iter().enumerate().collect::<VecDeque<_>>());
+    let results: Mutex<Vec<(usize, FileReport)>> = Mutex::new(Vec::new());
+    let out_of_time = Mutex::new(0usize);
+    std::thread::scope(|s| {
+        for _ in 0..o.jobs {
+            s.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let Some((i, (path, bytes))) = next else { break };
+                    if o.budget.is_some_and(|b| started.elapsed() > b) {
+                        *out_of_time.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                        continue;
+                    }
+                    let r = measure_file(&cli, &path, bytes, &o);
+                    eprintln!(
+                        "[{:>4}/{total}] {:<9} {:>6} ms  {}",
+                        i + 1,
+                        r.status,
+                        r.elapsed_ms,
+                        path.strip_prefix(&o.dir).unwrap_or(&path).display()
+                    );
+                    results.lock().unwrap_or_else(|e| e.into_inner()).push((i, r));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    results.sort_by_key(|(i, _)| *i);
+    let files: Vec<FileReport> = results.into_iter().map(|(_, r)| r).collect();
+    let skipped_budget = out_of_time.into_inner().unwrap_or_else(|e| e.into_inner());
+    let summary = summarize(&files, found, too_big, skipped_budget, started.elapsed());
+    let report = json!({
+        "tool": "cargo xtask edit-fidelity",
+        "label": o.label,
+        "dir": o.dir.to_string_lossy(),
+        "dirs": o.dirs.iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        "cli": cli.to_string_lossy(),
+        "settings": {
+            "dpi": o.dpi, "pad_pt": PAD_PT, "diff_threshold": DIFF_THRESHOLD, "pages_per_file": o.pages,
+            "timeout_s": o.timeout.as_secs(), "paragraphs_per_page": o.paragraphs, "lines_per_page": o.lines,
+            "retypes_per_page": o.retypes, "max_bytes": o.max_bytes, "limit": if o.limit == usize::MAX { Value::Null } else { json!(o.limit) },
+        },
+        "summary": summary,
+        "files": files,
+    });
+    if let Some(parent) = o.report.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&o.report, serde_json::to_string_pretty(&report)? + "\n").with_context(|| format!("writing {}", o.report.display()))?;
+    let md = o.report.with_extension("md");
+    let text = markdown(&o, &cli, &summary, &files);
+    std::fs::write(&md, &text).with_context(|| format!("writing {}", md.display()))?;
+    println!("{}", text.lines().take(40).collect::<Vec<_>>().join("\n"));
+    println!("\nreport: {}\nsummary: {}", o.report.display(), md.display());
+    Ok(())
+}
+
+/// The PDFs under `dir`, recursively (sorted, symlinked folders not followed).
+fn pdfs(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            let p = e.path();
+            if t.is_dir() && depth < 32 {
+                stack.push((p, depth + 1));
+            } else if t.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// ---- report records ------------------------------------------------------------------------------
+
+#[derive(Serialize, Default)]
+struct FileReport {
+    file: String,
+    bytes: u64,
+    /// ok, open-error, read-only, restricted (permissions forbid changes), timeout, crash, error.
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    elapsed_ms: u128,
+    pages: Vec<PageReport>,
+}
+
+#[derive(Serialize, Default)]
+struct PageReport {
+    page: u64,
+    paragraphs_total: usize,
+    lines_total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    identity: Vec<Identity>,
+    line_identity: Vec<Identity>,
+    retype: Vec<Retype>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<Coverage>,
+}
+
+#[derive(Serialize, Default, Clone)]
+struct Identity {
+    index: u64,
+    text: String,
+    font: String,
+    rect: [f64; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    box_diff: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_diff: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fonts_kept: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reads_back: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
+}
+
+#[derive(Serialize, Default)]
+struct Retype {
+    paragraph: u64,
+    /// The paragraph's baseline direction on the displayed page (degrees).
+    angle: f64,
+    from: String,
+    to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reads_new: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fonts_kept: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outside_changed_px: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outside_diff: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize, Default, Clone, Copy)]
+struct Coverage {
+    /// Words the page's extracted text has.
+    extracted: usize,
+    /// Of those, words also in its editable lines.
+    editable: usize,
+    /// The rest; `form_xobject` of them are inside Form XObjects.
+    missing: usize,
+    form_xobject: usize,
+}
+
+// ---- the child process ---------------------------------------------------------------------------
+
+/// Why measuring a file stopped early.
+enum Fatal {
+    Timeout,
+    Crash(String),
+}
+
+/// A tool's result, or the error message it returned.
+type ToolResult = Result<Value, String>;
+
+struct Mcp {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<String>,
+    id: u64,
+    deadline: Instant,
+}
+
+impl Mcp {
+    fn start(cli: &Path, deadline: Instant) -> anyhow::Result<Mcp> {
+        let mut child = Command::new(cli)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawning {}", cli.display()))?;
+        let stdin = child.stdin.take().context("no stdin")?;
+        let stdout = child.stdout.take().context("no stdout")?;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Mcp { child, stdin, rx, id: 0, deadline })
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, Fatal> {
+        self.id += 1;
+        let msg = json!({ "jsonrpc": "2.0", "id": self.id, "method": method, "params": params });
+        if writeln!(self.stdin, "{msg}").and_then(|()| self.stdin.flush()).is_err() {
+            return Err(self.crashed());
+        }
+        loop {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Fatal::Timeout);
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(line) => {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    if v["id"].as_u64() == Some(self.id) {
+                        return Ok(v);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => return Err(Fatal::Timeout),
+                Err(RecvTimeoutError::Disconnected) => return Err(self.crashed()),
+            }
+        }
+    }
+
+    fn crashed(&mut self) -> Fatal {
+        std::thread::sleep(Duration::from_millis(50));
+        match self.child.try_wait() {
+            Ok(Some(status)) => Fatal::Crash(format!("pdfcraft-cli exited: {status}")),
+            _ => Fatal::Crash("pdfcraft-cli closed its output".into()),
+        }
+    }
+
+    fn tool(&mut self, name: &str, args: Value) -> Result<ToolResult, Fatal> {
+        let v = self.request("tools/call", json!({ "name": name, "arguments": args }))?;
+        if let Some(e) = v.get("error") {
+            return Ok(Err(e["message"].as_str().unwrap_or("protocol error").to_string()));
+        }
+        let r = &v["result"];
+        if r["isError"].as_bool() == Some(true) {
+            return Ok(Err(r["content"][0]["text"].as_str().unwrap_or("tool error").to_string()));
+        }
+        Ok(Ok(r.get("structuredContent").cloned().unwrap_or_else(|| r.clone())))
+    }
+
+    fn render(&mut self, doc: u64, page: u64, dpi: f64) -> Result<Result<Image, String>, Fatal> {
+        let r = match self.tool("page_render", json!({ "doc": doc, "page": page, "dpi": dpi }))? {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        let data = r["content"].as_array().and_then(|c| c.iter().find(|x| x["type"] == "image")).and_then(|x| x["data"].as_str());
+        Ok(data
+            .ok_or_else(|| "no image in the result".to_string())
+            .and_then(|d| base64(d).ok_or_else(|| "bad base64".into()))
+            .and_then(|png| decode_png(&png)))
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let mut acc = 0u32;
+        for (i, c) in chunk.iter().enumerate() {
+            acc |= val(*c)? << (18 - 6 * i);
+        }
+        let n = chunk.len().saturating_sub(1);
+        out.extend_from_slice(&acc.to_be_bytes()[1..1 + n]);
+    }
+    Some(out)
+}
+
+struct Image {
+    w: usize,
+    h: usize,
+    rgba: Vec<u8>,
+}
+
+fn decode_png(bytes: &[u8]) -> Result<Image, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0; reader.output_buffer_size().ok_or("png too large")?];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let channels = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return Err("indexed png".into()),
+    };
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for px in buf.chunks(channels).take(w * h) {
+        match px {
+            [r, g, b, a] => rgba.extend_from_slice(&[*r, *g, *b, *a]),
+            [r, g, b] => rgba.extend_from_slice(&[*r, *g, *b, 255]),
+            [l, a] => rgba.extend_from_slice(&[*l, *l, *l, *a]),
+            [l] => rgba.extend_from_slice(&[*l, *l, *l, 255]),
+            _ => {}
+        }
+    }
+    if rgba.len() != w * h * 4 {
+        return Err("short png".into());
+    }
+    Ok(Image { w, h, rgba })
+}
+
+/// A box in top-left-origin points → pixel bounds `[x0, y0, x1, y1)`, padded and clamped.
+fn pixel_box(r: [f64; 4], pad: f64, dpi: f64, img: &Image) -> [usize; 4] {
+    let k = dpi / 72.0;
+    let clamp = |v: f64, max: usize| if v.is_finite() { v.clamp(0.0, max as f64) as usize } else { 0 };
+    [
+        clamp(((r[0] - pad) * k).floor(), img.w),
+        clamp(((r[1] - pad) * k).floor(), img.h),
+        clamp(((r[2] + pad) * k).ceil(), img.w),
+        clamp(((r[3] + pad) * k).ceil(), img.h),
+    ]
+}
+
+/// Changed pixels and pixels looked at: inside `b` (or, with `outside`, everywhere else).
+fn changed(a: &Image, b: &Image, area: Option<[usize; 4]>, outside: bool) -> (u64, u64) {
+    if a.w != b.w || a.h != b.h {
+        return (1, 1);
+    }
+    let (mut n, mut total) = (0u64, 0u64);
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let inside = area.is_none_or(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]);
+            if inside == outside && area.is_some() {
+                continue;
+            }
+            total += 1;
+            let i = (y * a.w + x) * 4;
+            let (p, q) = (&a.rgba[i..i + 4], &b.rgba[i..i + 4]);
+            if p.iter().zip(q).any(|(u, v)| u.abs_diff(*v) > DIFF_THRESHOLD) {
+                n += 1;
+            }
+        }
+    }
+    (n, total)
+}
+
+fn share((n, total): (u64, u64)) -> f64 {
+    if total == 0 { 0.0 } else { n as f64 / total as f64 }
+}
+
+// ---- measuring -----------------------------------------------------------------------------------
+
+fn measure_file(cli: &Path, path: &Path, bytes: u64, o: &Options) -> FileReport {
+    let start = Instant::now();
+    let mut rep = FileReport { file: path.to_string_lossy().into_owned(), bytes, ..Default::default() };
+    match Mcp::start(cli, start + o.timeout) {
+        Err(e) => {
+            rep.status = "error".into();
+            rep.error = Some(format!("{e:#}"));
+        }
+        Ok(mut mcp) => match measure(&mut mcp, path, o, &mut rep) {
+            Ok(()) => {
+                if rep.status.is_empty() {
+                    rep.status = "ok".into();
+                }
+            }
+            Err(Fatal::Timeout) => {
+                rep.status = "timeout".into();
+                rep.error = Some(format!("stopped after {} s", o.timeout.as_secs()));
+            }
+            Err(Fatal::Crash(m)) => {
+                rep.status = "crash".into();
+                rep.error = Some(m);
+            }
+        },
+    }
+    tag_causes(path, &mut rep);
+    rep.elapsed_ms = start.elapsed().as_millis();
+    rep
+}
+
+fn measure(m: &mut Mcp, path: &Path, o: &Options, rep: &mut FileReport) -> Result<(), Fatal> {
+    m.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "xtask-edit-fidelity", "version": "1" } }),
+    )?;
+    let opened = match m.tool("doc_open", json!({ "path": path.to_string_lossy() }))? {
+        Ok(v) => v,
+        Err(e) => {
+            rep.status = "open-error".into();
+            rep.error = Some(e);
+            return Ok(());
+        }
+    };
+    let Some(doc) = opened["doc"].as_u64() else {
+        rep.status = "open-error".into();
+        rep.error = Some("no document id".into());
+        return Ok(());
+    };
+    if opened["editable"].as_bool() == Some(false) {
+        rep.status = "read-only".into();
+        rep.error = opened["read_only_reason"].as_str().map(str::to_owned);
+        return Ok(());
+    }
+    let pages = opened["pages"].as_u64().unwrap_or(0).min(o.pages);
+    for p in 1..=pages {
+        let mut pr = PageReport { page: p, ..Default::default() };
+        let r = measure_page(m, doc, p, o, &mut pr);
+        let restricted = pr.error.as_deref().is_some_and(|e| e.contains(RESTRICTED));
+        if restricted {
+            rep.status = "restricted".into();
+            rep.error = pr.error.take();
+            return r;
+        }
+        rep.pages.push(pr);
+        r?;
+    }
+    Ok(())
+}
+
+/// A paragraph or line from the tool's listing.
+struct Item {
+    index: u64,
+    text: String,
+    font: String,
+    rect: [f64; 4],
+    /// The baseline's direction on the displayed page, degrees (0 for ordinary text).
+    angle: f64,
+}
+
+fn items(v: &Value, key: &str, index: &str) -> Vec<Item> {
+    v[key]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| Item {
+                    index: x[index].as_u64().unwrap_or(0),
+                    text: x["text"].as_str().unwrap_or("").to_string(),
+                    font: x["font"].as_str().unwrap_or("").to_string(),
+                    rect: rect(&x["rect"]),
+                    angle: x["angle"].as_f64().unwrap_or(0.0),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn rect(v: &Value) -> [f64; 4] {
+    let n = |i: usize| v[i].as_f64().unwrap_or(0.0);
+    [n(0), n(1), n(2), n(3)]
+}
+
+/// Evenly spread indexes: at most `k` of `0..n`.
+fn sample(n: usize, k: usize) -> Vec<usize> {
+    if n <= k { (0..n).collect() } else { (0..k).map(|i| i * n / k).collect() }
+}
+
+fn normalized(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn overlaps(a: [f64; 4], b: [f64; 4], pad: f64) -> bool {
+    a[0] < b[2] + pad && b[0] < a[2] + pad && a[1] < b[3] + pad && b[1] < a[3] + pad
+}
+
+/// Whether every line drawn over `r` after an edit is in a font that was there before (no
+/// fallback font appeared), and something is still drawn there.
+fn fonts_kept(before: &[Item], after: &[Item], r: [f64; 4]) -> bool {
+    let old: Vec<&str> = before.iter().filter(|l| overlaps(l.rect, r, 0.5)).map(|l| l.font.as_str()).collect();
+    let mut new = after.iter().filter(|l| overlaps(l.rect, r, 0.5)).peekable();
+    new.peek().is_some() && new.all(|l| old.contains(&l.font.as_str()))
+}
+
+/// The page back as it was; `false` when undo failed (the rest of the page is then skipped).
+fn undo(m: &mut Mcp, doc: u64, pr: &mut PageReport) -> Result<bool, Fatal> {
+    match m.tool("edit_undo", json!({ "doc": doc }))? {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            pr.error = Some(format!("undo failed: {e}"));
+            Ok(false)
+        }
+    }
+}
+
+fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageReport) -> Result<(), Fatal> {
+    let at = json!({ "doc": doc, "page": page });
+    let paras = match m.tool("text_paragraphs", at.clone())? {
+        Ok(v) => items(&v, "paragraphs", "paragraph"),
+        Err(e) => {
+            pr.error = Some(format!("text_paragraphs: {e}"));
+            return Ok(());
+        }
+    };
+    let lines = match m.tool("text_lines", at.clone())? {
+        Ok(v) => items(&v, "lines", "line"),
+        Err(e) => {
+            pr.error = Some(format!("text_lines: {e}"));
+            return Ok(());
+        }
+    };
+    pr.paragraphs_total = paras.len();
+    pr.lines_total = lines.len();
+    pr.coverage = coverage(m, doc, page, &lines)?;
+    if paras.is_empty() {
+        return Ok(());
+    }
+    let base = match m.render(doc, page, o.dpi)? {
+        Ok(i) => i,
+        Err(e) => {
+            pr.error = Some(format!("page_render: {e}"));
+            return Ok(());
+        }
+    };
+    // Identity, paragraphs then lines.
+    for (kind, list, n) in [("paragraph", &paras, o.paragraphs), ("line", &lines, o.lines)] {
+        for i in sample(list.len(), n) {
+            let it = &list[i];
+            let mut rec = Identity { index: it.index, text: clip(&it.text, 120), font: it.font.clone(), rect: it.rect, ..Default::default() };
+            match m.tool("text_edit", json!({ "doc": doc, "page": page, kind: it.index, "text": it.text }))? {
+                // The document's permissions forbid changes: nothing on it can be measured.
+                Err(e) if e.contains(RESTRICTED) => {
+                    pr.error = Some(e);
+                    return Ok(());
+                }
+                Err(e) => rec.error = Some(e),
+                Ok(_) => {
+                    let after_lines = m.tool("text_lines", at.clone())?.ok().map(|v| items(&v, "lines", "line"));
+                    rec.fonts_kept = after_lines.as_ref().map(|a| fonts_kept(&lines, a, it.rect));
+                    rec.reads_back = if kind == "line" {
+                        after_lines.as_ref().map(|a| a.iter().any(|l| normalized(&l.text) == normalized(&it.text)))
+                    } else {
+                        m.tool("text_paragraphs", at.clone())?
+                            .ok()
+                            .map(|v| items(&v, "paragraphs", "paragraph").iter().any(|p| normalized(&p.text) == normalized(&it.text)))
+                    };
+                    match m.render(doc, page, o.dpi)? {
+                        Ok(img) => {
+                            rec.box_diff = Some(share(changed(&base, &img, Some(pixel_box(it.rect, PAD_PT, o.dpi, &base)), false)));
+                            rec.page_diff = Some(share(changed(&base, &img, None, false)));
+                        }
+                        Err(e) => rec.error = Some(format!("page_render: {e}")),
+                    }
+                    if !undo(m, doc, pr)? {
+                        push(pr, kind, rec);
+                        return Ok(());
+                    }
+                }
+            }
+            push(pr, kind, rec);
+        }
+    }
+    // Retype one word per paragraph.
+    let candidates: Vec<(usize, (String, String, String))> =
+        paras.iter().enumerate().filter_map(|(i, p)| retype_word(&p.text).map(|r| (i, r))).collect();
+    for j in sample(candidates.len(), o.retypes) {
+        let (i, (from, to, text)) = &candidates[j];
+        let p = &paras[*i];
+        let mut rec = Retype { paragraph: p.index, angle: p.angle, from: from.clone(), to: to.clone(), ..Default::default() };
+        match m.tool("text_edit", json!({ "doc": doc, "page": page, "paragraph": p.index, "text": text }))? {
+            Err(e) => rec.error = Some(e),
+            Ok(_) => {
+                rec.reads_new = m
+                    .tool("text_paragraphs", at.clone())?
+                    .ok()
+                    .map(|v| items(&v, "paragraphs", "paragraph").iter().any(|q| normalized(&q.text) == normalized(text)));
+                rec.fonts_kept = m.tool("text_lines", at.clone())?.ok().map(|v| fonts_kept(&lines, &items(&v, "lines", "line"), p.rect));
+                match m.render(doc, page, o.dpi)? {
+                    Ok(img) => {
+                        let c = changed(&base, &img, Some(pixel_box(p.rect, PAD_PT, o.dpi, &base)), true);
+                        rec.outside_changed_px = Some(c.0);
+                        rec.outside_diff = Some(share(c));
+                    }
+                    Err(e) => rec.error = Some(format!("page_render: {e}")),
+                }
+                if !undo(m, doc, pr)? {
+                    pr.retype.push(rec);
+                    return Ok(());
+                }
+            }
+        }
+        pr.retype.push(rec);
+    }
+    Ok(())
+}
+
+fn push(pr: &mut PageReport, kind: &str, rec: Identity) {
+    if kind == "line" { pr.line_identity.push(rec) } else { pr.identity.push(rec) }
+}
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
+}
+
+/// A word of `text` replaced by one made of its own characters: an alphabetic word of three or
+/// more letters reversed, else two neighbouring words swapped. `(from, to, new text)`.
+fn retype_word(text: &str) -> Option<(String, String, String)> {
+    let words: Vec<&str> = text.split(' ').collect();
+    let pick = words
+        .iter()
+        .enumerate()
+        .skip(1)
+        .chain(words.iter().enumerate().take(1))
+        .find(|(_, w)| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic) && w.chars().rev().collect::<String>() != **w);
+    if let Some((i, w)) = pick {
+        let rev: String = w.chars().rev().collect();
+        let mut v: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+        v[i] = rev.clone();
+        return Some((w.to_string(), rev, v.join(" ")));
+    }
+    let i = (0..words.len().saturating_sub(1)).find(|&i| !words[i].is_empty() && !words[i + 1].is_empty() && words[i] != words[i + 1])?;
+    let mut v: Vec<&str> = words.clone();
+    v.swap(i, i + 1);
+    Some((format!("{} {}", words[i], words[i + 1]), format!("{} {}", words[i + 1], words[i]), v.join(" ")))
+}
+
+fn word_counts(s: &str) -> BTreeMap<String, usize> {
+    let mut m = BTreeMap::new();
+    for w in s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        *m.entry(w.to_lowercase()).or_insert(0) += 1;
+    }
+    m
+}
+
+fn coverage(m: &mut Mcp, doc: u64, page: u64, lines: &[Item]) -> Result<Option<Coverage>, Fatal> {
+    let Ok(v) = m.tool("text_extract", json!({ "doc": doc, "pages": [page] }))? else { return Ok(None) };
+    let extracted = word_counts(v["pages"][0]["text"].as_str().unwrap_or(""));
+    let editable = word_counts(&lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"));
+    let mut c = Coverage { extracted: extracted.values().sum(), ..Default::default() };
+    let missing: BTreeMap<&String, usize> =
+        extracted.iter().filter_map(|(w, n)| n.checked_sub(*editable.get(w).unwrap_or(&0)).filter(|k| *k > 0).map(|k| (w, k))).collect();
+    c.missing = missing.values().sum();
+    c.editable = c.extracted - c.missing;
+    if c.missing > 0
+        && let Ok(imgs) = m.tool("page_images", json!({ "doc": doc, "page": page }))?
+    {
+        let mut in_forms: BTreeMap<String, usize> = BTreeMap::new();
+        for f in imgs["images"].as_array().into_iter().flatten().filter(|x| x["kind"] == "form").take(MAX_FORMS) {
+            if let Ok(t) = m.tool("text_extract", json!({ "doc": doc, "pages": [page], "rect": f["rect"] }))? {
+                for (w, n) in word_counts(t["pages"][0]["text"].as_str().unwrap_or("")) {
+                    let e = in_forms.entry(w).or_insert(0);
+                    *e = (*e).max(n);
+                }
+            }
+        }
+        c.form_xobject = missing.iter().map(|(w, n)| (*n).min(*in_forms.get(*w).unwrap_or(&0))).sum();
+    }
+    Ok(Some(c))
+}
+
+// ---- guessing causes from the content stream -----------------------------------------------------
+
+/// What the text objects drawing in one font do (any of them).
+#[derive(Default, Clone, Copy)]
+struct FontUse {
+    kerning: bool,
+    char_spacing: bool,
+    word_spacing: bool,
+    scale: bool,
+    rise: bool,
+    render: bool,
+    clip: bool,
+    colour: bool,
+    multi_font: bool,
+    rotated: bool,
+    type3: bool,
+    no_unicode: bool,
+}
+
+impl FontUse {
+    fn merge(&mut self, o: FontUse) {
+        self.kerning |= o.kerning;
+        self.char_spacing |= o.char_spacing;
+        self.word_spacing |= o.word_spacing;
+        self.scale |= o.scale;
+        self.rise |= o.rise;
+        self.render |= o.render;
+        self.clip |= o.clip;
+        self.colour |= o.colour;
+        self.multi_font |= o.multi_font;
+        self.rotated |= o.rotated;
+    }
+}
+
+#[derive(Default)]
+struct PageUse {
+    fonts: HashMap<String, FontUse>,
+    streams: usize,
+    rotated: bool,
+}
+
+fn tag_causes(path: &Path, rep: &mut FileReport) {
+    let wanted: Vec<u64> = rep
+        .pages
+        .iter()
+        .filter(|p| p.identity.iter().chain(&p.line_identity).any(|r| r.error.is_some() || r.box_diff.is_some_and(|d| d > 0.0)))
+        .map(|p| p.page)
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    // lopdf runs in a thread of its own: a panic or a hang on a hostile file costs only the tags.
+    let (tx, rx) = channel();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let r = std::panic::catch_unwind(|| page_uses(&path, &wanted));
+        let _ = tx.send(r.unwrap_or_default());
+    });
+    let uses = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_default();
+    for p in &mut rep.pages {
+        let u = uses.get(&p.page);
+        for r in p.identity.iter_mut().chain(p.line_identity.iter_mut()) {
+            if r.error.is_some() || r.box_diff.is_some_and(|d| d > 0.0) {
+                r.cause = Some(cause(r, u).to_string());
+            }
+        }
+    }
+}
+
+fn cause(r: &Identity, page: Option<&PageUse>) -> &'static str {
+    if r.fonts_kept == Some(false) {
+        return "font-substituted";
+    }
+    let Some(page) = page else { return "other" };
+    let f = page.fonts.get(&r.font).copied().unwrap_or_default();
+    let checks: [(bool, &'static str); 13] = [
+        (f.type3, "type3"),
+        (f.render, "render-mode"),
+        (f.clip, "clipping"),
+        (f.rotated || page.rotated, "rotated"),
+        (f.scale, "scale-Tz"),
+        (f.rise, "rise-Ts"),
+        (f.multi_font, "multi-font-line"),
+        (f.colour, "colour"),
+        (f.char_spacing || f.word_spacing, "spacing-Tc/Tw"),
+        (f.kerning, "kerning-TJ"),
+        (f.no_unicode, "encoding/no-ToUnicode"),
+        (page.streams > 1, "multi-stream"),
+        (true, "other"),
+    ];
+    checks.iter().find(|(hit, _)| *hit).map_or("other", |(_, tag)| tag)
+}
+
+fn page_uses(path: &Path, pages: &[u64]) -> HashMap<u64, PageUse> {
+    let mut out = HashMap::new();
+    let Ok(bytes) = std::fs::read(path) else { return out };
+    let Ok(doc) = lopdf::Document::load_mem(&bytes) else { return out };
+    let ids = doc.get_pages();
+    for &p in pages {
+        let Some(id) = u32::try_from(p).ok().and_then(|p| ids.get(&p)).copied() else { continue };
+        let mut pu = PageUse::default();
+        if let Ok(page) = doc.get_dictionary(id) {
+            pu.streams = match page.get(b"Contents").map(|c| doc.dereference(c)) {
+                Ok(Ok((_, lopdf::Object::Array(a)))) => a.len(),
+                Ok(Ok(_)) => 1,
+                _ => 0,
+            };
+            pu.rotated = page.get(b"Rotate").ok().and_then(|r| r.as_i64().ok()).is_some_and(|r| r % 360 != 0);
+        }
+        // Resource name → base font, and what the font itself lacks.
+        let mut names: HashMap<Vec<u8>, String> = HashMap::new();
+        if let Ok(fonts) = doc.get_page_fonts(id) {
+            for (name, font) in fonts {
+                let base = font
+                    .get(b"BaseFont")
+                    .ok()
+                    .and_then(|b| b.as_name().ok())
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .or_else(|| {
+                        let d = font.get(b"FontDescriptor").ok().and_then(|d| doc.dereference(d).ok()).and_then(|(_, d)| d.as_dict().ok())?;
+                        d.get(b"FontName").ok().and_then(|n| n.as_name().ok()).map(|n| String::from_utf8_lossy(n).into_owned())
+                    })
+                    .unwrap_or_default();
+                let subtype = font.get(b"Subtype").ok().and_then(|s| s.as_name().ok()).unwrap_or(b"");
+                let e = pu.fonts.entry(base.clone()).or_default();
+                e.type3 |= subtype == b"Type3";
+                // Without ToUnicode, text is read through the encoding: only Differences (glyph names)
+                // make that a guess.
+                let differences = font
+                    .get(b"Encoding")
+                    .ok()
+                    .and_then(|e| doc.dereference(e).ok())
+                    .and_then(|(_, e)| e.as_dict().ok())
+                    .is_some_and(|e| e.has(b"Differences"));
+                e.no_unicode |= !font.has(b"ToUnicode") && !is_standard14(&base) && (differences || subtype == b"Type3");
+                names.insert(name, base);
+            }
+        }
+        if let Ok(content) = lopdf::content::Content::decode(&doc.get_page_content(id)) {
+            scan_ops(&content.operations, &names, &mut pu.fonts);
+        }
+        out.insert(p, pu);
+    }
+    out
+}
+
+fn is_standard14(base: &str) -> bool {
+    let b = base.split('+').next_back().unwrap_or(base);
+    ["Helvetica", "Times", "Courier", "Symbol", "ZapfDingbats", "Arial"].iter().any(|s| b.starts_with(s))
+}
+
+#[derive(Clone, Default)]
+struct TextState {
+    font: Vec<u8>,
+    char_spacing: f64,
+    word_spacing: f64,
+    scale: f64,
+    rise: f64,
+    render: i64,
+    rotated: bool,
+}
+
+fn scan_ops(ops: &[lopdf::content::Operation], names: &HashMap<Vec<u8>, String>, fonts: &mut HashMap<String, FontUse>) {
+    let num =
+        |o: Option<&lopdf::Object>| o.and_then(|o| o.as_float().ok().map(f64::from).or_else(|| o.as_i64().ok().map(|i| i as f64))).unwrap_or(0.0);
+    let mut st = TextState { scale: 100.0, ..Default::default() };
+    let mut stack: Vec<TextState> = Vec::new();
+    let mut flags = FontUse::default();
+    let mut shown: Vec<Vec<u8>> = Vec::new();
+    for op in ops {
+        let a = &op.operands;
+        match op.operator.as_str() {
+            "q" if stack.len() < 256 => stack.push(st.clone()),
+            "Q" => {
+                if let Some(s) = stack.pop() {
+                    st = s;
+                }
+            }
+            "cm" => st.rotated |= num(a.get(1)).abs() > 1e-3 || num(a.get(2)).abs() > 1e-3,
+            "BT" => {
+                flags = FontUse::default();
+                shown.clear();
+            }
+            "ET" => {
+                for f in &shown {
+                    if let Some(base) = names.get(f) {
+                        fonts.entry(base.clone()).or_default().merge(flags);
+                    }
+                }
+                shown.clear();
+            }
+            "Tf" => {
+                if let Some(n) = a.first().and_then(|n| n.as_name().ok()) {
+                    st.font = n.to_vec();
+                }
+            }
+            "Tc" => st.char_spacing = num(a.first()),
+            "Tw" => st.word_spacing = num(a.first()),
+            "Tz" => st.scale = num(a.first()),
+            "Ts" => st.rise = num(a.first()),
+            "Tr" => st.render = num(a.first()) as i64,
+            "Tm" => flags.rotated |= num(a.get(1)).abs() > 1e-3 || num(a.get(2)).abs() > 1e-3,
+            "g" | "rg" | "k" | "sc" | "scn" | "cs" if !shown.is_empty() => flags.colour = true,
+            "Tj" | "TJ" | "'" | "\"" => {
+                if op.operator == "\"" {
+                    st.word_spacing = num(a.first());
+                    st.char_spacing = num(a.get(1));
+                }
+                flags.char_spacing |= st.char_spacing.abs() > 1e-6;
+                flags.word_spacing |= st.word_spacing.abs() > 1e-6;
+                flags.scale |= (st.scale - 100.0).abs() > 0.01;
+                flags.rise |= st.rise.abs() > 1e-6;
+                flags.render |= (1..=3).contains(&st.render);
+                flags.clip |= st.render >= 4;
+                flags.rotated |= st.rotated;
+                if op.operator == "TJ" {
+                    flags.kerning |= a.first().and_then(|x| x.as_array().ok()).is_some_and(|arr| arr.iter().any(|x| num(Some(x)).abs() >= 0.5));
+                }
+                if shown.last().is_some_and(|f| *f != st.font) {
+                    flags.multi_font = true;
+                }
+                if !shown.contains(&st.font) {
+                    shown.push(st.font.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- summary -------------------------------------------------------------------------------------
+
+fn stats(diffs: &mut [f64]) -> Value {
+    if diffs.is_empty() {
+        return json!({ "n": 0 });
+    }
+    diffs.sort_by(f64::total_cmp);
+    let n = diffs.len();
+    let q = |p: f64| diffs[((n as f64 - 1.0) * p).round() as usize];
+    json!({
+        "n": n,
+        "median": q(0.5),
+        "mean": diffs.iter().sum::<f64>() / n as f64,
+        "p90": q(0.9),
+        "max": diffs[n - 1],
+        "share_zero": diffs.iter().filter(|d| **d == 0.0).count() as f64 / n as f64,
+        "share_below_0_1pct": diffs.iter().filter(|d| **d < GOOD).count() as f64 / n as f64,
+    })
+}
+
+const BUCKETS: [(&str, f64); 6] = [("0", 0.0), ("<0.1%", GOOD), ("0.1-1%", 0.01), ("1-5%", 0.05), ("5-20%", 0.2), (">20%", f64::INFINITY)];
+
+fn histogram(diffs: &[f64]) -> Vec<(String, usize)> {
+    let mut h: Vec<(String, usize)> = BUCKETS.iter().map(|(n, _)| (n.to_string(), 0)).collect();
+    for d in diffs {
+        let i = if *d == 0.0 { 0 } else { BUCKETS.iter().skip(1).position(|(_, hi)| d < hi).map_or(BUCKETS.len() - 1, |i| i + 1) };
+        if let Some(b) = h.get_mut(i) {
+            b.1 += 1;
+        }
+    }
+    h
+}
+
+fn identity_summary<'a>(recs: impl Iterator<Item = &'a Identity>) -> Value {
+    let recs: Vec<&Identity> = recs.collect();
+    let mut diffs: Vec<f64> = recs.iter().filter_map(|r| r.box_diff).collect();
+    let mut pages: Vec<f64> = recs.iter().filter_map(|r| r.page_diff).collect();
+    let errors = recs.iter().filter(|r| r.error.is_some()).count();
+    let mut causes: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in recs.iter().filter(|r| r.error.is_some() || r.box_diff.is_some_and(|d| d >= GOOD)) {
+        *causes.entry(r.cause.as_deref().unwrap_or("other")).or_insert(0) += 1;
+    }
+    let mut causes: Vec<(&str, usize)> = causes.into_iter().collect();
+    causes.sort_by_key(|a| std::cmp::Reverse(a.1));
+    json!({
+        "attempted": recs.len(),
+        "errors": errors,
+        "fonts_substituted": recs.iter().filter(|r| r.fonts_kept == Some(false)).count(),
+        "reads_back_wrong": recs.iter().filter(|r| r.reads_back == Some(false)).count(),
+        "box": stats(&mut diffs),
+        "page": stats(&mut pages),
+        "histogram": histogram(&diffs),
+        "causes": causes,
+    })
+}
+
+/// Whether a baseline at `angle` degrees is turned (not ordinary left-to-right text).
+fn rotated(angle: f64) -> bool {
+    angle.abs() > 0.5
+}
+
+fn retype_summary(retypes: &[&Retype]) -> Value {
+    let ok = |r: &&&Retype| r.error.is_none() && r.reads_new == Some(true) && r.fonts_kept == Some(true) && r.outside_changed_px == Some(0);
+    json!({
+        "attempted": retypes.len(),
+        "errors": retypes.iter().filter(|r| r.error.is_some()).count(),
+        "reads_new": retypes.iter().filter(|r| r.reads_new == Some(true)).count(),
+        "fonts_kept": retypes.iter().filter(|r| r.fonts_kept == Some(true)).count(),
+        "outside_unchanged": retypes.iter().filter(|r| r.outside_changed_px == Some(0)).count(),
+        "all_pass": retypes.iter().filter(ok).count(),
+    })
+}
+
+fn summarize(files: &[FileReport], found: usize, too_big: usize, skipped_budget: usize, elapsed: Duration) -> Value {
+    let mut status: BTreeMap<&str, usize> = BTreeMap::new();
+    for f in files {
+        *status.entry(f.status.as_str()).or_insert(0) += 1;
+    }
+    let pages: Vec<&PageReport> = files.iter().flat_map(|f| &f.pages).collect();
+    let retypes: Vec<&Retype> = pages.iter().flat_map(|p| &p.retype).collect();
+    let mut cov = Coverage::default();
+    for c in pages.iter().filter_map(|p| p.coverage) {
+        cov.extracted += c.extracted;
+        cov.editable += c.editable;
+        cov.missing += c.missing;
+        cov.form_xobject += c.form_xobject;
+    }
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let all_errors = pages
+        .iter()
+        .flat_map(|p| {
+            p.identity.iter().chain(&p.line_identity).filter_map(|r| r.error.clone()).chain(p.retype.iter().filter_map(|r| r.error.clone()))
+        })
+        .chain(pages.iter().filter_map(|p| p.error.clone()))
+        .chain(files.iter().filter(|f| f.status != "ok").filter_map(|f| f.error.clone().map(|e| format!("[{}] {e}", f.status))));
+    for e in all_errors {
+        *errors.entry(clip(&e, 90)).or_insert(0) += 1;
+    }
+    let mut errors: Vec<(String, usize)> = errors.into_iter().collect();
+    errors.sort_by_key(|a| std::cmp::Reverse(a.1));
+    errors.truncate(25);
+    json!({
+        "elapsed_s": elapsed.as_secs(),
+        "files": { "found": found, "over_max_bytes": too_big, "skipped_out_of_time": skipped_budget, "measured": files.len(), "status": status },
+        "pages": pages.len(),
+        "paragraphs_listed": pages.iter().map(|p| p.paragraphs_total).sum::<usize>(),
+        "lines_listed": pages.iter().map(|p| p.lines_total).sum::<usize>(),
+        "identity_paragraphs": identity_summary(pages.iter().flat_map(|p| &p.identity)),
+        "identity_lines": identity_summary(pages.iter().flat_map(|p| &p.line_identity)),
+        "retype": retype_summary(&retypes),
+        "retype_rotated": retype_summary(&retypes.iter().copied().filter(|r| rotated(r.angle)).collect::<Vec<_>>()),
+        "coverage": {
+            "words_extracted": cov.extracted,
+            "words_editable": cov.editable,
+            "words_missing": cov.missing,
+            "missing_in_form_xobjects": cov.form_xobject,
+            "editable_share": if cov.extracted == 0 { 0.0 } else { cov.editable as f64 / cov.extracted as f64 },
+        },
+        "top_errors": errors,
+    })
+}
+
+fn pct(v: &Value) -> String {
+    v.as_f64().map_or("-".into(), |x| format!("{:.3}%", x * 100.0))
+}
+
+fn markdown(o: &Options, cli: &Path, s: &Value, files: &[FileReport]) -> String {
+    let mut m = String::new();
+    let mut line = |t: String| {
+        m.push_str(&t);
+        m.push('\n');
+    };
+    line(format!("# Edit fidelity: {}\n", o.label));
+    line(format!(
+        "Folder `{}`, CLI `{}`. {} dpi, boxes padded {PAD_PT} pt, a pixel changes when a channel moves by more than {DIFF_THRESHOLD}/255. \
+         First {} pages per file, {} s per file, up to {} paragraphs, {} lines and {} retypes per page.\n",
+        o.dir.display(),
+        cli.display(),
+        o.dpi,
+        o.pages,
+        o.timeout.as_secs(),
+        o.paragraphs,
+        o.lines,
+        o.retypes
+    ));
+    let f = &s["files"];
+    line("## Totals\n".into());
+    line(format!(
+        "- Files: {} found, {} over the size cap, {} skipped (time budget), {} measured in {} s: {}",
+        f["found"], f["over_max_bytes"], f["skipped_out_of_time"], f["measured"], s["elapsed_s"], f["status"]
+    ));
+    line(format!("- Pages: {}, paragraphs listed: {}, lines listed: {}", s["pages"], s["paragraphs_listed"], s["lines_listed"]));
+    for (name, key) in [("Identity, paragraphs", "identity_paragraphs"), ("Identity, lines", "identity_lines")] {
+        let v = &s[key];
+        let b = &v["box"];
+        line(format!(
+            "- {name}: {} edited ({} errors, {} with a substituted font, {} read back wrong); box diff median {}, mean {}, p90 {}; \
+             **{} below 0.1 %**, {} exactly 0; page diff median {}",
+            b["n"],
+            v["errors"],
+            v["fonts_substituted"],
+            v["reads_back_wrong"],
+            pct(&b["median"]),
+            pct(&b["mean"]),
+            pct(&b["p90"]),
+            pct(&b["share_below_0_1pct"]),
+            pct(&b["share_zero"]),
+            pct(&v["page"]["median"])
+        ));
+    }
+    for (name, key) in [("Retype", "retype"), ("Retype, rotated lines", "retype_rotated")] {
+        let r = &s[key];
+        line(format!(
+            "- {name}: {} attempted, {} errors; reads the new text {}, keeps its fonts {}, page outside the box unchanged {}; all three {}",
+            r["attempted"], r["errors"], r["reads_new"], r["fonts_kept"], r["outside_unchanged"], r["all_pass"]
+        ));
+    }
+    let c = &s["coverage"];
+    line(format!(
+        "- Coverage: {} of {} extracted words are editable ({}); {} missing, {} of them inside Form XObjects (form-xobject)\n",
+        c["words_editable"],
+        c["words_extracted"],
+        pct(&c["editable_share"]),
+        c["words_missing"],
+        c["missing_in_form_xobjects"]
+    ));
+    line("## Identity diff histogram (share of the box that changed)\n".into());
+    line("| bucket | paragraphs | lines |".into());
+    line("|---|---:|---:|".into());
+    let hp = s["identity_paragraphs"]["histogram"].as_array().cloned().unwrap_or_default();
+    let hl = s["identity_lines"]["histogram"].as_array().cloned().unwrap_or_default();
+    for (a, b) in hp.iter().zip(&hl) {
+        line(format!("| {} | {} | {} |", a[0].as_str().unwrap_or(""), a[1], b[1]));
+    }
+    line(String::new());
+    line("## Guessed causes (identity diff ≥ 0.1 % or error)\n".into());
+    line("| cause | paragraphs | lines |".into());
+    line("|---|---:|---:|".into());
+    let mut causes: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for (k, key) in [(0, "identity_paragraphs"), (1, "identity_lines")] {
+        for c in s[key]["causes"].as_array().into_iter().flatten() {
+            let e = causes.entry(c[0].as_str().unwrap_or("").to_string()).or_default();
+            if k == 0 {
+                e.0 += c[1].as_u64().unwrap_or(0);
+            } else {
+                e.1 += c[1].as_u64().unwrap_or(0);
+            }
+        }
+    }
+    let mut causes: Vec<_> = causes.into_iter().collect();
+    causes.sort_by_key(|a| std::cmp::Reverse(a.1.0 + a.1.1));
+    for (name, (p, l)) in causes {
+        line(format!("| {name} | {p} | {l} |"));
+    }
+    line(String::new());
+    line("## Worst 30 paragraphs (identity)\n".into());
+    line("| box diff | page diff | file | page | ¶ | font | cause | text |".into());
+    line("|---:|---:|---|---:|---:|---|---|---|".into());
+    let mut worst: Vec<(&FileReport, u64, &Identity)> = files
+        .iter()
+        .flat_map(|f| f.pages.iter().flat_map(move |p| p.identity.iter().filter(|r| r.box_diff.is_some()).map(move |r| (f, p.page, r))))
+        .collect();
+    worst.sort_by(|a, b| b.2.box_diff.unwrap_or(0.0).total_cmp(&a.2.box_diff.unwrap_or(0.0)));
+    for (f, page, r) in worst.iter().take(30) {
+        let name = Path::new(&f.file).strip_prefix(&o.dir).map_or_else(|_| f.file.clone(), |p| p.to_string_lossy().into_owned());
+        line(format!(
+            "| {:.2}% | {:.3}% | {} | {} | {} | {} | {} | {} |",
+            r.box_diff.unwrap_or(0.0) * 100.0,
+            r.page_diff.unwrap_or(0.0) * 100.0,
+            name,
+            page,
+            r.index,
+            r.font.replace('|', "/"),
+            r.cause.as_deref().unwrap_or("-"),
+            clip(&r.text, 50).replace('|', "/").replace('\n', " ")
+        ));
+    }
+    line(String::new());
+    line("## Most common errors\n".into());
+    for e in s["top_errors"].as_array().into_iter().flatten() {
+        line(format!("- {} × {}", e[1], e[0].as_str().unwrap_or("").replace('\n', " ")));
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_decodes_padded_and_unpadded_input() {
+        assert_eq!(base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64("aGVsbG8gd29ybGQ").unwrap(), b"hello world");
+        assert_eq!(base64("").unwrap(), b"");
+        assert!(base64("a$b=").is_none());
+    }
+
+    #[test]
+    fn retype_reverses_a_word_or_swaps_two() {
+        let (from, to, text) = retype_word("The quick brown fox").unwrap();
+        assert_eq!((from.as_str(), to.as_str(), text.as_str()), ("quick", "kciuq", "The kciuq brown fox"));
+        let (_, _, text) = retype_word("a 12 bb").unwrap();
+        assert_eq!(text, "12 a bb");
+        assert!(retype_word("x").is_none());
+    }
+
+    #[test]
+    fn histogram_buckets_by_share() {
+        let h = histogram(&[0.0, 0.0005, 0.005, 0.03, 0.1, 0.5]);
+        assert_eq!(h.iter().map(|b| b.1).collect::<Vec<_>>(), vec![1, 1, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn coverage_words_ignore_case_and_punctuation() {
+        let w = word_counts("Hello, hello world!");
+        assert_eq!(w.get("hello"), Some(&2));
+        assert_eq!(w.get("world"), Some(&1));
+    }
+}

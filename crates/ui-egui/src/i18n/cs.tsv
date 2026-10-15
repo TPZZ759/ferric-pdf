@@ -2419,3 +2419,11 @@ animation effects	Off	Vypnuto
 	Converting Office files needs LibreOffice or Microsoft Office installed	Převod souborů Office vyžaduje nainstalovaný LibreOffice nebo Microsoft Office
 	Couldn't convert {name}: {e}	{name} se nepodařilo převést: {e}
 	Converting Office files needs the desktop app	Převod souborů Office vyžaduje desktopovou aplikaci
+	Edit the turned text here; the page shows a live preview.	Otočený text upravte zde; stránka ukazuje živý náhled.
+	Edit this line of the scan here; only it is repainted.	Tento řádek skenu upravte zde; překreslí se jen on.
+	Edit this word of the scan here; only it is repainted.	Toto slovo skenu upravte zde; překreslí se jen ono.
+	{apply} or clicking away applies; Esc cancels.	{apply} nebo kliknutí jinam použije; Esc zruší.
+	Recognizing text…	Rozpoznávání textu…
+	This page is a scan. Recognize its text to edit it.	Tato stránka je sken. Rozpoznejte její text, abyste ho mohli upravit.
+	Not now	Teď ne
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	Slovo nebo řádek skenu si ponechává písmo skenu. Odstavec naformátujete jedním kliknutím na něj.

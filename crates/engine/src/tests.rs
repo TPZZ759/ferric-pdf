@@ -2686,8 +2686,8 @@ trailer <</Root 1 0 R>>
     let blocks: Vec<String> = d.export_pages()[0].blocks.iter().map(|b| b.text.clone()).collect();
     assert_eq!(blocks, ["Hello from a test invoice"]);
     assert!(String::from_utf8(d.export_office(compare::OfficeFormat::Html)).unwrap().contains("Hello from a test invoice"));
-    // Edit text still offers only what the page's own streams show.
-    assert!(d.text_blocks(0).is_empty());
+    // Edit text reaches the text the form draws too (M7: text in Form XObjects).
+    assert_eq!(d.text_blocks(0).iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["Hello from a test invoice"]);
 }
 
 #[test]

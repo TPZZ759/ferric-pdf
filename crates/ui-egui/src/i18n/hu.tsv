@@ -2344,3 +2344,11 @@ animation effects	Off	Ki
 	Converting Office files needs LibreOffice or Microsoft Office installed	Az Office-fájlok konvertálásához LibreOffice vagy Microsoft Office szükséges
 	Couldn't convert {name}: {e}	Nem sikerült konvertálni: {name}: {e}
 	Converting Office files needs the desktop app	Az Office-fájlok konvertálásához az asztali alkalmazás szükséges
+	Edit the turned text here; the page shows a live preview.	Itt szerkessze az elforgatott szöveget; az oldal élő előnézetet mutat.
+	Edit this line of the scan here; only it is repainted.	Itt szerkessze a beolvasás e sorát; csak ez rajzolódik újra.
+	Edit this word of the scan here; only it is repainted.	Itt szerkessze a beolvasás e szavát; csak ez rajzolódik újra.
+	{apply} or clicking away applies; Esc cancels.	{apply} vagy máshová kattintás alkalmazza; az Esc elveti.
+	Recognizing text…	Szövegfelismerés folyamatban…
+	This page is a scan. Recognize its text to edit it.	Ez az oldal beolvasott kép. A szerkesztéshez ismertesse fel a szövegét.
+	Not now	Most nem
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	A beolvasás egy szava vagy sora megtartja a beolvasás betűit. A formázáshoz kattintson egyszer a bekezdésére.

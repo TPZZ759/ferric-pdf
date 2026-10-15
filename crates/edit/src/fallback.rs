@@ -4,12 +4,29 @@
 //! text that mixes scripts (`Hello مرحبا 你好 नमस्ते`) used to need one face with every glyph, and
 //! otherwise fell back to the standard fonts, which cannot show most of it. Now each stretch of
 //! one script gets its own face ([`pdfcraft_fonts::faces::faces_for_runs`]) and the faces are
-//! combined into one ([`pdfcraft_fonts::faces::Face::with_fallbacks`]), so the Type 3 font the glyphs go
-//! into ([`crate::text::outline_type3`]) draws each character with the face of its script, and
-//! the line keeps its single fallback font.
+//! combined into one ([`pdfcraft_fonts::faces::Face::with_fallbacks`]), so the font the glyphs go
+//! into draws each character with the face of its script, and the line keeps its single fallback
+//! font.
+//!
+//! That font is an embedded TrueType subset of the face ([`embedded_subset`],
+//! [`pdfcraft_fonts::subset`]) wherever it can be built, like the fonts Acrobat embeds: hinted where the
+//! source is, smaller, selected and copied like other text, and what PDF/A expects. Otherwise (and
+//! when `PDFCRAFT_TYPE3_FALLBACK=1`) the glyphs become Type 3 outlines
+//! ([`crate::text::outline_type3`]). An installed font whose OS/2 `fsType` forbids embedding a
+//! subset is refused either way.
 
-use pdfcraft_fonts::faces::{self, Face};
+use std::collections::HashMap;
+
+use pdfcraft_cos::{Dict, Document};
+use pdfcraft_fonts::faces::{self, Face, Fitter};
 use pdfcraft_fonts::pdf::Metrics;
+use pdfcraft_fonts::subset::{self, SubsetError, SubsetGlyph};
+
+use crate::EditError;
+use crate::text::Type3Fallback;
+
+/// Different characters one embedded fallback font holds (as many as one Type 3 fallback).
+const MAX_CHARS: usize = 240;
 
 /// The face that draws `text` for a line set in `base_font`: `original` is the line's font when it
 /// is known (its `/FontDescriptor` weight, italic angle and flags decide the style), else `bold`
@@ -21,11 +38,77 @@ pub(crate) fn face_for(base_font: &str, original: Option<&Metrics>, bold: bool, 
     }
 }
 
+/// The fallback font for `text` drawn with `face` as an embedded TrueType subset, in the shape the
+/// Type 3 fallback has (one font, a code per character in order of first appearance, the advances
+/// it draws them with), so callers can't tell the two apart. `original` is the font being replaced:
+/// a look-alike that is not metric-compatible with it takes its advances (see [`Fitter`]), as the
+/// Type 3 glyphs do.
+///
+/// `Ok(None)` when no subset can be built (a character the face lacks, too many characters, an
+/// outline TrueType can't hold): the caller draws Type 3 outlines instead, and reports what is
+/// wrong. An error when an installed face's licence forbids embedding it. Nothing is added to `doc`
+/// unless a font is returned.
+pub(crate) fn embedded_subset(
+    doc: &mut Document,
+    fonts_res: &mut Dict,
+    face: &Face,
+    text: &str,
+    original: Option<&Metrics>,
+) -> Result<Option<Type3Fallback>, EditError> {
+    if std::env::var_os("PDFCRAFT_TYPE3_FALLBACK").is_some_and(|v| v == "1") {
+        return Ok(None);
+    }
+    let fitter = original.map(|m| Fitter::new(face, &m.advance_samples()));
+    let plan = |c: char| fitter.as_ref().map_or_else(|| face.plan(c), |f| f.plan(c));
+    let mut chars: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if !chars.contains(&ch) {
+            if chars.len() >= MAX_CHARS {
+                return Ok(None);
+            }
+            chars.push(ch);
+        }
+    }
+    let mut glyphs = Vec::with_capacity(chars.len());
+    for &ch in &chars {
+        glyphs.push(match plan(ch).or_else(|| crate::bidi::isolated_letter(ch).and_then(plan)) {
+            Some(p) => SubsetGlyph { plan: Some(p), advance: p.advance },
+            // A space the face doesn't map still takes room.
+            None if ch.is_whitespace() => SubsetGlyph { plan: None, advance: 0.25 },
+            None => return Ok(None),
+        });
+    }
+    let built = match subset::subset(&glyphs) {
+        Ok(s) => s,
+        Err(SubsetError::NotPermitted(family)) => {
+            return Err(EditError::Invalid(format!(
+                "{family} is installed here, but its licence (OS/2 fsType) does not allow embedding it in a PDF; install an embeddable version or choose another font"
+            )));
+        }
+        Err(SubsetError::Unsupported(_)) => return Ok(None),
+    };
+    let texts: Vec<String> = chars.iter().map(|c| c.to_string()).collect();
+    let Ok((name, widths)) = subset::embed_simple(doc, fonts_res, "PCEdGlyphs", &texts, &built) else { return Ok(None) };
+    let codes: HashMap<char, (usize, u8)> = chars.iter().enumerate().filter_map(|(i, c)| Some((*c, (0, u8::try_from(i + 1).ok()?)))).collect();
+    let source = match face.source {
+        faces::Source::Installed => "installed",
+        faces::Source::LookAlike => "look-alike",
+    };
+    Ok(Some(Type3Fallback {
+        family: face.family.clone(),
+        label: format!("{} ({source})", face.family),
+        names: vec![name],
+        widths: chars.into_iter().zip(widths).collect(),
+        codes,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use pdfcraft_cos::{Document, SaveOptions, write_incremental};
+    use skrifa::MetadataProvider;
 
     use crate::text;
 
@@ -67,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_of_four_scripts_is_drawn_by_one_type3_font_with_a_face_per_script() {
+    fn a_line_of_four_scripts_is_drawn_by_one_embedded_font_with_a_face_per_script() {
         if !models_fetched() {
             return;
         }
@@ -79,32 +162,168 @@ mod tests {
             assert!(label.contains(family), "{label}");
         }
         assert!(label.ends_with("(look-alike)"), "{label}");
-        // One Type 3 font holds every glyph, drawn with real outlines, and each has a width.
+        // One embedded TrueType subset holds every glyph, drawn with real outlines, and each has a width.
         let bytes = write_incremental(&doc, &SaveOptions::default()).expect("saves");
         let doc = Document::open(Arc::new(bytes)).unwrap();
-        let page = &pdfcraft_model::pages(&doc)[0];
-        let res = doc.resolve(page.dict.get(b"Resources").unwrap());
-        let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone();
-        let type3: Vec<_> =
-            fonts.iter().filter(|(_, v)| doc.resolve(v).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(&b"Type3"[..]))).collect();
-        assert_eq!(type3.len(), 1, "one fallback font for the line");
-        let font = doc.resolve(type3[0].1).as_dict().unwrap().clone();
-        let procs = doc.resolve(font.get(b"CharProcs").unwrap()).as_dict().unwrap().clone();
-        let distinct: std::collections::BTreeSet<char> = text_in.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(procs.iter().count() >= distinct.len(), "{} glyphs for {} letters", procs.iter().count(), distinct.len());
-        let drawn = procs
-            .iter()
-            .filter(|(_, v)| {
-                crate::stream_bytes(&doc, v).is_some_and(|b| {
-                    let proc = String::from_utf8_lossy(&b);
-                    proc.contains(" c\n") || proc.contains(" l\n")
-                })
-            })
-            .count();
-        assert!(drawn >= distinct.len(), "{drawn} outlined glyphs for {} letters", distinct.len());
+        let fonts = page_fonts(&doc);
+        assert!(!fonts.values().any(|d| d.name(b"Subtype") == Some(&b"Type3"[..])), "no Type 3 font");
+        let embedded: Vec<_> = fonts.iter().filter(|(k, d)| k.starts_with(b"PCEd") && d.name(b"Subtype") == Some(&b"TrueType"[..])).collect();
+        assert_eq!(embedded.len(), 1, "one fallback font for the line");
+        let (name, font) = embedded[0];
+        assert!(name.starts_with(b"PCEdGlyphs"));
+        let program = pdfcraft_fonts::pdf::embedded_sfnt(&doc, font).expect("the program is embedded");
+        let sfnt = skrifa::FontRef::new(&program).unwrap();
+        let outlines = sfnt.outline_glyphs();
+        let m = pdfcraft_fonts::pdf::Metrics::from_dict(&doc, font);
+        let last = font.get(b"LastChar").and_then(|o| o.as_f64()).unwrap() as u32;
+        let mut shown = std::collections::BTreeSet::new();
+        for code in 1..=last {
+            let c: String = m.text_of(code).unwrap().into_owned();
+            assert_eq!(ink(&outlines, code), !c.trim().is_empty(), "{c:?} has an outline");
+            // Marks (a virama) take no room; everything else does.
+            assert!(m.width(code) > 0.0 || c.chars().all(|c| ('\u{900}'..='\u{97f}').contains(&c)), "{c:?} has a width");
+            shown.extend(c.chars());
+        }
+        // Arabic is shown in its joining forms (presentation forms), the rest as typed.
+        let arabic = |c: &char| ('\u{600}'..='\u{6ff}').contains(c);
+        assert!(text_in.chars().filter(|c| !c.is_whitespace() && !arabic(c)).all(|c| shown.contains(&c)), "{shown:?}");
+        assert_eq!(shown.iter().filter(|c| ('\u{fe70}'..='\u{feff}').contains(*c)).count(), 5, "{shown:?}");
         // Copy and search read the Chinese and the Hindi back.
         let read: String = text::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(" ");
         assert!(read.contains("你好") && read.contains("नमस्ते") && read.contains("Hello"), "{read}");
+    }
+
+    /// Counts the points an outline draws.
+    struct Count(usize);
+
+    impl skrifa::outline::OutlinePen for Count {
+        fn move_to(&mut self, _: f32, _: f32) {
+            self.0 += 1;
+        }
+        fn line_to(&mut self, _: f32, _: f32) {
+            self.0 += 1;
+        }
+        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+            self.0 += 2;
+        }
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+            self.0 += 3;
+        }
+        fn close(&mut self) {}
+    }
+
+    /// Whether glyph `gid` draws an outline.
+    fn ink(outlines: &skrifa::outline::OutlineGlyphCollection, gid: u32) -> bool {
+        let mut n = Count(0);
+        outlines.get(skrifa::GlyphId::new(gid)).is_some_and(|o| o.draw(skrifa::instance::Size::unscaled(), &mut n).is_ok()) && n.0 > 2
+    }
+
+    /// The page's fonts by resource name, resolved.
+    fn page_fonts(doc: &Document) -> std::collections::BTreeMap<Vec<u8>, pdfcraft_cos::Dict> {
+        let page = &pdfcraft_model::pages(doc)[0];
+        let res = doc.resolve(page.dict.get(b"Resources").unwrap());
+        let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone();
+        fonts.iter().filter_map(|(k, v)| Some((k.clone(), doc.resolve(v).as_dict()?.clone()))).collect()
+    }
+
+    fn inter_bytes() -> Vec<u8> {
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/Inter-Regular.ttf")).unwrap()
+    }
+
+    fn inter(source: pdfcraft_fonts::faces::Source) -> pdfcraft_fonts::faces::Face {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/Inter-Regular.ttf");
+        pdfcraft_fonts::faces::Face::from_file(&path, "Inter", source).unwrap()
+    }
+
+    fn read_back(doc: &Document) -> String {
+        text::text_lines(doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_missing_glyph_is_drawn_from_an_embedded_truetype_subset_that_copies_as_text() {
+        // Inter stands in as the installed original: "c", "d" and "é" come from it (the subset has
+        // only a and b), and the whole replacement is shown in one embedded subset of it.
+        pdfcraft_fonts::faces::override_on_this_thread(Some(inter(pdfcraft_fonts::faces::Source::Installed)));
+        let mut doc = page();
+        let edit = text::replace_line(&mut doc, 0, 0, "abcdé");
+        pdfcraft_fonts::faces::override_on_this_thread(None);
+        assert_eq!(edit.unwrap().substituted.as_deref(), Some("Inter (installed)"));
+        let bytes = write_incremental(&doc, &SaveOptions::default()).expect("saves");
+        let doc = Document::open(Arc::new(bytes)).unwrap();
+        let fonts = page_fonts(&doc);
+        assert!(!fonts.values().any(|d| d.name(b"Subtype") == Some(&b"Type3"[..])), "no Type 3 font");
+        let font = fonts.get(&b"PCEdGlyphs"[..]).expect("the fallback font");
+        assert_eq!(font.name(b"Subtype"), Some(&b"TrueType"[..]));
+        let base = String::from_utf8_lossy(font.name(b"BaseFont").unwrap()).into_owned();
+        assert!(base.ends_with("+Inter-Regular"), "{base}");
+        let descriptor = doc.resolve(font.get(b"FontDescriptor").unwrap()).as_dict().unwrap().clone();
+        assert!(descriptor.get(b"FontFile2").is_some());
+        // The program holds .notdef, the five codes and é's components, hinted as Inter is.
+        let program = pdfcraft_fonts::pdf::embedded_sfnt(&doc, font).unwrap();
+        let sfnt = skrifa::FontRef::new(&program).unwrap();
+        assert!(sfnt.table_data(skrifa::Tag::new(b"fpgm")).is_some());
+        assert!(program.len() < 20_000, "{} bytes", program.len());
+        let outlines = sfnt.outline_glyphs();
+        assert!((1..=5).all(|g| ink(&outlines, g)));
+        // The widths agree with the program, and the text reads back.
+        let m = pdfcraft_fonts::pdf::Metrics::from_dict(&doc, font);
+        let codes = m.encode("abcdé").unwrap();
+        assert_eq!(m.decode(&codes), "abcdé");
+        assert_eq!(read_back(&doc), "abcdé");
+        // The edited line can be edited again.
+        let mut doc = doc;
+        pdfcraft_fonts::faces::override_on_this_thread(Some(inter(pdfcraft_fonts::faces::Source::Installed)));
+        let again = text::replace_line(&mut doc, 0, 0, "abcdé dé");
+        pdfcraft_fonts::faces::override_on_this_thread(None);
+        again.unwrap();
+        assert_eq!(read_back(&doc), "abcdé dé");
+    }
+
+    #[test]
+    fn an_installed_font_that_forbids_embedding_is_refused_not_embedded() {
+        let bytes = inter_bytes();
+        let os2 = {
+            let font = skrifa::FontRef::new(&bytes).unwrap();
+            font.table_directory.table_records().iter().find(|r| r.tag() == skrifa::Tag::new(b"OS/2")).unwrap().offset() as usize
+        };
+        for fs_type in [0x0002u16, 0x0004, 0x0100, 0x0200] {
+            let mut patched = bytes.clone();
+            patched[os2 + 8..os2 + 10].copy_from_slice(&fs_type.to_be_bytes());
+            let path = std::env::temp_dir().join(format!("pdfcraft-edit-fstype-{fs_type:04x}-{}.ttf", std::process::id()));
+            std::fs::write(&path, &patched).unwrap();
+            let face = pdfcraft_fonts::faces::Face::from_file(&path, "Inter", pdfcraft_fonts::faces::Source::Installed).unwrap();
+            pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+            let mut doc = page();
+            let before = doc.object_numbers().len();
+            let edit = text::replace_line(&mut doc, 0, 0, "abcd");
+            pdfcraft_fonts::faces::override_on_this_thread(None);
+            let _ = std::fs::remove_file(&path);
+            let err = edit.expect_err("a restricted font is not embedded, as a subset or as outlines");
+            assert!(err.to_string().contains("fsType"), "{fs_type:#06x}: {err}");
+            assert_eq!(doc.object_numbers().len(), before, "nothing was added");
+        }
+    }
+
+    #[test]
+    fn a_look_alike_with_other_metrics_is_embedded_with_the_originals_advances() {
+        // Inter as a look-alike that isn't metric-compatible: the glyphs are drawn (fitted to the
+        // original's 500/520 advances for a and b) into a 2000-unit program whose hmtx agrees.
+        pdfcraft_fonts::faces::override_on_this_thread(Some(inter(pdfcraft_fonts::faces::Source::Installed).as_look_alike()));
+        let mut doc = page();
+        let edit = text::replace_line(&mut doc, 0, 0, "abz");
+        pdfcraft_fonts::faces::override_on_this_thread(None);
+        assert_eq!(edit.unwrap().substituted.as_deref(), Some("Inter (look-alike)"));
+        let fonts = page_fonts(&doc);
+        let font = fonts.get(&b"PCEdGlyphs"[..]).unwrap();
+        let widths: Vec<f64> = font.get(b"Widths").unwrap().as_array().unwrap().iter().filter_map(|w| w.as_f64()).collect();
+        assert_eq!(&widths[..2], &[500.0, 520.0]);
+        let program = pdfcraft_fonts::pdf::embedded_sfnt(&doc, font).unwrap();
+        let sfnt = skrifa::FontRef::new(&program).unwrap();
+        let hm = sfnt.glyph_metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+        for (i, w) in widths.iter().enumerate() {
+            assert_eq!(f64::from(hm.advance_width(skrifa::GlyphId::new(i as u32 + 1)).unwrap()) / 2.0, *w);
+        }
+        assert_eq!(read_back(&doc), "abz");
     }
 
     #[test]

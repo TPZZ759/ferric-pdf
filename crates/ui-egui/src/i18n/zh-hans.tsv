@@ -2309,3 +2309,11 @@ animation effects	Off	关
 	Converting Office files needs LibreOffice or Microsoft Office installed	转换 Office 文件需要安装 LibreOffice 或 Microsoft Office
 	Couldn't convert {name}: {e}	无法转换 {name}：{e}
 	Converting Office files needs the desktop app	转换 Office 文件需要桌面版应用
+	Edit the turned text here; the page shows a live preview.	在此编辑旋转的文本；页面上会显示实时预览。
+	Edit this line of the scan here; only it is repainted.	在此编辑扫描件中的这一行；只重绘这一行。
+	Edit this word of the scan here; only it is repainted.	在此编辑扫描件中的这个词；只重绘这个词。
+	{apply} or clicking away applies; Esc cancels.	按 {apply} 或点击别处即应用；按 Esc 取消。
+	Recognizing text…	正在识别文本…
+	This page is a scan. Recognize its text to edit it.	此页面是扫描件。识别其中的文本即可编辑。
+	Not now	以后再说
+	A word or line of a scan keeps the scan's lettering. Click its paragraph once to format it.	扫描件中的单词或行保留扫描件的字形。单击一次其段落即可设置格式。
