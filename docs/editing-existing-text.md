@@ -49,3 +49,5 @@ invalid ranges, font selection and root confinement. CLI acceptance repeats inse
 and two saves/reopens on four pages; independent PDFium checks extraction and rendering.
 No private document, font or screenshot
 is included in the repository.
+
+Find and replace across the document, keeping each run's font, size, colour and kerning, is described in [find-replace.md](find-replace.md).

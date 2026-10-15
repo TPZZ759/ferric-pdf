@@ -194,6 +194,7 @@ impl Automation {
             "comment_image_preview" => return self.comment_image_preview(&a),
             "text_extract" => self.text_extract(&a)?,
             "text_find" => self.text_find(&a)?,
+            "text_find_replace" => self.text_find_replace(&a)?,
             "page_rotate" => {
                 let degrees = a.int("degrees")?;
                 if degrees % 90 != 0 {
@@ -1830,6 +1831,92 @@ impl Automation {
         let mut out = json!({ "query": query, "count": matches.len(), "complete": next.is_none(), "matches": matches });
         if let (Some(next), Some(o)) = (next, out.as_object_mut()) {
             o.insert("next".into(), next);
+        }
+        Ok(out)
+    }
+
+    /// Edit text ▸ Find and replace (see `pdfcraft_edit::find_replace`).
+    fn text_find_replace(&mut self, a: &Args) -> Result<Value> {
+        use pdfcraft_engine::FindOptions;
+        let query = a.str("query")?.to_owned();
+        let dry = a.opt_bool("dry_run")?.unwrap_or(false);
+        let options = FindOptions {
+            case_sensitive: a.opt_bool("case_sensitive")?.unwrap_or(false),
+            whole_word: a.opt_bool("whole_word")?.unwrap_or(false),
+            regex: a.opt_bool("regex")?.unwrap_or(false),
+            across_lines: a.opt_bool("across_lines")?.unwrap_or(true),
+        };
+        let pages = match a.opt_ints("pages")? {
+            Some(_) => Some(self.pages(a, "pages")?),
+            None => None,
+        };
+        let n = self.doc(a)?.info.pages.len();
+        let only = match a.get("occurrence") {
+            None => None,
+            Some(o) => {
+                let get = |k: &str| o.get(k).and_then(Value::as_i64).filter(|v| *v >= 1).and_then(|v| usize::try_from(v - 1).ok());
+                let (Some(page), Some(index)) = (get("page"), get("index")) else {
+                    return Err(ToolError::InvalidArgs("occurrence needs page and index, both 1 or more".into()));
+                };
+                if page >= n {
+                    return Err(ToolError::InvalidArgs(format!("occurrence page {} is out of range: the document has {n} pages", page + 1)));
+                }
+                Some((page, index))
+            }
+        };
+        if dry {
+            let limit = usize::try_from(a.opt_int("limit")?.unwrap_or(500).max(1)).unwrap_or(usize::MAX);
+            let doc = self.doc(a)?;
+            let preview = a.opt_str("replacement")?.unwrap_or("");
+            let found = doc.find_text_replacing(pages.as_deref(), &query, preview, &options).map_err(ToolError::InvalidArgs)?;
+            let rect = |p: usize, r: [f64; 4]| {
+                let Some(info) = doc.info.pages.get(p) else { return json!(null) };
+                let a = info.user_to_view(r[0] as f32, r[1] as f32);
+                let b = info.user_to_view(r[2] as f32, r[3] as f32);
+                json!([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])])
+            };
+            let total = found.occurrences.len();
+            let matches: Vec<Value> = found
+                .occurrences
+                .iter()
+                .filter(|o| only.is_none_or(|(p, i)| (o.page, o.index) == (p, i)))
+                .take(limit)
+                .map(|o| {
+                    json!({ "page": o.page + 1, "index": o.index + 1, "text": o.text, "replacement": o.replacement,
+                        "before": o.before, "after": o.after, "rect": rect(o.page, o.rect),
+                        "rects": o.rects.iter().map(|r| rect(o.page, *r)).collect::<Vec<_>>(),
+                        "lines": o.lines.iter().map(|l| l + 1).collect::<Vec<_>>(),
+                        "paragraph": o.block.map(|b| b + 1), "across_lines": o.spans_lines(), "scanned": o.scanned })
+                })
+                .collect();
+            return Ok(
+                json!({ "query": query, "dry_run": true, "count": total, "truncated": found.truncated, "listed": matches.len(), "matches": matches }),
+            );
+        }
+        let replacement = a
+            .opt_str("replacement")?
+            .ok_or_else(|| ToolError::InvalidArgs("replacement is required (set dry_run to only list the matches)".into()))?
+            .to_owned();
+        let mut out = self.apply(a, Edit::FindReplace { pages: pages.clone(), query: query.clone(), replacement, options, only })?;
+        if let Some(r) = self.doc(a)?.find_replace_report.clone() {
+            out["query"] = json!(query);
+            out["found"] = json!(r.found);
+            out["replaced"] = json!(r.replaced);
+            out["pages_changed"] = json!(r.pages.iter().map(|p| p + 1).collect::<Vec<_>>());
+            out["failed"] = json!(
+                r.failed
+                    .iter()
+                    .map(|f| json!({ "page": f.page + 1, "index": f.index + 1, "text": f.text, "context": f.context, "reason": f.reason }))
+                    .collect::<Vec<_>>()
+            );
+            if !r.substituted.is_empty() {
+                out["substituted_fonts"] = json!(r.substituted);
+            }
+            if !r.warnings.is_empty() {
+                let mut all = out["warnings"].as_array().cloned().unwrap_or_default();
+                all.extend(r.warnings.iter().map(|w| json!(w)));
+                out["warnings"] = json!(all);
+            }
         }
         Ok(out)
     }

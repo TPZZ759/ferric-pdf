@@ -1941,6 +1941,69 @@ fn accessibility_review_sidecar_tracks_human_decisions_for_exact_pdf_revision() 
 }
 
 #[test]
+fn finding_and_replacing_text_through_tools() {
+    let dir = workdir("find-replace");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    // A dry run lists what would change and changes nothing.
+    let r = ok(&mut a, "text_find_replace", json!({ "doc": doc, "query": "page", "replacement": "Sheet", "dry_run": true }));
+    assert_eq!((r["count"].as_u64(), r["listed"].as_u64(), r["truncated"].as_bool()), (Some(3), Some(3), Some(false)));
+    let m = &r["matches"][1];
+    assert_eq!(
+        (m["page"].as_u64(), m["index"].as_u64(), m["text"].as_str(), m["replacement"].as_str()),
+        (Some(2), Some(1), Some("Page"), Some("Sheet"))
+    );
+    assert_eq!(m["after"], "2");
+    assert_eq!(m["rect"].as_array().unwrap().len(), 4);
+    assert_eq!(page_text(&mut a, doc), ["Page 1", "Page 2", "Page 3"]);
+    // Case, whole word and the page list narrow it; limit caps the list but not the count.
+    assert_eq!(ok(&mut a, "text_find_replace", json!({ "doc": doc, "query": "page", "case_sensitive": true, "dry_run": true }))["count"], 0);
+    assert_eq!(ok(&mut a, "text_find_replace", json!({ "doc": doc, "query": "ag", "whole_word": true, "dry_run": true }))["count"], 0);
+    assert_eq!(ok(&mut a, "text_find_replace", json!({ "doc": doc, "query": "Page", "pages": [3], "dry_run": true }))["count"], 1);
+    let capped = ok(&mut a, "text_find_replace", json!({ "doc": doc, "query": "Page", "limit": 2, "dry_run": true }));
+    assert_eq!((capped["count"].as_u64(), capped["listed"].as_u64()), (Some(3), Some(2)));
+    // Replacing needs a replacement, and a valid query.
+    assert!(matches!(err(&mut a, "text_find_replace", json!({ "doc": doc, "query": "Page" })), ToolError::InvalidArgs(_)));
+    assert!(matches!(
+        err(&mut a, "text_find_replace", json!({ "doc": doc, "query": "(", "regex": true, "dry_run": true })),
+        ToolError::InvalidArgs(_)
+    ));
+    assert!(matches!(
+        err(&mut a, "text_find_replace", json!({ "doc": doc, "query": "Page", "replacement": "x", "pages": [9] })),
+        ToolError::InvalidArgs(_)
+    ));
+    assert!(matches!(
+        err(&mut a, "text_find_replace", json!({ "doc": doc, "query": "Page", "replacement": "x", "occurrence": { "page": 9, "index": 1 } })),
+        ToolError::InvalidArgs(_)
+    ));
+    // Replace all: one undoable step, with the report.
+    let r = ok(&mut a, "text_find_replace", json!({ "doc": doc, "query": "page", "replacement": "Sheet" }));
+    assert_eq!((r["found"].as_u64(), r["replaced"].as_u64()), (Some(3), Some(3)));
+    assert_eq!(r["failed"].as_array().unwrap().len(), 0);
+    assert_eq!(r["pages_changed"], json!([1, 2, 3]));
+    assert_eq!(page_text(&mut a, doc), ["Sheet 1", "Sheet 2", "Sheet 3"]);
+    assert_eq!(ok(&mut a, "edit_undo", json!({ "doc": doc }))["undone"], "Find and replace");
+    assert_eq!(page_text(&mut a, doc), ["Page 1", "Page 2", "Page 3"]);
+    // One occurrence, named as the dry run listed it.
+    let r = ok(&mut a, "text_find_replace", json!({ "doc": doc, "query": "Page", "replacement": "Leaf", "occurrence": { "page": 2, "index": 1 } }));
+    assert_eq!(r["replaced"], 1);
+    assert_eq!(page_text(&mut a, doc), ["Page 1", "Leaf 2", "Page 3"]);
+    // Regular expressions with groups, on some pages.
+    let r = ok(&mut a, "text_find_replace", json!({ "doc": doc, "query": r"(\w+) (\d)", "replacement": "$2:$1", "regex": true, "pages": [1, 3] }));
+    assert_eq!(r["replaced"], 2);
+    assert_eq!(page_text(&mut a, doc), ["1:Page", "Leaf 2", "3:Page"]);
+    // A replacement the fonts can't show fails, naming why, and changes nothing.
+    let before = page_text(&mut a, doc);
+    let e = err(&mut a, "text_find_replace", json!({ "doc": doc, "query": "Leaf", "replacement": "\u{10FFFE}" }));
+    assert!(matches!(&e, ToolError::Failed(m) if m.contains("none could be replaced")), "{e}");
+    assert_eq!(page_text(&mut a, doc), before);
+    // The menu command runs the same tool.
+    let list = ok(&mut a, "command_list", json!({ "filter": "find and replace" }));
+    assert!(list["commands"].as_array().unwrap().iter().any(|c| c["id"] == "edit.find_replace" && c["tool"] == "text_find_replace"), "{list}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn editing_existing_text_through_tools() {
     let dir = workdir("edit-text");
     let mut a = auto(&dir);

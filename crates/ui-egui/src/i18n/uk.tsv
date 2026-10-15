@@ -2400,3 +2400,19 @@ animation effects	Off	Вимкнено
 	The objects are already in place.	Об’єкти вже на своїх місцях.
 	Text cannot be deleted with the selection; select only shapes and images.	Текст не можна видалити з цим виділенням; виберіть лише фігури й зображення.
 	Select an object to delete.	Виберіть об’єкт для видалення.
+
+# Edit text ▸ Find and replace
+	Find and replace	Знайти та замінити
+	Find and replace…	Знайти та замінити…
+	Replace with	Замінити на
+	Regular expression	Регулярний вираз
+	Across line breaks	Через розриви рядків
+	This page only	Лише ця сторінка
+	Match {c} of {n}	Збіг {c} з {n}
+	Previous match	Попередній збіг
+	Next match	Наступний збіг
+	Find next	Знайти далі
+	Replace all	Замінити все
+	Replaced {n}	Замінено: {n}
+	Replaced {n}, could not replace {failed}	Замінено: {n}; не вдалося замінити: {failed}
+	Could not replace {n}:	Не вдалося замінити ({n}):

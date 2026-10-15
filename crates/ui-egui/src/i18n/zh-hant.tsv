@@ -2252,3 +2252,19 @@ animation effects	Off	關
 	The objects are already in place.	物件已在原位。
 	Text cannot be deleted with the selection; select only shapes and images.	無法透過此選取刪除文字；請只選取圖形和影像。
 	Select an object to delete.	請選取要刪除的物件。
+
+# Edit text ▸ Find and replace
+	Find and replace	尋找與取代
+	Find and replace…	尋找與取代…
+	Replace with	取代為
+	Regular expression	規則運算式
+	Across line breaks	跨換行比對
+	This page only	僅限目前頁面
+	Match {c} of {n}	第 {c} 筆，共 {n} 筆
+	Previous match	上一筆符合項目
+	Next match	下一筆符合項目
+	Find next	尋找下一個
+	Replace all	全部取代
+	Replaced {n}	已取代 {n} 處
+	Replaced {n}, could not replace {failed}	已取代 {n} 處，{failed} 處無法取代
+	Could not replace {n}:	有 {n} 處無法取代：

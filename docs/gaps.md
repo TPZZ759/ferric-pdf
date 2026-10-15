@@ -104,7 +104,7 @@ update the numbers.
 - **Missing:** robust in-place editing of text PdfCraft didn't write: look-alikes for fonts
   beyond Calibri, Cambria, Arial/Helvetica, Times and Courier; complex-script shaping beyond the
   source font's own tables (Indic, Thai), rotated text, lists, superscript/subscript, keeping
-  structure tags, find and replace in edit mode; resize handles and point editing for vector shapes, shapes inside Form XObjects, arranging text.
+  structure tags (find and replace in edit mode is in, see [find-replace.md](find-replace.md)); resize handles and point editing for vector shapes, shapes inside Form XObjects, arranging text.
 - **Evidence:** `edit.text-edit` is partial (font reused or Helvetica substituted);
   `edit.rtl-cjk-editing`, `edit.rotated-text-editing`, `edit.keep-tags-on-edit`,
   `edit.vector-edit` and `edit.edit-object-tool` are partial (shapes, align, arrange and crop shipped, see [editing-objects.md](editing-objects.md)). Users:

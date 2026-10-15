@@ -2379,3 +2379,19 @@ animation effects	Off	Aus
 	The objects are already in place.	Die Objekte liegen bereits richtig.
 	Text cannot be deleted with the selection; select only shapes and images.	Text lässt sich mit dieser Auswahl nicht löschen; wählen Sie nur Formen und Bilder aus.
 	Select an object to delete.	Wählen Sie ein Objekt zum Löschen aus.
+
+# Edit text ▸ Find and replace
+	Find and replace	Suchen und ersetzen
+	Find and replace…	Suchen und ersetzen…
+	Replace with	Ersetzen durch
+	Regular expression	Regulärer Ausdruck
+	Across line breaks	Über Zeilenumbrüche hinweg
+	This page only	Nur diese Seite
+	Match {c} of {n}	Treffer {c} von {n}
+	Previous match	Vorheriger Treffer
+	Next match	Nächster Treffer
+	Find next	Weitersuchen
+	Replace all	Alle ersetzen
+	Replaced {n}	{n} ersetzt
+	Replaced {n}, could not replace {failed}	{n} ersetzt, {failed} konnten nicht ersetzt werden
+	Could not replace {n}:	{n} konnten nicht ersetzt werden:

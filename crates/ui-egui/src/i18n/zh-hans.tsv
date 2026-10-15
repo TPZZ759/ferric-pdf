@@ -2342,3 +2342,19 @@ animation effects	Off	关
 	The objects are already in place.	对象已在原位。
 	Text cannot be deleted with the selection; select only shapes and images.	无法通过此选择删除文本；请只选择形状和图像。
 	Select an object to delete.	请选择要删除的对象。
+
+# Edit text ▸ Find and replace
+	Find and replace	查找和替换
+	Find and replace…	查找和替换…
+	Replace with	替换为
+	Regular expression	正则表达式
+	Across line breaks	跨换行匹配
+	This page only	仅当前页
+	Match {c} of {n}	第 {c} 个，共 {n} 个
+	Previous match	上一个匹配项
+	Next match	下一个匹配项
+	Find next	查找下一个
+	Replace all	全部替换
+	Replaced {n}	已替换 {n} 处
+	Replaced {n}, could not replace {failed}	已替换 {n} 处，{failed} 处无法替换
+	Could not replace {n}:	有 {n} 处无法替换：

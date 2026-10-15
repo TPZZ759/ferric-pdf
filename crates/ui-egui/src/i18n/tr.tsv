@@ -2374,3 +2374,19 @@ animation effects	Off	Kapalı
 	The objects are already in place.	Nesneler zaten yerinde.
 	Text cannot be deleted with the selection; select only shapes and images.	Metin bu seçimle silinemez; yalnızca şekilleri ve görüntüleri seçin.
 	Select an object to delete.	Silmek için bir nesne seçin.
+
+# Edit text ▸ Find and replace
+	Find and replace	Bul ve değiştir
+	Find and replace…	Bul ve değiştir…
+	Replace with	Şununla değiştir
+	Regular expression	Düzenli ifade
+	Across line breaks	Satır sonlarını aşarak
+	This page only	Yalnızca bu sayfa
+	Match {c} of {n}	Eşleşme {c} / {n}
+	Previous match	Önceki eşleşme
+	Next match	Sonraki eşleşme
+	Find next	Sonrakini bul
+	Replace all	Tümünü değiştir
+	Replaced {n}	Değiştirilen: {n}
+	Replaced {n}, could not replace {failed}	Değiştirilen: {n}; değiştirilemeyen: {failed}
+	Could not replace {n}:	Değiştirilemeyen ({n}):

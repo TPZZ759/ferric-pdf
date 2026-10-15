@@ -2399,3 +2399,19 @@ animation effects	Off	معطّلة
 	The objects are already in place.	الكائنات في مكانها بالفعل.
 	Text cannot be deleted with the selection; select only shapes and images.	لا يمكن حذف النص مع التحديد؛ حدّد الأشكال والصور فقط.
 	Select an object to delete.	حدّد كائنًا لحذفه.
+
+# Edit text ▸ Find and replace
+	Find and replace	بحث واستبدال
+	Find and replace…	بحث واستبدال…
+	Replace with	استبدال بـ
+	Regular expression	تعبير نمطي
+	Across line breaks	عبر فواصل الأسطر
+	This page only	هذه الصفحة فقط
+	Match {c} of {n}	النتيجة {c} من {n}
+	Previous match	النتيجة السابقة
+	Next match	النتيجة التالية
+	Find next	بحث عن التالي
+	Replace all	استبدال الكل
+	Replaced {n}	تم استبدال {n}
+	Replaced {n}, could not replace {failed}	تم استبدال {n}، وتعذّر استبدال {failed}
+	Could not replace {n}:	تعذّر استبدال {n}:
