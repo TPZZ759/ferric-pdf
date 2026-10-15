@@ -9,6 +9,8 @@
 //! - **retype**: one word of a paragraph replaced by another made only of its own characters (a
 //!   word reversed, or two words swapped). The paragraph must read the new text, keep its fonts (no
 //!   fallback font appears in its box), and leave the page outside its box unchanged.
+//!   Retypes are also summarised for rotated lines and for styled paragraphs (whose lines are
+//!   in more than one font).
 //! - **coverage**: words a reader extracts (`text_extract`) against words Edit text can reach
 //!   (`text_lines`); words inside Form XObjects (`page_images` kind form) are their own category.
 //! - **errors**: tool errors, timeouts and crashes.
@@ -277,6 +279,8 @@ struct Retype {
     paragraph: u64,
     /// The paragraph's baseline direction on the displayed page (degrees).
     angle: f64,
+    /// Whether the paragraph mixes styles (its lines are in more than one font).
+    styled: bool,
     from: String,
     to: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -585,6 +589,8 @@ struct Item {
     rect: [f64; 4],
     /// The baseline's direction on the displayed page, degrees (0 for ordinary text).
     angle: f64,
+    /// A paragraph's lines (`text_lines` numbers).
+    lines: Vec<u64>,
 }
 
 fn items(v: &Value, key: &str, index: &str) -> Vec<Item> {
@@ -598,6 +604,7 @@ fn items(v: &Value, key: &str, index: &str) -> Vec<Item> {
                     font: x["font"].as_str().unwrap_or("").to_string(),
                     rect: rect(&x["rect"]),
                     angle: x["angle"].as_f64().unwrap_or(0.0),
+                    lines: x["lines"].as_array().map(|l| l.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
                 })
                 .collect()
         })
@@ -714,7 +721,9 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageRepo
     for j in sample(candidates.len(), o.retypes) {
         let (i, (from, to, text)) = &candidates[j];
         let p = &paras[*i];
-        let mut rec = Retype { paragraph: p.index, angle: p.angle, from: from.clone(), to: to.clone(), ..Default::default() };
+        let fonts: std::collections::BTreeSet<&str> = lines.iter().filter(|l| p.lines.contains(&l.index)).map(|l| l.font.as_str()).collect();
+        let styled = fonts.len() > 1;
+        let mut rec = Retype { paragraph: p.index, angle: p.angle, styled, from: from.clone(), to: to.clone(), ..Default::default() };
         match m.tool("text_edit", json!({ "doc": doc, "page": page, "paragraph": p.index, "text": text }))? {
             Err(e) => rec.error = Some(e),
             Ok(_) => {
@@ -1147,6 +1156,7 @@ fn summarize(files: &[FileReport], found: usize, too_big: usize, skipped_budget:
         "identity_lines": identity_summary(pages.iter().flat_map(|p| &p.line_identity)),
         "retype": retype_summary(&retypes),
         "retype_rotated": retype_summary(&retypes.iter().copied().filter(|r| rotated(r.angle)).collect::<Vec<_>>()),
+        "retype_styled": retype_summary(&retypes.iter().copied().filter(|r| r.styled).collect::<Vec<_>>()),
         "coverage": {
             "words_extracted": cov.extracted,
             "words_editable": cov.editable,
@@ -1206,7 +1216,7 @@ fn markdown(o: &Options, cli: &Path, s: &Value, files: &[FileReport]) -> String 
             pct(&v["page"]["median"])
         ));
     }
-    for (name, key) in [("Retype", "retype"), ("Retype, rotated lines", "retype_rotated")] {
+    for (name, key) in [("Retype", "retype"), ("Retype, rotated lines", "retype_rotated"), ("Retype, styled paragraphs", "retype_styled")] {
         let r = &s[key];
         line(format!(
             "- {name}: {} attempted, {} errors; reads the new text {}, keeps its fonts {}, page outside the box unchanged {}; all three {}",
