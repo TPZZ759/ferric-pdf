@@ -55,7 +55,7 @@ pub use pdfcraft_forms::{
 };
 
 pub use pdfcraft_a11y as a11y;
-pub use pdfcraft_edit::{BlockStyle, PageImage, RangeStyle, TextBlock, TextLine, WordBox, first_undrawable, word_boxes};
+pub use pdfcraft_edit::{BlockStyle, PageImage, RangeStyle, RecognizedWord, TextBlock, TextLine, WordBox, first_undrawable, word_boxes};
 pub use pdfcraft_measure as measure;
 pub use pdfcraft_xfa::Report as XfaLayout;
 
@@ -226,6 +226,8 @@ fn scope_of(edit: &Edit) -> Scope {
         | Edit::EditPageShape { .. }
         | Edit::EditTextLine { .. }
         | Edit::EditTextWord { .. }
+        | Edit::AcceptOcrWords { .. }
+        | Edit::CorrectOcrWord { .. }
         | Edit::EditTextBlock { .. }
         | Edit::EditPageImage { .. }
         | Edit::AddText { .. }
@@ -1303,6 +1305,23 @@ pub enum Edit {
         word: usize,
         text: String,
     },
+    /// Scan & OCR ▸ Correct recognized text ▸ Accept: count the recognised words `words`
+    /// (positions in `Document::ocr_suspects`' `index`) of `page` as right, as they are.
+    AcceptOcrWords {
+        page: usize,
+        words: Vec<usize>,
+    },
+    /// Scan & OCR ▸ Correct recognized text ▸ Correct: recognised word `index` of `page` is
+    /// really `text`. Only the invisible text changes (the picture shows the right word already),
+    /// unless `repaint` edits the word as Edit text does, painting it into a scan. `was`, when
+    /// given, is the text the caller saw: the edit is refused if the word is something else now.
+    CorrectOcrWord {
+        page: usize,
+        index: usize,
+        was: Option<String>,
+        text: String,
+        repaint: bool,
+    },
     /// Edit a PDF ▸ an existing image on `page` (index from `Document::page_images`).
     EditPageImage {
         page: usize,
@@ -1626,6 +1645,8 @@ pub const EDIT_LABELS: &[&str] = &[
     "Delete document JavaScript",
     "Edit document JavaScript",
     "Edit text",
+    "Accept recognized text",
+    "Correct recognized text",
     "Load document font",
     "Move object",
     "Move objects",
@@ -1761,6 +1782,8 @@ impl Edit {
             Edit::SetDocumentScript { script: None, .. } => Label::of("Delete document JavaScript"),
             Edit::SetDocumentScript { .. } => Label::of("Edit document JavaScript"),
             Edit::EditTextLine { .. } | Edit::EditTextWord { .. } | Edit::EditTextBlock { .. } => Label::of("Edit text"),
+            Edit::AcceptOcrWords { .. } => Label::of("Accept recognized text"),
+            Edit::CorrectOcrWord { .. } => Label::of("Correct recognized text"),
             Edit::RegisterTextFont { .. } => Label::of("Load document font"),
             Edit::MoveObjects { objects, .. } => plural("Move object", "Move objects", objects.len()),
             Edit::MoveObjectsEach { distribute: true, .. } => Label::of("Distribute objects"),
@@ -1963,6 +1986,8 @@ fn check_permission(edit: &Edit, p: &pdfcraft_cos::Permissions) -> Result<(), Ed
         | Edit::ConvertPdfA { .. }
         | Edit::EditTextLine { .. }
         | Edit::EditTextWord { .. }
+        | Edit::AcceptOcrWords { .. }
+        | Edit::CorrectOcrWord { .. }
         | Edit::EditTextBlock { .. }
         | Edit::RegisterTextFont { .. }
         | Edit::EditPageImage { .. }
@@ -2243,6 +2268,12 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
         }
         Edit::EditTextWord { page, line, word, text } => {
             pdfcraft_edit::replace_word(doc, *page, *line, *word, text)?;
+        }
+        Edit::AcceptOcrWords { page, words } => {
+            pdfcraft_edit::accept_words(doc, *page, words)?;
+        }
+        Edit::CorrectOcrWord { page, index, was, text, repaint } => {
+            pdfcraft_edit::correct_word(doc, *page, *index, was.as_deref(), text, *repaint)?;
         }
         Edit::SetFieldScript { name, event, script } => {
             pdfcraft_forms::set_field_script(doc, name, event, script.as_deref())?;
@@ -4506,6 +4537,8 @@ pub fn comment_summary(name: &str, all: &[pdfcraft_render::Annotation], sort: Su
     out
 }
 
+#[cfg(test)]
+mod review_tests;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]

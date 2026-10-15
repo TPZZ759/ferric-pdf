@@ -11,7 +11,7 @@ use pdfcraft_content::Pieces;
 use pdfcraft_cos::{Dict, Document, Object};
 
 use crate::EditError;
-use crate::text::{content_streams, page_dict, text_lines};
+use crate::text::{ShownWord, content_streams, page_dict, text_lines};
 
 /// The key of the property list holding a recognised word's confidence.
 pub const CONFIDENCE_KEY: &[u8] = b"PCConf";
@@ -23,6 +23,10 @@ const MAX_DEPTH: usize = 256;
 /// A word of a page's recognised text and the confidence recognition stored for it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecognizedWord {
+    /// Its position among the page's recognised words ([`recognized_words`]), which stays the same
+    /// while the page's content does: what [`crate::accept_words`] and [`crate::correct_word`]
+    /// take to name it.
+    pub index: usize,
     /// Its box in user space, `[x0, y0, x1, y1]`.
     pub rect: [f64; 4],
     /// In logical (reading) order.
@@ -42,24 +46,38 @@ fn confidence(doc: &Document, operand: Option<&Object>, properties: &Dict) -> Op
     c.is_finite().then(|| c.clamp(0.0, 1.0) as f32)
 }
 
-/// The words of `page` (0-based) that carry a stored confidence, in content order: the words of
-/// PdfCraft's recognised text layer.
-pub fn recognized_words(doc: &Document, page: usize) -> Result<Vec<RecognizedWord>, EditError> {
+/// A recognised word with where it sits in the page's operators (for the edits of
+/// `crate::recognized_accept`).
+pub(crate) struct Located {
+    pub word: RecognizedWord,
+    /// Its line and its place in that line's drawn words ([`crate::text::TextLine::words`]).
+    pub line: usize,
+    pub drawn: usize,
+    /// The drawn word, as [`text_lines`] reads it.
+    pub shown: ShownWord,
+    /// The marked content operator (`BDC`) holding its confidence.
+    pub mark: usize,
+}
+
+/// The words of `page` (0-based) that carry a stored confidence, in content order, with the
+/// operators they are drawn by.
+pub(crate) fn located_words(doc: &Document, page: usize) -> Result<Vec<Located>, EditError> {
     let p = page_dict(doc, page)?;
     let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     let properties = res.get(b"Properties").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     // Parsed as `text_lines` parses them, so operator numbers match its words'.
     let pieces = Pieces::join(&content_streams(doc, &p.dict).into_iter().map(|(_, d)| d).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
-    // The confidence in force at each operator: the innermost marked content that holds one.
-    let mut stack: Vec<Option<f32>> = Vec::new();
+    // The confidence in force at each operator, and the operator holding it: the innermost
+    // marked content that holds one.
+    let mut stack: Vec<Option<(f32, usize)>> = Vec::new();
     let mut deeper = 0usize;
-    let mut at: Vec<Option<f32>> = Vec::with_capacity(ops.len());
-    for op in &ops {
+    let mut at: Vec<Option<(f32, usize)>> = Vec::with_capacity(ops.len());
+    for (i, op) in ops.iter().enumerate() {
         match op.op.as_slice() {
             b"BMC" | b"BDC" if stack.len() >= MAX_DEPTH => deeper += 1,
             b"BMC" => stack.push(None),
-            b"BDC" => stack.push(confidence(doc, op.operands.get(1), &properties)),
+            b"BDC" => stack.push(confidence(doc, op.operands.get(1), &properties).map(|c| (c, i))),
             b"EMC" if deeper > 0 => deeper -= 1,
             b"EMC" => {
                 stack.pop();
@@ -69,9 +87,9 @@ pub fn recognized_words(doc: &Document, page: usize) -> Result<Vec<RecognizedWor
         at.push(if deeper > 0 { None } else { stack.iter().rev().find_map(|c| *c) });
     }
     let mut out = Vec::new();
-    for line in text_lines(doc, page)? {
-        for w in &line.words {
-            let Some(Some(confidence)) = at.get(w.op) else { continue };
+    for (li, line) in text_lines(doc, page)?.into_iter().enumerate() {
+        for (wi, w) in line.words.iter().enumerate() {
+            let Some(Some((confidence, mark))) = at.get(w.op).copied() else { continue };
             if w.text.trim().is_empty() {
                 continue;
             }
@@ -90,10 +108,17 @@ pub fn recognized_words(doc: &Document, page: usize) -> Result<Vec<RecognizedWor
                 continue;
             }
             let text = if w.text.chars().any(crate::bidi::is_rtl) { crate::bidi::to_logical(&w.text) } else { w.text.clone() };
-            out.push(RecognizedWord { rect, text, confidence: *confidence });
+            let index = out.len();
+            out.push(Located { word: RecognizedWord { index, rect, text, confidence }, line: li, drawn: wi, shown: w.clone(), mark });
         }
     }
     Ok(out)
+}
+
+/// The words of `page` (0-based) that carry a stored confidence, in content order: the words of
+/// PdfCraft's recognised text layer.
+pub fn recognized_words(doc: &Document, page: usize) -> Result<Vec<RecognizedWord>, EditError> {
+    Ok(located_words(doc, page)?.into_iter().map(|l| l.word).collect())
 }
 
 /// The recognised words of `page` read with less confidence than `below` (Acrobat's "suspects";
