@@ -2021,6 +2021,62 @@ fn a_line_split_across_content_streams_is_listed_and_edited() {
     assert_eq!(page_text(&mut a, doc)[0].split_whitespace().collect::<Vec<_>>(), ["Target", "Later"]);
 }
 
+/// Two pages drawing one header Form XObject (M7: text in forms).
+fn shared_form_pdf() -> Vec<u8> {
+    let stream = |d: &str, s: &str| format!("<< {d} /Length {} >>\nstream\n{s}\nendstream", s.len());
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 600 800] /Resources << /Font << /F1 7 0 R >> /XObject << /Fm1 6 0 R >> >> >>"
+            .into(),
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+        stream("", "BT /F1 12 Tf 72 700 Td (Body) Tj ET q 1 0 0 1 0 0 cm /Fm1 Do Q"),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 600 100] /Resources << /Font << /F1 7 0 R >> >>",
+            "BT /F1 10 Tf 72 30 Td (Shared header) Tj ET",
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+#[test]
+fn text_in_a_shared_form_is_listed_and_edited_on_one_page_through_tools() {
+    let dir = workdir("form-text");
+    std::fs::write(dir.join("form.pdf"), shared_form_pdf()).unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "form.pdf" }))["doc"].as_u64().unwrap();
+    let lines = ok(&mut a, "text_lines", json!({ "doc": doc, "page": 1 }));
+    let texts: Vec<&str> = lines["lines"].as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).collect();
+    assert_eq!(texts, ["Body", "Shared header"], "{lines}");
+    let paragraphs = ok(&mut a, "text_paragraphs", json!({ "doc": doc, "page": 1 }));
+    assert_eq!(paragraphs["paragraphs"][1]["text"], "Shared header", "{paragraphs}");
+    let r = ok(&mut a, "text_edit", json!({ "doc": doc, "page": 1, "line": 2, "text": "Page one header" }));
+    assert_eq!(r["line"]["text"], "Page one header");
+    ok(&mut a, "text_edit", json!({ "doc": doc, "page": 1, "paragraph": 2, "text": "First page header" }));
+    let pages = page_text(&mut a, doc);
+    assert!(pages[0].contains("First page header") && !pages[0].contains("Shared"), "{pages:?}");
+    assert!(pages[1].contains("Shared header"), "{pages:?}");
+    ok(&mut a, "edit_undo", json!({ "doc": doc }));
+    assert!(page_text(&mut a, doc)[0].contains("Page one header"));
+    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "out.pdf" }));
+    let saved = ok(&mut a, "doc_open", json!({ "path": "out.pdf" }))["doc"].as_u64().unwrap();
+    let pages = page_text(&mut a, saved);
+    assert!(pages[0].contains("Page one header") && pages[1].contains("Shared header"), "{pages:?}");
+}
+
 #[test]
 fn paragraph_bold_without_font_keeps_the_source_family() {
     let dir = workdir("paragraph-bold");

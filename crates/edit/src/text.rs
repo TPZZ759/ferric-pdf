@@ -397,6 +397,11 @@ impl TextLine {
         (self.stream, self.ops.iter().max().copied().unwrap_or(0))
     }
 
+    /// A line drawn by a form XObject paints where the page draws the form (`crate::forms`).
+    pub(crate) fn paint_at(&mut self, stream: usize, op: usize) {
+        (self.stream, self.ops) = (stream, vec![op]);
+    }
+
     fn rotation(&self) -> f64 {
         let m = Matrix(self.origin.tm).then(&Matrix(self.origin.ctm)).0;
         m[1].atan2(m[0]).to_degrees()
@@ -1741,6 +1746,10 @@ pub(crate) fn outline_type3(
     // character Type 3 font can't do; refuse rather than print them beside the letter.
     if text.chars().any(crate::bidi::is_hebrew_mark) {
         return Err(EditError::Invalid("Hebrew points (niqqud) can't be written into a PDF yet; type the text without them".into()));
+    }
+    // An embedded TrueType subset of the face where one can be built (crate::fallback).
+    if let Some(embedded) = crate::fallback::embedded_subset(doc, fonts_res, face, text, original)? {
+        return Ok(embedded);
     }
     let fitter = original.map(|m| pdfcraft_fonts::faces::Fitter::new(face, &m.advance_samples()));
     let draw = |c: char| fitter.as_ref().map_or_else(|| face.glyph(c), |f| f.glyph(c));

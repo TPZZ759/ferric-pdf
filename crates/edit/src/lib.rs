@@ -716,10 +716,11 @@ mod fallback;
 mod geometry;
 pub mod layout;
 pub mod text;
-pub use text::{
-    BlockStyle, LineEdit, RangeStyle, TextBlock, TextLine, clear_block, reading_blocks, replace_block, replace_line, replace_word, rewrite_block,
-    text_blocks, text_lines,
-};
+pub use text::{BlockStyle, LineEdit, RangeStyle, TextBlock, TextLine, reading_blocks};
+mod forms;
+// Edit text over the page's own content and the forms it draws (`forms` numbers the page's own
+// lines first, exactly as `text` does).
+pub use forms::{clear_block, replace_block, replace_line, replace_word, rewrite_block, text_blocks, text_edit_layout, text_lines};
 pub mod scan;
 pub use scan::{ScanInk, ScanLook, Weight, edit_scanned, scan_look};
 mod words;

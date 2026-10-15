@@ -35,6 +35,8 @@ unicode-normalization = "0.1"
 
 [dev-dependencies]
 hayro-syntax = { workspace = true }
+# Reading back the TrueType subsets edits embed; already in the tree (pdfcraft-fonts).
+skrifa = "0.44"
 # CCITT Group 4 test data; already in the tree (through tiff).
 fax = "0.2"
 
