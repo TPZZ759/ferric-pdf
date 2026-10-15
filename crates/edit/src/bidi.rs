@@ -524,6 +524,27 @@ pub(crate) fn isolated_letter(c: char) -> Option<char> {
     FORMS.iter().find(|f| f.1 == c as u32).and_then(|f| char::from_u32(f.0))
 }
 
+/// What an Arabic presentation form shows: its letters (two for the lam-alef ligatures), and
+/// whether it joins the letter before and the letter after (a final form joins the one before,
+/// an initial the one after, a medial both).
+pub(crate) fn presentation_form(c: char) -> Option<(String, bool, bool)> {
+    let u = c as u32;
+    if let Some(f) = FORMS.iter().find(|f| [f.1, f.2, f.3, f.4].contains(&u)) {
+        let letter = char::from_u32(f.0)?.to_string();
+        return Some(if u == f.4 {
+            (letter, true, true)
+        } else if u == f.3 {
+            (letter, false, true)
+        } else if u == f.2 {
+            (letter, true, false)
+        } else {
+            (letter, false, false)
+        });
+    }
+    let l = LAM_ALEF.iter().find(|l| l.1 == u || l.2 == u)?;
+    Some((['\u{0644}', char::from_u32(l.0)?].iter().collect(), l.2 == u, false))
+}
+
 /// Typed `text` (one line) as a PDF draws it without shaping tables: Arabic letters joined with
 /// their presentation forms, in display order.
 pub(crate) fn display(text: &str) -> String {

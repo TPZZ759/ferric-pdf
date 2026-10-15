@@ -535,6 +535,109 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
     })
 }
 
+/// Where a line's letters were (frame pixels), for a line whose ink is no longer in the scan
+/// ([`blank`]): the baseline (`t` at `s_ref`, and its slope), x-height, top and bottom of the
+/// letters, stroke, blur and lean, and the ink's colour (RGB 0–255).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Known {
+    pub base_t: f64,
+    pub slope: f64,
+    pub s_ref: f64,
+    pub x_t: f64,
+    pub top_t: f64,
+    pub bottom_t: f64,
+    pub stroke: f64,
+    pub blur: Option<f64>,
+    pub slant: f64,
+    pub ink: [f32; 3],
+}
+
+/// Most image pixels looked at for the ink's raw value.
+const INK_SAMPLES: usize = 40_000;
+
+/// A line measured from what is `known` of it, its letters having been drawn over the scan
+/// (and erased from it) by an earlier edit: the paper is read from the patch, the ink's raw
+/// value from the image's pixels nearest its colour (else from the colour itself), the rest is
+/// `known`.
+/// Each word's ink is its box.
+pub(crate) fn blank(r: &Raster, line: &Frame, words: &[(f64, f64)], known: &Known) -> Option<Measure> {
+    let h = line.height;
+    let (s0, s1, t0, t1) = (-0.2 * h, line.len + 0.2 * h, -0.2 * h, 1.2 * h);
+    let area = (s1 - s0) * (t1 - t0);
+    if !area.is_finite() || area <= 0.0 {
+        return None;
+    }
+    let step = (area / MAX_CELLS).sqrt().max(1.0);
+    let (cols, rows) = (((s1 - s0) / step).ceil() as usize, ((t1 - t0) / step).ceil() as usize);
+    let mut px: Vec<(f32, usize)> = Vec::new();
+    for row in 0..rows {
+        for c in 0..cols {
+            let p = line.at(s0 + (c as f64 + 0.5) * step, t1 - (row as f64 + 0.5) * step);
+            if let Some(i) = pixel_at(r, p) {
+                px.push((r.lum(i), i));
+            }
+        }
+    }
+    if px.len() < 8 {
+        return None;
+    }
+    let mut ls: Vec<f32> = px.iter().map(|x| x.0).collect();
+    let bg_lum = median(&mut ls)?;
+    let mut dev: Vec<f32> = px.iter().map(|x| (x.0 - bg_lum).abs()).collect();
+    let noise = (median(&mut dev)? * 1.4826).max(1.0);
+    let paper: Vec<usize> = px.iter().filter(|x| (x.0 - bg_lum).abs() <= 3.0 * noise).map(|x| x.1).collect();
+    let bg_raw = typical_raw(r, &paper)?;
+    let bg = mean_rgb(r, &paper);
+    let mut grain: Vec<Vec<f32>> = Vec::new();
+    if noise >= 2.0 {
+        let every = (paper.len() / 2048).max(1);
+        let samples: Vec<&[u8]> = paper.iter().step_by(every).filter_map(|&p| r.data.get(p * r.n..(p + 1) * r.n)).collect();
+        let mean: Vec<f32> =
+            (0..r.n).map(|c| samples.iter().map(|s| f32::from(s.get(c).copied().unwrap_or(0))).sum::<f32>() / samples.len().max(1) as f32).collect();
+        grain = samples.iter().map(|s| s.iter().zip(&mean).map(|(v, m)| f32::from(*v) - m).collect()).collect();
+    }
+    // The ink's raw samples: pixels of the image near its colour, else its darkest.
+    let total = r.w.saturating_mul(r.h);
+    let every = (total / INK_SAMPLES).max(1);
+    let near: Vec<usize> = (0..total)
+        .step_by(every)
+        .filter(|&p| {
+            let c = r.rgb(p);
+            (0..3).all(|k| (c[k] - known.ink[k]).abs() <= 24.0)
+        })
+        .collect();
+    let (ink_raw, ink_sd) = if near.len() >= 8 {
+        let (raw, sd) = raw_stats(r, &near);
+        (raw, sd.into_iter().map(|v| v.min(noise)).collect())
+    } else {
+        (r.raw_for(known.ink).into_iter().map(f32::from).collect(), vec![0.0; r.n])
+    };
+    let core = (bg_lum - (0.299 * known.ink[0] + 0.587 * known.ink[1] + 0.114 * known.ink[2])).abs();
+    Some(Measure {
+        bg,
+        bg_lum,
+        noise,
+        bg_raw,
+        grain,
+        ink: known.ink,
+        ink_raw,
+        ink_sd,
+        blur: known.blur,
+        erase_dev: (3.0 * noise).max(0.12 * core).max(8.0),
+        base_t: known.base_t,
+        x_t: known.x_t,
+        top_t: known.top_t,
+        bottom_t: known.bottom_t,
+        stroke: known.stroke,
+        stroke_v: None,
+        serif_feet: None,
+        slant: Some(known.slant),
+        slope: known.slope,
+        s_ref: known.s_ref,
+        words: words.iter().map(|&(a, b)| WordInk { box_s: (a, b), ink_s: (b > a).then_some((a, b)), base_t: None }).collect(),
+    })
+}
+
 /// Per channel, the typical raw sample of `px` ([`typical_raw`]) and its spread (1.4826 × the
 /// median absolute deviation; none for palettes and masks).
 fn raw_stats(r: &Raster, px: &[usize]) -> (Vec<f32>, Vec<f32>) {
@@ -553,7 +656,7 @@ fn raw_stats(r: &Raster, px: &[usize]) -> (Vec<f32>, Vec<f32>) {
 }
 
 /// Lightness at a fractional pixel position (bilinear); `None` off the image.
-fn lum_at(r: &Raster, p: [f64; 2]) -> Option<f32> {
+pub(crate) fn lum_at(r: &Raster, p: [f64; 2]) -> Option<f32> {
     let (x, y) = (p[0] - 0.5, p[1] - 0.5);
     let (fx, fy) = (x.floor(), y.floor());
     if !(fx >= 0.0 && fy >= 0.0 && fx + 1.0 < r.w as f64 && fy + 1.0 < r.h as f64) {

@@ -397,6 +397,36 @@ impl Raster {
         v.map(|x| x * 255.0)
     }
 
+    /// The raw samples that come closest to colour `rgb` (0–255), for ink no pixel shows any
+    /// more: per channel the sample whose decoded value is nearest (CMYK from the colour's
+    /// complement and black), the palette entry nearest, or the mask's painted value for a dark
+    /// colour.
+    pub fn raw_for(&self, rgb: [f32; 3]) -> Vec<u8> {
+        let unit = rgb.map(|v| (v / 255.0).clamp(0.0, 1.0));
+        let lum = 0.299 * unit[0] + 0.587 * unit[1] + 0.114 * unit[2];
+        let nearest = |c: usize, target: f32| -> u8 {
+            (0..=self.max()).min_by(|a, b| (self.component(c, *a) - target).abs().total_cmp(&(self.component(c, *b) - target).abs())).unwrap_or(0)
+        };
+        match &self.model {
+            Model::Gray => vec![nearest(0, lum)],
+            Model::Rgb => (0..3).map(|c| nearest(c, unit[c])).collect(),
+            Model::Tint => vec![nearest(0, 1.0 - lum)],
+            Model::Cmyk => {
+                let k = 1.0 - unit.iter().copied().fold(0.0, f32::max);
+                let ink = |v: f32| if k < 0.999 { (1.0 - v - k) / (1.0 - k) } else { 0.0 };
+                [ink(unit[0]), ink(unit[1]), ink(unit[2]), k].iter().enumerate().map(|(c, t)| nearest(c, *t)).collect()
+            }
+            Model::Indexed(palette) => {
+                let dist = |v: u8| {
+                    let i = self.component(0, v).round().max(0.0) as usize;
+                    palette.get(i).map_or(f32::MAX, |p| (0..3).map(|k| (f32::from(p[k]) - rgb[k]).powi(2)).sum())
+                };
+                vec![(0..=self.max()).min_by(|a, b| dist(*a).total_cmp(&dist(*b))).unwrap_or(0)]
+            }
+            Model::Stencil { paint } => vec![if lum < 0.5 { *paint } else { u8::from(*paint == 0) }],
+        }
+    }
+
     /// The lightness (luma, 0–255) of pixel `p`.
     pub fn lum(&self, p: usize) -> f32 {
         let [r, g, b] = self.rgb(p);

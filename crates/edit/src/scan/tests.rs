@@ -1161,3 +1161,123 @@ fn a_right_to_left_scanned_word_is_replaced_from_the_right() {
         assert_eq!(word_range(&lines[0], 0).map(|r| r.start), Some(lines[0].words.len() - 1));
     }
 }
+
+#[test]
+fn the_family_of_a_scanned_line_is_matched_among_the_look_alikes() {
+    let cases = [
+        ("lookalike-carlito-regular.ttf", &["Calibri"][..], false),
+        // Fixed pitch, either of the fixed-pitch families.
+        ("lookalike-cousine-regular.ttf", &["Courier New", "Consolas"][..], true),
+        ("lookalike-tinos-regular.ttf", &["Times New Roman"][..], false),
+        ("lookalike-dejavusans-regular.ttf", &["Verdana"][..], false),
+    ];
+    let text = "The committee reviewed the quarterly figures and found them sound";
+    for (file, family, mono) in cases {
+        let Some(face) = model_face(file, file) else {
+            eprintln!("skipped: no {file} in PDFCRAFT_MODELS");
+            return;
+        };
+        let doc = face_scan(&face, text);
+        let look = scan_look(&doc, 0, 0).unwrap();
+        assert!(look.family.as_deref().is_some_and(|f| family.contains(&f)), "{file}: {:?}", look.families);
+        assert_eq!(look.monospace, mono, "{file}");
+        // At most six faces are drawn and compared.
+        assert!(look.families.iter().filter(|f| f.shape.is_some()).count() <= 6, "{:?}", look.families);
+    }
+}
+
+#[test]
+fn bold_is_read_against_the_matched_face_s_own_strokes() {
+    let text = "The committee reviewed the quarterly figures and found them sound";
+    for (file, bold) in [
+        ("lookalike-carlito-regular.ttf", false),
+        ("lookalike-carlito-bold.ttf", true),
+        ("lookalike-tinos-regular.ttf", false),
+        ("lookalike-tinos-bold.ttf", true),
+    ] {
+        let Some(face) = model_face(file, file) else {
+            eprintln!("skipped: no {file} in PDFCRAFT_MODELS");
+            return;
+        };
+        let look = scan_look(&face_scan(&face, text), 0, 0).unwrap();
+        let [reg, heavy] = look.face_stroke.unwrap();
+        assert!(heavy > reg * 1.1, "{file}: {reg} {heavy}");
+        assert_eq!(look.weight == Weight::Bold, bold, "{file}: stroke {} vs {reg}/{heavy}", look.stroke_xh);
+    }
+}
+
+#[test]
+fn a_heavy_page_reads_regular_relative_to_its_own_weight() {
+    // Every line of a page thickened alike (a dark scan) is the page's regular weight; only a
+    // line heavier than the page's own is bold.
+    let fs = [0.20, 0.30];
+    assert_eq!(bold_by_face(0.27, fs, None), Some(true));
+    assert_eq!(bold_by_face(0.27, fs, Some(1.3)), Some(false));
+    assert_eq!(bold_by_face(0.36, fs, Some(1.3)), Some(true));
+    assert_eq!(bold_by_face(0.19, fs, Some(0.8)), Some(false));
+    assert_eq!(bold_by_face(f64::NAN, fs, None), None);
+    assert_eq!(bold_by_face(0.2, [0.0, 0.3], None), None);
+}
+
+#[test]
+fn arabic_presentation_forms_a_face_lacks_are_drawn_joined() {
+    let Some(face) = model_face("lookalike-naskharabic.ttf", "Noto Naskh Arabic") else {
+        eprintln!("skipped: no Arabic look-alike in PDFCRAFT_MODELS");
+        return;
+    };
+    let metrics = Metrics::new(Some(face.clone()), Family::Helvetica, false);
+    let isolated = face.glyph('\u{0628}').unwrap();
+    // Medial beh (U+FE92) and final beh (U+FE90): joined forms, whether the face maps them or
+    // shapes them; never the isolated letter standing in.
+    for form in ['\u{FE92}', '\u{FE90}', '\u{FE91}'] {
+        let g = metrics.outline(form).unwrap();
+        assert!(g.bbox != isolated.bbox || g.advance != isolated.advance, "U+{:04X} is drawn isolated", form as u32);
+    }
+    let medial = metrics.outline('\u{FE92}').unwrap();
+    assert!(medial.advance < isolated.advance * 0.8, "{} vs {}", medial.advance, isolated.advance);
+    // The isolated form is the letter itself; lam-alef is one glyph.
+    let iso = metrics.outline('\u{FE8F}').unwrap();
+    assert!((iso.advance - isolated.advance).abs() < 1e-9);
+    assert!(metrics.outline('\u{FEFB}').is_some_and(|g| !g.ops.is_empty()));
+}
+
+#[test]
+fn a_line_redrawn_as_outlines_is_edited_again_with_its_stored_look() {
+    let Some(face) = model_face("lookalike-tinos-bold.ttf", "Tinos") else {
+        eprintln!("skipped: no Tinos in PDFCRAFT_MODELS");
+        return;
+    };
+    let mut doc = face_scan(&face, "The committee reviewed the quarterly figures");
+    let before = scan_look(&doc, 0, 0).unwrap();
+    let vector = BlockStyle { scan_ink: Some(ScanInk::Vector), ..Default::default() };
+    edit_scanned(&mut doc, 0, 0, None, "Every figure was checked twice", &vector).unwrap();
+    let mut doc = reopen(&doc);
+    // The scan has no ink left under the line; its look comes from what the edit stored.
+    assert!(page_content(&doc).contains("/PCLook"), "{}", page_content(&doc));
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].text, "Every figure was checked twice");
+    let again = scan_look(&doc, 0, 0).unwrap();
+    assert!((again.size - before.size).abs() < 0.05 * before.size, "{} vs {}", again.size, before.size);
+    assert_eq!(
+        (again.family.as_deref(), again.weight, again.serif, again.italic),
+        (before.family.as_deref(), before.weight, before.serif, before.italic)
+    );
+    assert!(again.ink.iter().zip(before.ink).all(|(a, b)| (a - b).abs() < 0.02), "{:?} vs {:?}", again.ink, before.ink);
+    // A word of it edited again (outlines): its old letters go, the new ones carry the look on.
+    edit_scanned(&mut doc, 0, 0, Some(1), "number", &vector).unwrap();
+    let doc2 = reopen(&doc);
+    assert_eq!(crate::text_lines(&doc2, 0).unwrap()[0].text, "Every number was checked twice");
+    let content = page_content(&doc2);
+    assert_eq!(content.matches("/PCScanInk").count(), 5, "one group per word drawn: {content}");
+    let third = scan_look(&doc2, 0, 0).unwrap();
+    assert!((third.size - before.size).abs() < 0.05 * before.size);
+    // Or drawn into the scan, in the stored ink.
+    let mut doc3 = reopen(&doc);
+    edit_scanned(&mut doc3, 0, 0, None, "Into the scan it goes", &BlockStyle { scan_ink: Some(ScanInk::Raster), ..Default::default() }).unwrap();
+    let doc3 = reopen(&doc3);
+    assert!(!page_content(&doc3).contains("/PCScanInk"), "the outlines are gone");
+    let (r, _) = image_pixels(&doc3);
+    assert!(r.data.iter().filter(|v| **v < 100).count() > 500, "the new letters are in the scan");
+    let look = scan_look(&doc3, 0, 0).unwrap();
+    assert!((look.size - before.size).abs() < 0.1 * before.size, "{} vs {}", look.size, before.size);
+}

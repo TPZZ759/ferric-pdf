@@ -27,11 +27,13 @@
 //! lies on an image drawn by the page: PdfCraft's own text layer (`/OCR` marked content, fonts
 //! `/PCHelv` and `/PCOcr…`) and the layers other OCR tools write alike.
 
+mod family;
 mod ink;
 mod layer;
 mod look;
 mod placed;
 mod raster;
+mod stored;
 
 use pdfcraft_content::{Matrix, Pieces};
 use pdfcraft_cos::{Dict, Document, Object};
@@ -100,6 +102,31 @@ pub struct ScanLook {
     pub blur: f64,
     /// Whether [`ScanInk::Auto`] draws new text into this scan.
     pub scan_matched: bool,
+    /// The family new text is drawn in: the one the letters match best (a base font name such as
+    /// "Calibri", drawn by that font when installed or its look-alike), or "Arial" or "Times New
+    /// Roman" by the serifs when the line has no words to compare; whether it is fixed-pitch; and
+    /// how each family compared, best first (empty when none was).
+    pub family: Option<String>,
+    pub monospace: bool,
+    pub families: Vec<FamilyScore>,
+    /// The strokes' thickness over the x-height, and what the matched face's regular and bold
+    /// give for the same text, read the same way.
+    pub stroke_xh: f64,
+    pub face_stroke: Option<[f64; 2]>,
+}
+
+/// How well one family matched a scanned line ([`ScanLook::families`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FamilyScore {
+    pub name: String,
+    pub score: f64,
+    /// The words' ink width over the face's prediction (log ratio, median over the words) and
+    /// its spread; the shapes' normalised correlation, when compared.
+    pub width: f64,
+    pub spread: f64,
+    pub shape: Option<f64>,
+    pub letters: Option<f64>,
+    pub stretch: Option<f64>,
 }
 
 /// Mark the lines that are recognised text over a scan: invisible, with their centre on an
@@ -156,6 +183,8 @@ struct Scan {
     raster: Raster,
     /// User space → image unit square.
     inverse: Matrix,
+    /// The looks earlier vector edits stored on the page ([`stored`]).
+    looks: Vec<stored::StoredLook>,
 }
 
 impl Scan {
@@ -171,7 +200,7 @@ impl Scan {
         let Object::Stream(s) = &*obj else { return Err(EditError::Invalid("the scan image is not a stream".into())) };
         let raster = Raster::load(doc, s)?;
         let inverse = Matrix(image.matrix).invert().ok_or_else(|| EditError::Invalid("the scan image has no area".into()))?;
-        Ok(Scan { dict: s.dict.clone(), image, raster, inverse })
+        Ok(Scan { dict: s.dict.clone(), image, raster, inverse, looks: stored::on_page(doc, page) })
     }
 
     /// User space → image pixels (x right, y down).
@@ -193,6 +222,9 @@ struct Measured {
     m: Measure,
     /// The line's text, for which letters were measured.
     text: String,
+    /// The look an earlier vector edit stored, when the line's letters are its outlines (their
+    /// ink no longer in the scan).
+    stored: Option<stored::StoredLook>,
 }
 
 /// Measure scanned line `line` in `scan`. Its measured words ([`Measure::words`]) are its drawn
@@ -222,9 +254,46 @@ fn measure_line(scan: &Scan, line: &TextLine) -> Result<Measured, EditError> {
     if frame.len * frame.height > look_limit() {
         return Err(EditError::Invalid("the line is too large in the scan to edit".into()));
     }
-    let m = look::measure(&scan.raster, &frame, &spans)
-        .ok_or_else(|| EditError::Invalid(format!("no text could be seen in the scan under \"{}\"", line.text)))?;
-    Ok(Measured { line: line.clone(), frame, m, text: line.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ") })
+    let text = line.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+    // Letters an earlier edit drew as outlines: their look is stored, their ink gone from the scan.
+    let centres: Vec<[f64; 2]> = line.words.iter().map(|w| mul(add(w.quad[1], w.quad[2]), 0.5)).collect();
+    let measured = match stored::for_words(&scan.looks, &centres, true) {
+        Some(_) => None,
+        None => look::measure(&scan.raster, &frame, &spans),
+    };
+    let (m, stored) = match measured {
+        Some(m) => (m, None),
+        None => {
+            let look = stored::for_words(&scan.looks, &centres, false)
+                .ok_or_else(|| EditError::Invalid(format!("no text could be seen in the scan under \"{}\"", line.text)))?;
+            let m = from_stored(scan, &frame, &spans, look)
+                .ok_or_else(|| EditError::Invalid(format!("the look stored for \"{}\" doesn't fit the scan", line.text)))?;
+            (m, Some(look.clone()))
+        }
+    };
+    Ok(Measured { line: line.clone(), frame, m, text, stored })
+}
+
+/// A line measured from the look an earlier vector edit stored for it ([`look::blank`]).
+fn from_stored(scan: &Scan, frame: &Frame, spans: &[(f64, f64)], look: &stored::StoredLook) -> Option<Measure> {
+    let (s0, t0) = frame.local(scan.to_px([look.base[0], look.base[1]]))?;
+    let (s1, t1) = frame.local(scan.to_px([look.base[2], look.base[3]]))?;
+    let slope = if (s1 - s0).abs() > 1.0 { (t1 - t0) / (s1 - s0) } else { 0.0 };
+    // Image pixels per user space unit across the line.
+    let k = 1.0 / scale_along(scan, frame.o, frame.ay).max(1e-9);
+    let known = look::Known {
+        base_t: t0,
+        slope: if slope.is_finite() { slope.clamp(-0.2, 0.2) } else { 0.0 },
+        s_ref: s0,
+        x_t: t0 + look.x_height * k,
+        top_t: t0 + look.top * k,
+        bottom_t: t0 - look.bottom * k,
+        stroke: look.stroke * k,
+        blur: look.blur,
+        slant: look.slant,
+        ink: look.ink.map(|v| (v * 255.0) as f32),
+    };
+    look::blank(&scan.raster, frame, spans, &known)
 }
 
 /// Pixels a measured line may cover (its frame), a little over a 600 dpi A3 width × 1 inch.
@@ -275,11 +344,14 @@ impl Metrics {
         v
     }
 
-    /// The face's outline of `c` (or of the letter an Arabic form stands for); a space the face
+    /// The face's outline of `c` (an Arabic presentation form the face doesn't map: the letter in
+    /// that form, by the face's shaping tables, else the isolated letter); a space the face
     /// doesn't map still takes room.
     fn outline(&self, c: char) -> Option<GlyphPath> {
         let face = self.face.as_ref()?;
         face.glyph(c)
+            // A face without presentation forms joins the letters with its own shaping tables.
+            .or_else(|| crate::bidi::presentation_form(c).and_then(|(letters, before, after)| face.joined_glyph(&letters, before, after)))
             .or_else(|| crate::bidi::isolated_letter(c).and_then(|l| face.glyph(l)))
             .or_else(|| c.is_whitespace().then(|| GlyphPath { ops: Vec::new(), advance: face.advance(' ').unwrap_or(0.25), bbox: [0.0; 4] }))
     }
@@ -300,6 +372,23 @@ impl Metrics {
     fn lsb(&self, text: &str) -> f64 {
         text.chars().next().map_or(0.0, |c| self.glyph(c).1)
     }
+}
+
+/// `name` with its style as a `/BaseFont` names it ("Calibri,Bold"): an installed font whose
+/// PostScript name is the family's own ("Calibri", "Verdana") would otherwise be found in its
+/// regular style whatever was asked.
+fn styled(name: &str, bold: bool, italic: bool) -> String {
+    match (bold, italic) {
+        (false, false) => name.to_string(),
+        (true, false) => format!("{name},Bold"),
+        (false, true) => format!("{name},Italic"),
+        (true, true) => format!("{name},BoldItalic"),
+    }
+}
+
+/// The face for family `name` in the given style ([`styled`]).
+fn styled_face(name: &str, bold: bool, italic: bool) -> Option<Face> {
+    pdfcraft_fonts::faces::face_for(&styled(name, bold, italic), bold, italic)
 }
 
 /// The base font name whose installed face or look-alike draws `family`.
@@ -361,6 +450,13 @@ fn degraded(scan: &Scan, ml: &Measured) -> bool {
 /// What a line looks like, with its measured style resolved.
 struct Style {
     family: Family,
+    /// The base font name the face is looked up by ([`face_name`] of `family`, or the matched
+    /// family), and how the families compared.
+    face: &'static str,
+    families: Vec<family::Scored>,
+    face_stroke: Option<[f64; 2]>,
+    /// The page's usual weight ([`page_weight`]), when it was weighed.
+    page_weight: Option<f64>,
     bold: bool,
     italic: bool,
     weight: Weight,
@@ -371,18 +467,178 @@ struct Style {
     ink: [f64; 3],
 }
 
-fn resolve_style(scan: &Scan, ml: &Measured, style: &BlockStyle) -> Style {
+/// The line's words with their ink along it, for [`family::rank`].
+/// (A word may be drawn in pieces: its pieces' text and ink are joined.)
+fn line_words(ml: &Measured) -> Vec<family::LineWord> {
+    crate::text::word_groups(&ml.line)
+        .into_iter()
+        .filter_map(|g| {
+            let text: String = ml.line.words.get(g.clone())?.iter().map(|w| w.text.trim()).collect();
+            let spans: Vec<(f64, f64)> = ml.m.words.get(g)?.iter().filter_map(|w| w.ink_s).collect();
+            let ink = (spans.iter().map(|s| s.0).reduce(f64::min)?, spans.iter().map(|s| s.1).reduce(f64::max)?);
+            Some(family::LineWord { text, ink })
+        })
+        .collect()
+}
+
+/// The families a line is compared with: the kind its letters read as first.
+fn kinds_for(serif: bool) -> [family::Kind; 3] {
+    use family::Kind::*;
+    if serif { [Serif, Sans, Mono] } else { [Sans, Serif, Mono] }
+}
+
+/// Lines of the page a line's weight is weighed against.
+const WEIGHT_LINES: usize = 8;
+
+/// How heavy the page's text is drawn: over up to [`WEIGHT_LINES`] other scanned lines of the
+/// page (`lines`, those over `scan`'s image other than `ml`), the median of their strokes over
+/// what face `name` gives their text (regular). A scanner, a blur or a threshold thickens or thins
+/// every line alike, and most lines are regular. `None` with fewer than three lines.
+fn page_weight(scan: &Scan, lines: &[TextLine], ml: &Measured, name: &str, italic: bool) -> Option<f64> {
+    let face = styled_face(name, false, italic)?;
+    let others: Vec<&TextLine> = lines
+        .iter()
+        .filter(|l| l.scanned && inside(&scan.image.rect, centre(l.rect)) && l.rect != ml.line.rect && l.text.chars().count() >= 8)
+        .collect();
+    let every = others.len().div_ceil(WEIGHT_LINES).max(1);
+    let mut ratios: Vec<f64> = others
+        .iter()
+        .step_by(every)
+        .take(WEIGHT_LINES)
+        .filter_map(|l| {
+            let m = measure_line(scan, &visual(l)).ok()?;
+            let reg = family::face_stroke(&face, &m.text)?;
+            let q = m.m.stroke / (m.m.x_t - m.m.base_t);
+            (q.is_finite() && q > 0.0 && reg > 0.0).then(|| q / reg)
+        })
+        .collect();
+    if ratios.len() < 3 {
+        return None;
+    }
+    ratios.sort_by(f64::total_cmp);
+    ratios.get(ratios.len() / 2).copied()
+}
+
+/// Whether a line is bold: its strokes over its x-height (`q`) against what its face gives the
+/// same text in regular and bold (`face`), both past the geometric middle (times
+/// [`BOLD_MARGIN`]) as they stand and relative to the page's own weight (`page`, a line of the
+/// page's usual weight reading as its regular; within [`PAGE_WEIGHT`]). Fitted on the corpus
+/// scans: 31 false bolds of 598 regular lines and 32 bold lines missed of 121, against 75 and
+/// 28 from the stroke over the size alone.
+fn bold_by_face(q: f64, face: [f64; 2], page: Option<f64>) -> Option<bool> {
+    let [reg, bold] = face;
+    if !(reg > 0.0 && bold > reg && q.is_finite()) {
+        return None;
+    }
+    let mid = BOLD_MARGIN * (reg * bold).sqrt();
+    let rho = page.unwrap_or(1.0).clamp(PAGE_WEIGHT.0, PAGE_WEIGHT.1);
+    Some(q > mid && q / rho > mid)
+}
+
+const BOLD_MARGIN: f64 = 0.9;
+const PAGE_WEIGHT: (f64, f64) = (0.6, 1.6);
+
+/// `ml`'s style as measured (and as `style` overrides it). With the page's lines (`page`), its
+/// family is matched and its weight weighed against theirs; without, it only lends a paragraph
+/// its size and weight.
+fn resolve_style(scan: &Scan, ml: &Measured, style: &BlockStyle, page: Option<&[TextLine]>) -> Style {
+    if let Some(look) = &ml.stored {
+        return stored_style(scan, ml, look, style);
+    }
+    let match_family = page.is_some();
     let serif = ml.m.serif();
     let provisional = Metrics::new(None, if serif { Family::Times } else { Family::Helvetica }, false);
     let weight = weight_of(ml.m.stroke / size_px(ml, &provisional).max(1e-6));
-    let (family, bold, italic) =
-        style.family.unwrap_or((if serif { Family::Times } else { Family::Helvetica }, weight == Weight::Bold, ml.m.italic()));
+    let italic0 = ml.m.italic();
+    let load = |name: &str, bold: bool, italic: bool| styled_face(name, bold, italic);
+    let families = if !match_family || style.family.is_some() {
+        Vec::new()
+    } else {
+        family::rank(&scan.raster, &ml.frame, &ml.m, &line_words(ml), (weight == Weight::Bold, italic0), &kinds_for(serif), &load)
+    };
+    let matched = families.first().map(|f| (f.name, f.kind));
+    let (family, bold, italic) = style.family.unwrap_or((
+        match matched.map(|m| m.1) {
+            Some(family::Kind::Mono) => Family::Courier,
+            Some(family::Kind::Serif) => Family::Times,
+            Some(family::Kind::Sans) => Family::Helvetica,
+            None if serif => Family::Times,
+            None => Family::Helvetica,
+        },
+        weight == Weight::Bold,
+        italic0,
+    ));
+    let face = match (style.family, matched) {
+        (None, Some((name, _))) => name,
+        _ => face_name(family),
+    };
+    let face_stroke = matched.and_then(|(name, _)| {
+        let text = ml.text.as_str();
+        let reg = styled_face(name, false, italic0).and_then(|f| family::face_stroke(&f, text))?;
+        let bold = styled_face(name, true, italic0).and_then(|f| family::face_stroke(&f, text))?;
+        Some([reg, bold])
+    });
+    // The weight, from the face's own strokes when a family matched.
+    let mut page_ref = None;
+    let q = ml.m.stroke / (ml.m.x_t - ml.m.base_t).max(1e-6);
+    let by_face = match (matched, face_stroke, page) {
+        (Some((name, _)), Some(fs), Some(lines)) => {
+            let pw = page_weight(scan, lines, ml, name, italic0);
+            page_ref = pw;
+            bold_by_face(q, fs, pw)
+        }
+        _ => None,
+    };
+    let weight = match by_face {
+        Some(true) => Weight::Bold,
+        Some(false) if weight == Weight::Bold => Weight::Regular,
+        _ => weight,
+    };
+    let bold = match (style.family, by_face) {
+        (None, Some(b)) => b,
+        _ => bold,
+    };
     let bold = style.bold.unwrap_or(bold);
-    let metrics = Metrics::new(pdfcraft_fonts::faces::face_for(face_name(family), bold, italic), family, bold);
+    let metrics = Metrics::new(styled_face(face, bold, italic), family, bold);
     let px = size_px(ml, &metrics);
     let pt = px * scale_along(scan, ml.frame.o, ml.frame.ay);
     let ink = ml.m.ink.map(|v| f64::from(v / 255.0).clamp(0.0, 1.0));
-    Style { family, bold, italic, weight, serif, px, pt, ink }
+    Style { family, face, families, face_stroke, page_weight: page_ref, bold, italic, weight, serif, px, pt, ink }
+}
+
+/// The style of a line an earlier vector edit drew, from the look it stored.
+fn stored_style(scan: &Scan, ml: &Measured, look: &stored::StoredLook, style: &BlockStyle) -> Style {
+    let known = family::CANDIDATES.iter().find(|(n, _)| *n == look.family);
+    let kind = known.map(|k| k.1);
+    let (family, bold, italic) = style.family.unwrap_or((
+        match kind {
+            Some(family::Kind::Mono) => Family::Courier,
+            _ if look.serif => Family::Times,
+            _ => Family::Helvetica,
+        },
+        look.bold,
+        look.italic,
+    ));
+    let face = match (style.family, known) {
+        (None, Some((name, _))) => name,
+        _ => face_name(family),
+    };
+    let bold = style.bold.unwrap_or(bold);
+    let px = look.size / scale_along(scan, ml.frame.o, ml.frame.ay).max(1e-9);
+    Style {
+        family,
+        face,
+        families: Vec::new(),
+        face_stroke: None,
+        page_weight: None,
+        bold,
+        italic,
+        weight: if look.bold { Weight::Bold } else { Weight::Regular },
+        serif: look.serif,
+        px,
+        pt: look.size,
+        ink: look.ink,
+    }
 }
 
 /// Measure scanned line `line` (an index into [`crate::text_lines`]) on `page`: how its text
@@ -395,7 +651,7 @@ pub fn scan_look(doc: &Document, page: usize, line: usize) -> Result<ScanLook, E
     }
     let scan = Scan::under(doc, page, centre(l.rect))?;
     let ml = measure_line(&scan, &visual(l))?;
-    let st = resolve_style(&scan, &ml, &BlockStyle::default());
+    let st = resolve_style(&scan, &ml, &BlockStyle::default(), Some(&lines));
     let (a, b) = baseline_fit(&ml.m);
     let s0 = ml.m.words.first().and_then(|w| w.ink_s).map_or(0.0, |s| s.0);
     let origin = scan.to_user(ml.frame.at(s0, a + b * s0));
@@ -418,6 +674,23 @@ pub fn scan_look(doc: &Document, page: usize, line: usize) -> Result<ScanLook, E
         dpi: dpi(&scan, &ml),
         blur: ml.m.blur.unwrap_or(0.0),
         scan_matched: degraded(&scan, &ml),
+        family: Some(st.face.to_string()),
+        monospace: st.families.first().is_some_and(|f| f.kind == family::Kind::Mono),
+        families: st
+            .families
+            .iter()
+            .map(|f| FamilyScore {
+                name: f.name.to_string(),
+                score: f.score,
+                width: f.width,
+                spread: f.spread,
+                shape: f.shape,
+                letters: f.letters,
+                stretch: f.stretch,
+            })
+            .collect(),
+        stroke_xh: ml.m.stroke / (ml.m.x_t - ml.m.base_t).max(1e-6),
+        face_stroke: st.face_stroke,
     })
 }
 
@@ -564,15 +837,26 @@ pub(crate) fn edit(
     let mut scan = Scan::under(doc, page, centre(first.rect))?;
     let measured: Vec<Measured> = members.iter().filter_map(|i| lines.get(*i)).map(|l| measure_line(&scan, &visual(l))).collect::<Result<_, _>>()?;
     let ml0 = measured.first().ok_or_else(|| EditError::Invalid("there is no such line".into()))?;
-    let mut st = resolve_style(&scan, ml0, style);
+    let mut st = resolve_style(&scan, ml0, style, Some(lines));
     if measured.len() > 1 {
         // A paragraph's size is its lines' median; it is bold when most of its lines are.
-        let styles: Vec<Style> = measured.iter().map(|m| resolve_style(&scan, m, style)).collect();
-        let mut pts: Vec<f64> = styles.iter().map(|s| s.pt).collect();
+        let styles: Vec<Style> = measured.iter().skip(1).map(|m| resolve_style(&scan, m, style, None)).collect();
+        let mut pts: Vec<f64> = std::iter::once(st.pt).chain(styles.iter().map(|s| s.pt)).collect();
         pts.sort_by(f64::total_cmp);
         st.pt = pts.get(pts.len() / 2).copied().unwrap_or(st.pt);
         if style.bold.is_none() && style.family.is_none() {
-            st.bold = styles.iter().filter(|s| s.bold).count() * 2 > styles.len();
+            // The other lines weighed like the first: against its face, and the page.
+            let face = st.families.first().and_then(|_| Some((styled_face(st.face, false, st.italic)?, styled_face(st.face, true, st.italic)?)));
+            let bold_line = |m: &Measured, s: &Style| {
+                face.as_ref()
+                    .and_then(|(r, b)| {
+                        let fs = [family::face_stroke(r, &m.text)?, family::face_stroke(b, &m.text)?];
+                        bold_by_face(m.m.stroke / (m.m.x_t - m.m.base_t).max(1e-6), fs, st.page_weight)
+                    })
+                    .unwrap_or(s.bold)
+            };
+            let bold = usize::from(st.bold) + measured.iter().skip(1).zip(&styles).filter(|(m, s)| bold_line(m, s)).count();
+            st.bold = bold * 2 > styles.len() + 1;
         }
     }
     if let Some(pt) = style.size {
@@ -596,7 +880,7 @@ pub(crate) fn edit(
     // candidates are the new text and, for a word that doesn't fit, the rest of its line).
     let rest_of_line = |ml: &Measured, from: usize| ml.line.words.iter().skip(from).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
     let pick = |all: &str| {
-        let face = crate::fallback::face_for(face_name(st.family), None, st.bold, st.italic, all);
+        let face = crate::fallback::face_for(&styled(st.face, st.bold, st.italic), None, st.bold, st.italic, all);
         Metrics::new(face, st.family, st.bold)
     };
     let no_direction = || EditError::Invalid("the line has no direction".into());
@@ -986,6 +1270,10 @@ fn finish(
     match drawn {
         Drawn::Raster => label.push_str(", drawn into the scan"),
         Drawn::Vector => {
+            // The look goes with the letters ([`stored`]): heights in user space, scaled to a
+            // size the edit chose.
+            let per_px = scale_along(scan, ml0.frame.o, ml0.frame.ay);
+            let keep = per_px * if st.px > 0.0 && per_px > 0.0 { st.pt / (st.px * per_px) } else { 1.0 };
             content.extend_from_slice(format!("q\n{fill}\n").as_bytes());
             for (run, gs) in runs.iter().zip(&glyphs) {
                 let em = run_matrix(run, st.pt);
@@ -999,7 +1287,24 @@ fn finish(
                     if !bx.iter().all(|v| v.is_finite()) {
                         continue;
                     }
-                    content.extend_from_slice(format!("/{} << /Box [{}] >> BDC\n", layer::INK_TAG, bx.map(fmt).join(" ")).as_bytes());
+                    let end = add(w.origin, w.across);
+                    let look = stored::StoredLook {
+                        bbox: bx,
+                        base: [w.origin[0], w.origin[1], end[0], end[1]],
+                        size: st.pt,
+                        x_height: keep * (ml0.m.x_t - ml0.m.base_t),
+                        top: keep * (ml0.m.top_t - ml0.m.base_t),
+                        bottom: keep * (ml0.m.base_t - ml0.m.bottom_t),
+                        stroke: keep * ml0.m.stroke,
+                        ink: st.ink,
+                        blur: ml0.m.blur,
+                        family: st.face.to_string(),
+                        bold: st.bold,
+                        italic: st.italic,
+                        serif: st.serif,
+                        slant: ml0.m.slant.unwrap_or(0.0),
+                    };
+                    content.extend_from_slice(format!("/{} {} BDC\n", layer::INK_TAG, look.props()).as_bytes());
                     // The glyphs of this word: those whose pen lies inside it.
                     let k = st.pt * run.scale;
                     let (wa, wb) = (dot(sub(w.origin, run.origin), run.u) / k, dot(sub(add(w.origin, w.across), run.origin), run.u) / k);

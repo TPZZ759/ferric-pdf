@@ -584,6 +584,11 @@ fn scan_corpus_report() {
     let mut serif = [[0usize; 2]; 3];
     let mut italic = [[0usize; 2]; 2];
     let mut bold = [[0usize; 2]; 2];
+    // Fixed pitch: truth (proportional, mono) × decision; family: lines whose source font has a
+    // look-alike, and those whose matched family has the same one.
+    let mut mono = [[0usize; 2]; 2];
+    let (mut fam_n, mut fam_ok) = (0usize, 0usize);
+    let mut fam_confusion: std::collections::BTreeMap<(String, String), usize> = Default::default();
     let mut pasted: Vec<(String, f64, f64, f64, u128, u128, bool)> = Vec::new();
     for name in &names {
         let Some((dpi, truth)) = read_truth(&truth_dir.join(format!("{name}.tsv"))) else { continue };
@@ -617,7 +622,15 @@ fn scan_corpus_report() {
             bold[usize::from(t.bold || t.font.contains("Bold"))][usize::from(look.weight == pdfcraft_edit::Weight::Bold)] += 1;
             if let Some(k) = font_kind(&t.font) {
                 serif[k][usize::from(look.serif)] += 1;
+                mono[usize::from(k == 2)][usize::from(look.monospace)] += 1;
                 usable.push(i);
+            }
+            let truth_alike = pdfcraft_fonts::faces::look_alike_family(&t.font);
+            if let Some(ta) = truth_alike.filter(|_| font_kind(&t.font).is_some()) {
+                fam_n += 1;
+                let got = look.family.as_deref().and_then(pdfcraft_fonts::faces::look_alike_family).unwrap_or("-");
+                fam_ok += usize::from(got == ta);
+                *fam_confusion.entry((ta.to_string(), got.to_string())).or_default() += 1;
             }
             if verbose {
                 eprintln!(
@@ -638,12 +651,31 @@ fn scan_corpus_report() {
                     look.blur,
                     l.text.chars().count()
                 );
+                let fams: Vec<String> = look
+                    .families
+                    .iter()
+                    .map(|f| {
+                        let o = |v: Option<f64>| v.unwrap_or(f64::NAN);
+                        format!("{}:{:.4}:{:.4}:{:.4}:{:.4}:{:.4}", f.name, f.width, f.spread, o(f.shape), o(f.letters), o(f.stretch))
+                    })
+                    .collect();
+                eprintln!(
+                    "FAM	{name}	{i}	{}	{}	{:.4}	{:.4}	{:.4}	{}",
+                    t.font,
+                    look.serif,
+                    look.stroke_xh,
+                    look.face_stroke.map_or(f64::NAN, |f| f[0]),
+                    look.face_stroke.map_or(f64::NAN, |f| f[1]),
+                    fams.join("	")
+                );
             }
         }
         // Pasted-on: the middle word of up to two lines of three or more words, letters reversed.
         let k = dpi / 72.0;
         let mut done = 0;
-        for &i in &usable {
+        // SCAN2_NOPASTE: the style decisions only.
+        let paste = std::env::var_os("SCAN2_NOPASTE").is_none();
+        for &i in usable.iter().filter(|_| paste) {
             if done >= 2 {
                 break;
             }
@@ -736,6 +768,11 @@ fn scan_corpus_report() {
     eprintln!("ITALIC confusion (rows truth upright/italic, cols decided upright/italic): {italic:?}");
     eprintln!("ITALIC accuracy: {:.3}", (italic[0][0] + italic[1][1]) as f64 / (both(&italic[0]) + both(&italic[1])).max(1) as f64);
     eprintln!("BOLD confusion (rows truth regular/bold, cols decided regular/bold): {bold:?}");
+    eprintln!("MONO confusion (rows truth proportional/mono, cols decided proportional/mono): {mono:?}");
+    eprintln!("FAMILY match (same look-alike as the source font): {fam_ok}/{fam_n} = {:.3}", fam_ok as f64 / fam_n.max(1) as f64);
+    for ((t, g), n) in &fam_confusion {
+        eprintln!("FAMILY  {t:<20} -> {g:<20} {n}");
+    }
     if !pasted.is_empty() {
         let n = pasted.len() as f64;
         let (mv, mr) = (pasted.iter().map(|p| p.1).sum::<f64>() / n, pasted.iter().map(|p| p.2).sum::<f64>() / n);
