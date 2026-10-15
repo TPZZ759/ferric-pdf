@@ -110,7 +110,7 @@ fn dump_edit_from_env() {
     let change = one_line_change(&lines, b, &text, p.crop(&doc));
     println!("one_line_change: {:?}", change.as_ref().map(|(l, t, limit)| (l, t.chars().take(60).collect::<String>(), limit)));
     if let Some((li, t, limit)) = change {
-        let why = match patch::patch_line(&lines[li], &t, &ops, &shown, &cx) {
+        let why = match patch::patch_line(&lines[li], &t, &ops, &shown, &cx, &mut |_, _| None) {
             Ok(patch::Patch::Same) => "same".to_string(),
             Ok(patch::Patch::Ops { right, edits }) => format!("ops {} right {right:?} limit {limit}", edits.len()),
             Err(e) => e.to_string(),
@@ -356,4 +356,54 @@ fn a_hebrew_word_rearranged_keeps_a_right_to_left_line_s_right_edge_and_is_patch
     assert_eq!(after[0].text, "\u{5d2}\u{5d1}\u{5d0} \u{5d3}\u{5d4}");
     assert!(content(&doc).contains("(ED ABC) Tj"), "{}", content(&doc));
     assert!((after[0].rect[2] - before[0].rect[2]).abs() < 0.01);
+}
+
+/// `/F2`: a subset of Arial with "a" and "b"; `/F3`: another subset of Arial with "z".
+fn two_subsets_page(content: &str) -> Document {
+    page_with(
+        content,
+        "<< /Font << /F2 5 0 R /F3 6 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding >>"
+                .into(),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /GHIJKL+Arial /FirstChar 122 /LastChar 122 /Widths [500] /Encoding /WinAnsiEncoding >>"
+                .into(),
+        ],
+    )
+}
+
+#[test]
+fn a_word_its_subset_lacks_goes_to_another_subset_of_the_face_and_the_line_stays_patched() {
+    let mut doc = two_subsets_page("BT /F2 12 Tf 72 700 Td (ab ab) Tj ET");
+    let edit = replace_line(&mut doc, 0, 0, "ab z").unwrap();
+    assert_eq!(edit.substituted, None);
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    assert!(c.contains("[(ab ) /F3 12 Tf (z) /F2 12 Tf]") || c.contains("(ab ) Tj\n/F3 12 Tf\n(z) Tj\n/F2 12 Tf") || c.contains("/F3 12 Tf"), "{c}");
+    assert!(!c.contains("q\n"), "patched, not rewritten: {c}");
+    // The runs in two fonts read as one row of one paragraph.
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "ab z");
+}
+
+#[test]
+fn only_the_word_its_font_lacks_goes_to_the_fallback_face() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Inter-Regular.ttf");
+    let face = pdfcraft_fonts::faces::Face::from_file(std::path::Path::new(path), "Inter", pdfcraft_fonts::faces::Source::LookAlike).unwrap();
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    // Only /F2 (a, b) on the page: "bay" needs a "y" no font here has.
+    let mut doc = page_with(
+        "BT /F2 12 Tf 72 700 Td (ab ab) Tj ET",
+        "<< /Font << /F2 5 0 R >> >>",
+        &["<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding >>"
+            .into()],
+    );
+    let edit = replace_line(&mut doc, 0, 0, "ab bay").unwrap();
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    assert!(edit.substituted.as_deref().is_some_and(|s| s.contains("Inter")), "{edit:?}");
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    // The unchanged word keeps its glyphs in its own font; the new word is set in the fallback and
+    // the run's font comes back after it.
+    assert!(c.starts_with("BT /F2 12 Tf 72 700 Td") && c.contains("/PCEdGlyphs 12 Tf") && c.contains("/F2 12 Tf"), "{c}");
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "ab bay");
 }

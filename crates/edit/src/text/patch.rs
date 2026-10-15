@@ -37,6 +37,9 @@ enum Kind {
     Join,
     /// Text typed in, shown in the run of operator `op`.
     New,
+    /// A font switch inside an operator (`Tf`): a word its run's font can't show is set in
+    /// another one, then the run's font comes back.
+    Font(String, f64),
 }
 
 #[derive(Clone, Debug)]
@@ -322,6 +325,17 @@ type NewWord = (usize, usize, Vec<Vec<u8>>, Range<usize>, bool);
 /// [`pdfcraft_fonts::kerning`]).
 pub(super) type Kerning = HashMap<Vec<u8>, Box<dyn Fn(u32, u32) -> f64>>;
 
+/// A word set in another font than its run's (that font lacks a glyph of it): the font's
+/// resource name and size, and each glyph's code bytes and advance in em.
+pub(super) struct WordFont {
+    pub(super) name: String,
+    pub(super) size: f64,
+    pub(super) glyphs: Vec<(Vec<u8>, f64)>,
+}
+
+/// Finds a font for a word its run (`Shown`) can't show; `None` when there is none.
+pub(super) type WordFallback<'a> = &'a mut dyn FnMut(&Shown, &str) -> Option<WordFont>;
+
 /// What a patch sets new glyphs by: the page's own spacing and its fonts' kerning.
 pub(super) struct Context<'a> {
     pub(super) spacing: &'a Spacing,
@@ -330,7 +344,14 @@ pub(super) struct Context<'a> {
 
 /// Patch `line` (one of `text_lines`) to read `new`. `ops` are the page's operators (its streams
 /// parsed joined) and `shown` what `interpret` read from them. `Err` says why it can't be patched.
-pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown], cx: &Context) -> Result<Patch, &'static str> {
+pub(super) fn patch_line(
+    line: &TextLine,
+    new: &str,
+    ops: &[Op],
+    shown: &[Shown],
+    cx: &Context,
+    fallback: WordFallback,
+) -> Result<Patch, &'static str> {
     if line.vertical {
         return Err("vertical text");
     }
@@ -492,6 +513,19 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
     // took: its advances are the same, and what the page shows of its spacing (rounded positions)
     // can't tell the new pairs apart. The extra adjustment per pair, per new word (by its place in
     // `seq`), found in a second attempt.
+    // Words their run's font can't show, set in another font (found once, before the attempts).
+    let mut other_font: HashMap<usize, WordFont> = HashMap::new();
+    for (si, u) in seq.iter().enumerate() {
+        if !matches!(u.kind, Kind::New) || u.text.chars().all(char::is_whitespace) {
+            continue;
+        }
+        let Some(s) = by_op.get(&u.op).copied() else { continue };
+        let Some((_, m)) = s.state.font.as_ref() else { continue };
+        if encode(m, used.get(&u.op), &u.text).is_none() {
+            let word = fallback(s, &u.text).ok_or("the run's font lacks a glyph")?;
+            other_font.insert(si, word);
+        }
+    }
     let mut same_room: HashMap<usize, f64> = HashMap::new();
     let mut evened = false;
     for _ in 0..8 {
@@ -527,6 +561,20 @@ pub(super) fn patch_line(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown]
                         push(Kind::Number(pdfcraft_content::num(n)), " ".into(), run.number_advance(n));
                     }
                 }
+                continue;
+            }
+            if let Some(word) = other_font.get(&si) {
+                // Set in the other font at its size, then the run's own font again.
+                let ts = &run.shown.state;
+                let own = ts.font.as_ref().map(|(name, _)| String::from_utf8_lossy(name).into_owned()).unwrap_or_default();
+                push(Kind::Font(word.name.clone(), word.size), String::new(), 0.0);
+                for (n, (g, em)) in word.glyphs.iter().enumerate() {
+                    if n > 0 && tracking.abs() >= 0.5 {
+                        push(Kind::Number(pdfcraft_content::num(tracking)), String::new(), -tracking / 1000.0 * word.size * ts.scale);
+                    }
+                    push(Kind::Glyph(g.clone()), String::new(), (em * word.size + ts.char_spacing) * ts.scale);
+                }
+                push(Kind::Font(own, ts.size), String::new(), 0.0);
                 continue;
             }
             let bytes = encode(m, used.get(&u.op), &u.text).ok_or("the run's font lacks a glyph")?;
@@ -775,44 +823,54 @@ fn same_units(a: &[&Unit], b: &[&Unit]) -> bool {
 /// An operator showing `units` the way `op` did: `Tj`, `'` and `"` stay as they are when they can
 /// (a string), else become a `TJ` after the line move they made.
 fn rebuild(op: &Op, units: &[&Unit]) -> Vec<Op> {
-    let mut items: Vec<Object> = Vec::new();
+    // Pieces of the operator between font switches.
+    let mut segments: Vec<(Option<Op>, Vec<Object>)> = vec![(None, Vec::new())];
     for u in units {
+        let Some((_, items)) = segments.last_mut() else { continue };
         match &u.kind {
             Kind::Glyph(bytes) => match items.last_mut() {
                 Some(Object::String(s)) => s.bytes.extend_from_slice(bytes),
                 _ => items.push(Object::String(PdfString::literal(bytes.clone()))),
             },
             Kind::Number(n) => items.push(n.clone()),
+            Kind::Font(name, size) => segments.push((Some(Op::new("Tf", vec![Object::name(name), pdfcraft_content::num(*size)])), Vec::new())),
             Kind::Join | Kind::New => {}
         }
     }
-    let one_string = items.len() <= 1 && items.iter().all(|o| matches!(o, Object::String(_)));
-    let string = || items.first().cloned().unwrap_or_else(|| Object::String(PdfString::literal(Vec::new())));
+    let show = |items: Vec<Object>| -> Option<Op> {
+        match items.as_slice() {
+            [] => None,
+            [Object::String(_)] => Some(Op::new("Tj", items)),
+            _ => Some(Op::new("TJ", vec![Object::Array(items)])),
+        }
+    };
     let mut out = Vec::new();
-    match op.op.as_slice() {
-        b"'" if one_string => out.push(Op::new("'", vec![string()])),
-        b"\"" if one_string => {
-            let mut operands: Vec<Object> = op.operands.iter().take(2).cloned().collect();
-            operands.push(string());
-            out.push(Op::new("\"", operands));
+    if segments.len() == 1 {
+        let items = segments.pop().map(|s| s.1).unwrap_or_default();
+        let one_string = items.len() <= 1 && items.iter().all(|o| matches!(o, Object::String(_)));
+        let string = || items.first().cloned().unwrap_or_else(|| Object::String(PdfString::literal(Vec::new())));
+        match op.op.as_slice() {
+            b"'" if one_string => return vec![Op::new("'", vec![string()])],
+            b"\"" if one_string => {
+                let mut operands: Vec<Object> = op.operands.iter().take(2).cloned().collect();
+                operands.push(string());
+                return vec![Op::new("\"", operands)];
+            }
+            b"Tj" | b"TJ" if one_string => return show(items).into_iter().collect(),
+            _ => segments.push((None, items)),
         }
-        b"Tj" | b"TJ" if one_string => {
-            if !items.is_empty() {
-                out.push(Op::new("Tj", vec![string()]));
-            }
-        }
-        kind => {
-            if kind == b"\"" {
-                out.push(Op::new("Tw", vec![op.operands.first().cloned().unwrap_or(Object::Int(0))]));
-                out.push(Op::new("Tc", vec![op.operands.get(1).cloned().unwrap_or(Object::Int(0))]));
-            }
-            if matches!(kind, b"'" | b"\"") {
-                out.push(Op::new("T*", vec![]));
-            }
-            if !items.is_empty() {
-                out.push(Op::new("TJ", vec![Object::Array(items)]));
-            }
-        }
+    }
+    let kind = op.op.as_slice();
+    if kind == b"\"" {
+        out.push(Op::new("Tw", vec![op.operands.first().cloned().unwrap_or(Object::Int(0))]));
+        out.push(Op::new("Tc", vec![op.operands.get(1).cloned().unwrap_or(Object::Int(0))]));
+    }
+    if matches!(kind, b"'" | b"\"") {
+        out.push(Op::new("T*", vec![]));
+    }
+    for (tf, items) in segments {
+        out.extend(tf);
+        out.extend(show(items));
     }
     out
 }
@@ -953,7 +1011,7 @@ mod tests {
         for (i, l) in lines.iter().enumerate() {
             let words: Vec<String> =
                 l.text.split(' ').map(|w| if w.chars().count() >= 3 { w.chars().rev().collect() } else { w.to_string() }).collect();
-            let r = match patch_line(l, &words.join(" "), &ops, &shown, &cx) {
+            let r = match patch_line(l, &words.join(" "), &ops, &shown, &cx, &mut |_, _| None) {
                 Ok(Patch::Same) => "same".to_string(),
                 Ok(Patch::Ops { edits, right }) => format!("patched {} ops, right {right:?} (was {})", edits.len(), l.rect[2]),
                 Err(e) => format!("REFUSED: {e}"),
@@ -972,7 +1030,7 @@ mod tests {
                 let mut copy = doc.clone();
                 let done = super::super::patched_line(&mut copy, page, &lines, li, &t, Some(limit));
                 println!("    patched: {:?}", done.map(|e| e.is_some()));
-                let why = match patch_line(&lines[li], &t, &ops, &shown, &cx) {
+                let why = match patch_line(&lines[li], &t, &ops, &shown, &cx, &mut |_, _| None) {
                     Ok(Patch::Same) => "same".to_string(),
                     Ok(Patch::Ops { right, .. }) => format!("ops right {right:?}"),
                     Err(e) => e.to_string(),

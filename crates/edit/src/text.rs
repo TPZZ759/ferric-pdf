@@ -2179,23 +2179,72 @@ fn patched_line(
     let line_fonts: Vec<Vec<u8>> = shown.iter().filter(|s| target.ops.contains(&s.op)).map(|s| s.font.clone()).collect();
     let kerning = page_kerning(doc, &fonts_res, line_fonts);
     let cx = patch::Context { spacing: &spacing, kerning: &kerning };
-    let (mut edits, right) = match patch::patch_line(target, text, &ops, &shown, &cx) {
-        Err(_) => return Ok(None),
+    // A word its run's font can't show is set in another subset of the same face on the page, else
+    // in the document's typeface installed here or its look-alike; the rest of the line stays.
+    let before = doc.clone();
+    let mut fonts_out = fonts_res.clone();
+    let mut substituted: Option<String> = None;
+    let outcome = {
+        let doc = &mut *doc;
+        let mut fallback = |s: &Shown, word: &str| -> Option<patch::WordFont> {
+            let (_, m) = s.state.font.as_ref()?;
+            let key = pdfcraft_fonts::embedding::face_key(&m.base_font);
+            for (name, f) in fonts_res.iter().take(256) {
+                let Some(dict) = doc.resolve(f).as_dict().cloned().filter(|_| name.as_slice() != s.font.as_slice()) else { continue };
+                let other = Metrics::from_dict(doc, &dict);
+                if pdfcraft_fonts::embedding::face_key(&other.base_font) != key {
+                    continue;
+                }
+                let Some(bytes) = own_encode(&other, word) else { continue };
+                let mut at = 0usize;
+                let mut glyphs = Vec::new();
+                for (code, len) in other.codes(&bytes) {
+                    glyphs.push((bytes.get(at..at + len)?.to_vec(), other.width(code)));
+                    at += len;
+                }
+                return Some(patch::WordFont { name: String::from_utf8_lossy(name).into_owned(), size: s.state.size, glyphs });
+            }
+            let face = crate::fallback::face_for(&m.base_font, Some(m), m.bold, m.italic, word)?;
+            let made = outline_type3(doc, &mut fonts_out, &face, word, Some(m)).ok()?;
+            let [name] = made.names.as_slice() else { return None };
+            let glyphs =
+                word.chars().map(|c| Some((vec![made.codes.get(&c)?.1], made.widths.iter().find(|w| w.0 == c)?.1))).collect::<Option<Vec<_>>>()?;
+            substituted = Some(made.label.clone());
+            Some(patch::WordFont { name: name.clone(), size: s.state.size, glyphs })
+        };
+        patch::patch_line(target, text, &ops, &shown, &cx, &mut fallback)
+    };
+    let refuse = |doc: &mut Document| {
+        *doc = before.clone();
+        Ok(None)
+    };
+    let (mut edits, right) = match outcome {
+        Err(_) => return refuse(doc),
         Ok(patch::Patch::Same) => return Ok(Some(LineEdit { substituted: None })),
         Ok(patch::Patch::Ops { edits, right }) => (edits, right),
     };
     if let (Some(limit), Some(right)) = (limit, right)
         && right > limit
     {
-        return Ok(None);
+        return refuse(doc);
     }
     let new_data = splice(&pieces, &ops, |i| match edits.remove(&i) {
         Some(v) => (v, false),
         None => (Vec::new(), true),
     });
     let contents = rewritten_contents(doc, &streams, new_data);
-    doc.update_dict(p.obj, |d| d.set(b"Contents".to_vec(), contents))?;
-    Ok(Some(LineEdit { substituted: None }))
+    let mut res = res;
+    let fonts_added = fonts_out.len() != fonts_res.len();
+    if fonts_added {
+        res.set(b"Font".to_vec(), Object::Dict(fonts_out));
+    }
+    doc.update_dict(p.obj, |d| {
+        d.set(b"Contents".to_vec(), contents);
+        if fonts_added {
+            d.set(b"Resources".to_vec(), Object::Dict(res));
+        }
+    })?;
+    Ok(Some(LineEdit { substituted }))
 }
 
 /// The pair kerning of fonts `names` (resources in `fonts`): from the embedded program when it
