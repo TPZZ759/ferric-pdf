@@ -2088,11 +2088,11 @@ title = "Crop an image"
 area = "C"
 tier = "P0"
 milestone = "M7"
-status = "partial"
-commands = ["edit.image"]
-tools = ["content_update"]
-evidence = ["crates/engine/src/tests.rs::added_images_rotate_flip_and_crop_as_drawn", "crates/automation/tests/automation.rs::adding_content_through_tools"]
-notes = "for added images: trim each side, clipped"
+status = "shipped"
+commands = ["edit.edit_text", "edit.image"]
+tools = ["image_edit", "content_update"]
+evidence = ["crates/engine/src/tests.rs::added_images_rotate_flip_and_crop_as_drawn", "crates/automation/tests/automation.rs::adding_content_through_tools", "crates/edit/src/pageobj_tests.rs::an_image_is_cropped_with_a_clip_or_replaced_by_a_part_of_itself", "crates/automation/tests/objects.rs::images_are_cropped_and_turned_freely_through_tools", "crates/ui-egui/tests/object_editing.rs::a_selected_picture_offers_crop_and_arrange"]
+notes = "added images: trim each side, clipped. Images already on the page (and grouped Form artwork): Crop image in the Edit panel (margins typed in points, previewed on the page) or image_edit crop hides everything outside the box with a clipping path, so the pixels stay in the file and the placement is unchanged; a later crop can only trim further. Crop and discard hidden pixels (image_edit crop_pixels) really cuts the pixels: a new, smaller image is embedded and drawn where that part was (the original stays for its other uses; JPEG stays JPEG, anything else PNG). Not yet: dragging the crop edges on the page, widening a crop again."
 
 [[feature]]
 id = "edit.image-rotate-flip"
@@ -2103,8 +2103,8 @@ milestone = "M7"
 status = "shipped"
 commands = ["edit.edit_text"]
 tools = ["image_edit"]
-evidence = ["crates/edit/src/tests.rs::page_images_move_turn_replace_and_delete", "crates/ui-egui/tests/editing.rs::editing_existing_images_on_the_page", "crates/automation/tests/automation.rs::editing_page_images_through_tools"]
-notes = "existing raster images and grouped Form artwork: rotate either way about the centre, flip horizontally or vertically (a q/cm/Q wrapper); Forms stay intact as groups; added images too"
+evidence = ["crates/edit/src/tests.rs::page_images_move_turn_replace_and_delete", "crates/ui-egui/tests/editing.rs::editing_existing_images_on_the_page", "crates/automation/tests/automation.rs::editing_page_images_through_tools", "crates/automation/tests/objects.rs::images_are_cropped_and_turned_freely_through_tools"]
+notes = "existing raster images and grouped Form artwork: rotate either way about the centre, flip horizontally or vertically (a q/cm/Q wrapper); Forms stay intact as groups; added images too. Rotate by any angle (Edit panel \"Rotate by (degrees)\", image_edit rotate degrees). Vector shapes and inline images turn and flip the same way (shape_edit)."
 
 [[feature]]
 id = "edit.image-move-resize"
@@ -2148,11 +2148,11 @@ title = "Arrange objects (bring forward, send backward)"
 area = "C"
 tier = "P1"
 milestone = "M7"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "shipped"
+commands = ["edit.edit_text"]
+tools = ["object_arrange"]
+evidence = ["crates/edit/src/pageobj_tests.rs::arranging_never_splits_a_clipping_group_and_ignores_unbalanced_tagging", "crates/automation/tests/objects.rs::corpus_pages_render_the_same_after_arranging_a_shape_forward_and_back", "crates/edit/src/pageobj_tests.rs::arranging_reorders_objects_and_keeps_every_one_looking_the_same", "crates/edit/src/pageobj_tests.rs::arranging_restores_transparency_line_style_and_images", "crates/edit/src/pageobj_tests.rs::arranging_stays_out_of_clipping_groups_it_cannot_leave_or_enter", "crates/edit/src/pageobj_tests.rs::objects_in_layers_are_not_pulled_out_of_them", "crates/edit/src/pageobj_tests.rs::objects_across_content_streams_are_arranged", "crates/automation/tests/objects.rs::objects_are_aligned_distributed_and_arranged_through_tools", "crates/ui-egui/tests/object_editing.rs::clicking_a_shape_selects_it_and_arranging_from_the_panel_reorders_and_undoes"]
+notes = "Bring to front, Bring forward, Send backward, Send to back for vector shapes, inline images, images and Form artwork (Edit panel, object_arrange). The selected objects' bytes are lifted out of the page content and put back at the new place in drawing order, each with its inherited state (transform, colours, line style, transparency, and clips the destination lacks) written out again where it differs, so nothing changes look; a crop that belongs to an image travels with it. Text counts as a step (an object passes over it) but paragraphs and added items cannot themselves be rearranged yet. Objects inside a layer (optional content or tagged group) are refused rather than pulled out of it; a clipping group is left or entered by redrawing its clip, but an object is never moved past content inside a group it is not in (that would split the group; refused). Tagging (marked content other than layers) is not kept in step. Checked on 80 shapes of the Word and Chrome corpus pages: forward then backward renders the page unchanged."
 
 [[feature]]
 id = "edit.align-distribute-objects"
@@ -2160,11 +2160,11 @@ title = "Align and distribute objects"
 area = "C"
 tier = "P1"
 milestone = "M7"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "shipped"
+commands = ["edit.edit_text"]
+tools = ["object_align"]
+evidence = ["crates/edit/src/pageobj_tests.rs::mixed_selection_includes_shapes_and_moves_them_with_the_rest", "crates/automation/tests/objects.rs::objects_are_aligned_distributed_and_arranged_through_tools", "crates/ui-egui/tests/object_editing.rs::a_shape_is_recoloured_and_dragged_and_a_selection_is_aligned_and_deleted"]
+notes = "With two or more objects selected (shift-click, marquee): align left, centre, right, top, middle, bottom to the selection edges, and with three or more distribute horizontally or vertically to equal gaps, as displayed (page rotation respected). Works on shapes, images, added items and text paragraphs together as one undo step. Not yet: align to the page, to a key object, or by baselines."
 
 [[feature]]
 id = "edit.vector-edit"
@@ -2172,11 +2172,11 @@ title = "Select, move, scale, recolour and delete vector paths"
 area = "C"
 tier = "P1"
 milestone = "M7"
-status = "planned"
-commands = []
-tools = []
-evidence = []
-notes = ""
+status = "partial"
+commands = ["edit.edit_text"]
+tools = ["shape_list", "shape_edit"]
+evidence = ["crates/edit/src/pageobj_tests.rs::paths_are_listed_with_colours_widths_and_bounds", "crates/edit/src/pageobj_tests.rs::a_shape_moves_scales_and_deletes_without_touching_anything_else", "crates/edit/src/pageobj_tests.rs::recolouring_changes_fill_stroke_and_width_through_the_paint_operator", "crates/edit/src/pageobj_tests.rs::a_shape_in_its_own_group_moves_with_its_clip", "crates/edit/src/pageobj_tests.rs::inline_images_are_objects_that_move_and_delete", "crates/automation/tests/objects.rs::vector_shapes_are_listed_and_edited_through_tools", "crates/ui-egui/tests/object_editing.rs::a_line_is_picked_by_its_stroke_and_the_page_background_is_not"]
+notes = "Click a vector shape on the page (a fill/stroke group; a click picks what it paints, a fill or within a few points of a line; a shape as large as the page counts as the background) to select it; shift-click or drag an area to select several. Drag to move, Delete removes, and the Edit panel turns, flips, rotates by any angle, switches the fill and outline on or off, recolours both and sets the line width (also shape_list / shape_edit with resize). Only the shape's own bytes change (wrapped in q cm Q or q colour Q); a shape alone in a q...Q group moves with its clip. Inline images are listed with the shapes (move, resize, turn, delete). Missing: resize handles on the page for shapes (resize is a tool/automation action), editing path points, dash and cap styles, gradients and patterns as fills, transparency, shapes inside Form XObjects, a path that also clips later content (delete only), pages with more than 2500 paths (left out of the selection)."
 
 [[feature]]
 id = "edit.edit-object-tool"
@@ -2188,7 +2188,7 @@ status = "partial"
 commands = ["edit.edit_text"]
 tools = ["object_list", "object_move"]
 evidence = ["crates/ui-egui/tests/object_selection.rs::marquee_and_mixed_group_drag_move_once_and_undo_together", "crates/automation/tests/automation.rs::mixed_objects_move_through_tools_with_generation_and_one_undo", "crates/edit/src/tests.rs::group_moves_preserve_glyph_bytes_and_unselected_text_state", "crates/engine/src/tests.rs::mixed_object_moves_are_one_undo_step_and_survive_save_reopen"]
-notes = "Same-page mixed selection (#844): Shift/Ctrl/Command-click toggles, empty-space marquee (additive with modifiers), drag previews and one atomic undo step for existing paragraphs, Image/Form XObjects and added text/images. Source glyph bytes, fonts and kerning retained; unselected text and shared Form resources stay put. Generation-scoped references with optional automation guard; count and geometry bounded; unsupported vertical/clipping text refused without partial changes. Still missing: arbitrary paths, inline images, cross-page movement, group resizing, arrange/align and a general object editor. See docs/editing-multiple-objects.md."
+notes = "Same-page mixed selection (#844): Shift/Ctrl/Command-click toggles, empty-space marquee (additive with modifiers), drag previews and one atomic undo step for existing paragraphs, Image/Form XObjects, vector shapes and inline images, and added text/images. Source glyph bytes, fonts and kerning retained; unselected text and shared Form resources stay put. Generation-scoped references with optional automation guard; count and geometry bounded; unsupported vertical/clipping text refused without partial changes. The Edit panel acts on the selection: align and distribute, arrange (z-order), turn, recolour, crop, delete. Still missing: cross-page movement, group resizing, and dragging handles for shapes. See docs/editing-multiple-objects.md and docs/editing-images.md."
 
 [[feature]]
 id = "edit.object-properties"

@@ -20,8 +20,9 @@ resources. Added items appear once in the selection inventory. Selections stay o
 contain at most 1,000 items; pages with more than 10,000 recognised objects are refused for group
 selection. Content streams must decode completely within 64 MiB each and 128 MiB per page, with
 a 1,024-level graphics-state limit and 100,000 content operations. These limits apply to both the
-original page and the moved result; unreadable or missing streams are refused. Moving between pages,
-arbitrary paths, inline images, group resizing, align/distribute,
+original page and the moved result; unreadable or missing streams are refused. Vector shapes and inline images (kind `path`)
+join the selection and move with it (see [editing-objects.md](editing-objects.md), which also covers
+align, distribute and arrange). Moving between pages, group resizing,
 and vertical or clipping text are outside this operation's scope. A refusal changes nothing.
 
 Added streams move by changing their outer placement, preserving drawing bytes, fonts, crop paths,
