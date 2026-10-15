@@ -483,6 +483,16 @@ impl Document {
         self.editor.as_ref().and_then(|e| pdfcraft_edit::text_lines(&e.cos, page).ok()).unwrap_or_default()
     }
 
+    /// Scan & OCR ▸ Correct recognized text: the recognised words of `page` (0-based) read with
+    /// less confidence than `below` (Acrobat's "suspects"; Recognize Text counts those under
+    /// [`ocr::LOW_CONFIDENCE`]), worst first, each with its box in user space. The confidences are
+    /// kept in the text layer, so a saved and reopened document still has them; words recognised
+    /// before confidences were kept, and words an edit wrote again, are not suspects.
+    pub fn ocr_suspects(&self, page: usize, below: f32) -> Result<Vec<pdfcraft_edit::RecognizedWord>, String> {
+        let e = self.editor.as_ref().ok_or("the document can't be read")?;
+        pdfcraft_edit::ocr_suspects(&e.cos, page, below).map_err(|e| e.to_string())
+    }
+
     /// Add alternate text: the figures, in document order.
     pub fn figures(&self) -> Vec<a11y::Figure> {
         self.editor.as_ref().map(|e| a11y::figures(&e.cos)).unwrap_or_default()

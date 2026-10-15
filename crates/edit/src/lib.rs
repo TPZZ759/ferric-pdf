@@ -718,6 +718,8 @@ pub use text::{
 };
 pub mod scan;
 pub use scan::{ScanInk, ScanLook, Weight, edit_scanned, scan_look};
+pub mod recognized;
+pub use recognized::{RecognizedWord, ocr_suspects, recognized_words};
 pub mod added;
 pub use added::{
     Added, AddedImage, AddedText, Align, Content, Family, MarkerScan, add_content, delete_content, first_undrawable, list_added, scan_markers,

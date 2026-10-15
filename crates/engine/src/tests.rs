@@ -2372,6 +2372,43 @@ fn recognize_text_makes_a_scanned_page_searchable() {
     assert!(again[0].skipped.is_some());
 }
 
+/// Every recognised word keeps its confidence in the saved document: reopened, the page still
+/// knows how sure recognition was of each word, and which are suspects.
+#[test]
+fn recognised_word_confidences_survive_saving_and_reopening() {
+    if !ocr::available() {
+        eprintln!("skipped: OCR models not installed");
+        return;
+    }
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let text = s.create_from_text("t", "Confidence kept for every recognised word").unwrap();
+    let id = s.open("text.pdf", None, text, None).unwrap();
+    let png = export::Exporter::new(s.get(id).unwrap()).png(0, 150.0).unwrap();
+    let scan = s.create_from_images(&[("scan.png".into(), png)]).unwrap();
+    let id = s.open("scan.pdf", None, scan, None).unwrap();
+    // Nothing recognised yet: no suspects.
+    assert!(s.get(id).unwrap().ocr_suspects(0, 1.1).unwrap().is_empty());
+    let found = s.recognize_text(id, &[], ocr::OcrSettings::default()).unwrap();
+    let saved = s.save_bytes(id).unwrap();
+    let id = s.open("saved.pdf", None, saved, None).unwrap();
+    let doc = s.get(id).unwrap();
+    // Every word, with the confidence recognition gave it (rounded to hundredths).
+    let all = doc.ocr_suspects(0, 1.1).unwrap();
+    assert_eq!(all.len(), found[0].words.len(), "{all:?}");
+    for w in &found[0].words {
+        let back = all.iter().find(|r| r.text == w.text).unwrap_or_else(|| panic!("{:?} not read back from {all:?}", w.text));
+        assert!((back.confidence - w.confidence).abs() <= 0.006, "{back:?} {w:?}");
+        // Its box is where the word was placed.
+        assert!((back.rect[0] - w.origin[0]).abs() < 2.0 && (back.rect[1] - w.origin[1]).abs() < 4.0, "{back:?} {w:?}");
+    }
+    // Worst first; only those below the threshold.
+    assert!(all.windows(2).all(|p| p[0].confidence <= p[1].confidence));
+    let suspects = doc.ocr_suspects(0, ocr::LOW_CONFIDENCE).unwrap();
+    assert_eq!(suspects.len(), found[0].low_confidence_words.min(all.len()));
+    assert!(suspects.iter().all(|w| w.confidence < ocr::LOW_CONFIDENCE));
+    assert!(doc.ocr_suspects(5, 0.8).is_err(), "a page that doesn't exist is an error");
+}
+
 /// #1028: a page with its own text and a picture of text. By default it is skipped, as before;
 /// with `skip_text_pages: false` the picture is read and the page's own text is not added again.
 #[test]
