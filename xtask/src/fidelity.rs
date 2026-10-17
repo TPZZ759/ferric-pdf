@@ -12,6 +12,13 @@
 //!   the glyphs' advances, so ink of the paragraph's own changed glyphs that sticks out of it
 //!   (italic tails, swashes; connected to changes inside the box and at most 0.3 em past it) is
 //!   reported apart (`overhang_px`) and not counted as a change outside.
+//!   The page outside the *edited lines* is measured too (`outside_lines_changed_px`): the lines
+//!   whose text changed (the edited one, and the rows after it when the paragraph legitimately
+//!   reflows), before and after, padded like the box. A whole-paragraph box hides a rewrite that
+//!   moves or redraws its other lines; this doesn't. And `unedited_lines_reemitted` counts the
+//!   lines whose text didn't change but whose text-showing operators did (font, size, `Tz`, `Tc`,
+//!   `Tw`, rise, render mode, colour, matrix, position or codes), read with lopdf from the file
+//!   before and the edit saved to a temporary file.
 //!   Retypes are also summarised for rotated lines, for styled paragraphs (whose lines are
 //!   in more than one font) and for recognised text over scans (whose look is the scan's: there
 //!   "keeps its fonts" means no visible text in another font appeared over it).
@@ -305,6 +312,19 @@ struct Retype {
     /// (not counted in `outside_changed_px`).
     #[serde(skip_serializing_if = "Option::is_none")]
     overhang_px: Option<u64>,
+    /// Lines whose text changed: before the edit, and after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edited_lines: Option<(usize, usize)>,
+    /// Changed pixels outside the edited lines' boxes (padded like the paragraph's box), less
+    /// their own overhanging ink.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outside_lines_changed_px: Option<u64>,
+    /// Lines whose text the edit didn't change, and how many of them it wrote again anyway
+    /// (their text-showing operators differ).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unedited_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unedited_lines_reemitted: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -631,7 +651,7 @@ fn measure(m: &mut Mcp, path: &Path, o: &Options, rep: &mut FileReport) -> Resul
     let pages = opened["pages"].as_u64().unwrap_or(0).min(o.pages);
     for p in 1..=pages {
         let mut pr = PageReport { page: p, ..Default::default() };
-        let r = measure_page(m, doc, p, o, &mut pr);
+        let r = measure_page(m, doc, p, path, o, &mut pr);
         let restricted = pr.error.as_deref().is_some_and(|e| e.contains(RESTRICTED));
         if restricted {
             rep.status = "restricted".into();
@@ -727,7 +747,7 @@ fn undo(m: &mut Mcp, doc: u64, pr: &mut PageReport) -> Result<bool, Fatal> {
     }
 }
 
-fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageReport) -> Result<(), Fatal> {
+fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: &mut PageReport) -> Result<(), Fatal> {
     let at = json!({ "doc": doc, "page": page });
     let paras = match m.tool("text_paragraphs", at.clone())? {
         Ok(v) => items(&v, "paragraphs", "paragraph"),
@@ -797,6 +817,8 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageRepo
     // Retype one word per paragraph.
     let candidates: Vec<(usize, (String, String, String))> =
         paras.iter().enumerate().filter_map(|(i, p)| retype_word(&p.text).map(|r| (i, r))).collect();
+    // The page's text-showing operators as the file draws them (for `unedited_lines_reemitted`).
+    let source_ops = if candidates.is_empty() { None } else { show_ops(path, page) };
     for j in sample(candidates.len(), o.retypes) {
         let (i, (from, to, text)) = &candidates[j];
         let p = &paras[*i];
@@ -812,7 +834,10 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageRepo
                     .ok()
                     .map(|v| items(&v, "paragraphs", "paragraph").iter().any(|q| normalized(&q.text) == normalized(text)));
                 let kept = if p.scanned { scan_fonts_kept } else { fonts_kept };
-                rec.fonts_kept = m.tool("text_lines", at.clone())?.ok().map(|v| kept(&lines, &items(&v, "lines", "line"), p.rect));
+                let after = m.tool("text_lines", at.clone())?.ok().map(|v| items(&v, "lines", "line"));
+                rec.fonts_kept = after.as_ref().map(|a| kept(&lines, a, p.rect));
+                let split = after.as_ref().map(|a| edited_lines(&lines, a));
+                rec.edited_lines = split.as_ref().map(|s| (s.before.len(), s.after.len()));
                 match m.render(doc, page, o.dpi)? {
                     Ok(img) => {
                         let area = pixel_box(p.rect, PAD_PT, o.dpi, &base);
@@ -821,8 +846,28 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, o: &Options, pr: &mut PageRepo
                         rec.outside_changed_px = Some(c.0.saturating_sub(overhang));
                         rec.outside_diff = Some(share((c.0.saturating_sub(overhang), c.1)));
                         rec.overhang_px = Some(overhang);
+                        if let Some(s) = &split {
+                            // The edited lines' boxes, before and after; the paragraph's box when no
+                            // line's text changed (the edit didn't take).
+                            let mut boxes: Vec<[usize; 4]> = s.before.iter().chain(&s.after).map(|r| pixel_box(*r, PAD_PT, o.dpi, &base)).collect();
+                            if boxes.is_empty() {
+                                boxes.push(area);
+                            }
+                            rec.outside_lines_changed_px = Some(changed_outside(&base, &img, &boxes, p.size * OVERHANG_EM * o.dpi / 72.0));
+                        }
                     }
                     Err(e) => rec.error = Some(format!("page_render: {e}")),
+                }
+                if let (Some(s), Some(source)) = (&split, &source_ops) {
+                    let saved = std::env::temp_dir().join(format!("pdfcraft-fidelity-{}-{}.pdf", std::process::id(), m.id));
+                    if m.tool("doc_save", json!({ "doc": doc, "path": saved.to_string_lossy() }))?.is_ok() {
+                        if let Some(edited) = show_ops(&saved, page) {
+                            let (n, re) = reemitted(&s.unedited, &lines, after.as_deref().unwrap_or_default(), source, &edited);
+                            rec.unedited_lines = Some(n);
+                            rec.unedited_lines_reemitted = Some(re);
+                        }
+                        let _ = std::fs::remove_file(&saved);
+                    }
                 }
                 if !undo(m, doc, pr)? {
                     pr.retype.push(rec);
@@ -1129,6 +1174,397 @@ fn scan_ops(ops: &[lopdf::content::Operation], names: &HashMap<Vec<u8>, String>,
     }
 }
 
+// ---- per edited line -----------------------------------------------------------------------------
+
+/// The lines an edit changed, by text: the boxes of the lines whose text is gone (before) and of
+/// those whose text is new (after), and the lines whose text stayed, as `(before, after)` indexes
+/// into the two listings (paired by text, nearest box first).
+struct EditedLines {
+    before: Vec<[f64; 4]>,
+    after: Vec<[f64; 4]>,
+    unedited: Vec<(usize, usize)>,
+}
+
+fn edited_lines(before: &[Item], after: &[Item]) -> EditedLines {
+    let mut taken = vec![false; after.len()];
+    let mut out = EditedLines { before: Vec::new(), after: Vec::new(), unedited: Vec::new() };
+    let centre = |r: [f64; 4]| ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+    for (i, b) in before.iter().enumerate() {
+        let text = normalized(&b.text);
+        let (bx, by) = centre(b.rect);
+        let best = after
+            .iter()
+            .enumerate()
+            .filter(|(j, a)| !taken[*j] && normalized(&a.text) == text)
+            .min_by(|(_, x), (_, y)| {
+                let d = |r: [f64; 4]| {
+                    let (cx, cy) = centre(r);
+                    (cx - bx).hypot(cy - by)
+                };
+                d(x.rect).total_cmp(&d(y.rect))
+            })
+            .map(|(j, _)| j);
+        match best {
+            Some(j) => {
+                taken[j] = true;
+                out.unedited.push((i, j));
+            }
+            None => out.before.push(b.rect),
+        }
+    }
+    out.after = after.iter().zip(&taken).filter(|(_, t)| !**t).map(|(a, _)| a.rect).collect();
+    out
+}
+
+/// Changed pixels outside every box of `boxes`, less the ink of the boxes' own changed glyphs
+/// that sticks out of them (connected to a change inside one, at most `reach` pixels past it).
+fn changed_outside(a: &Image, b: &Image, boxes: &[[usize; 4]], reach: f64) -> u64 {
+    if a.w != b.w || a.h != b.h {
+        return 1;
+    }
+    let reach = if reach.is_finite() && reach > 0.0 { reach.ceil() as usize } else { 0 };
+    let differs = |x: usize, y: usize| {
+        let i = (y * a.w + x) * 4;
+        a.rgba[i..i + 4].iter().zip(&b.rgba[i..i + 4]).any(|(u, v)| u.abs_diff(*v) > DIFF_THRESHOLD)
+    };
+    let inside = |x: usize, y: usize| boxes.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]);
+    let near = |x: usize, y: usize| boxes.iter().any(|r| x + reach >= r[0] && x < r[2] + reach && y + reach >= r[1] && y < r[3] + reach);
+    let mut seen = vec![false; a.w * a.h];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for r in boxes {
+        for y in r[1]..r[3].min(a.h) {
+            for x in r[0]..r[2].min(a.w) {
+                if !seen[y * a.w + x] && differs(x, y) {
+                    seen[y * a.w + x] = true;
+                    stack.push((x, y));
+                }
+            }
+        }
+    }
+    // Overhanging ink: changed pixels outside the boxes, near one, reached from a change inside.
+    let mut overhang = vec![false; a.w * a.h];
+    while let Some((x, y)) = stack.pop() {
+        for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+            let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+            if nx < 0 || ny < 0 || nx >= a.w as i64 || ny >= a.h as i64 {
+                continue;
+            }
+            let (nx, ny) = (nx as usize, ny as usize);
+            let k = ny * a.w + nx;
+            if seen[k] || !near(nx, ny) || !differs(nx, ny) {
+                continue;
+            }
+            seen[k] = true;
+            overhang[k] = !inside(nx, ny);
+            stack.push((nx, ny));
+        }
+    }
+    let mut n = 0u64;
+    for y in 0..a.h {
+        for x in 0..a.w {
+            if !inside(x, y) && !overhang[y * a.w + x] && differs(x, y) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// A text-showing operator as a page draws it: where it starts (top-left-origin points, like the
+/// tools' boxes) and everything that decides its look (font resource and size, `Tc`, `Tw`, `Tz`,
+/// rise, render mode, fill colour, text and current matrices, position, operands).
+#[derive(Clone, Debug)]
+struct ShowOp {
+    x: f64,
+    y: f64,
+    key: String,
+}
+
+/// The text-showing operators of `page` (1-based) of the PDF at `path`, read with lopdf in a
+/// thread of its own (a panic or a hang on a hostile file costs only this metric). `None` for a
+/// rotated page or one lopdf can't read.
+fn show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
+    let (tx, rx) = channel();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let r = std::panic::catch_unwind(|| page_show_ops(&path, page)).ok().flatten();
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(Duration::from_secs(30)).ok().flatten()
+}
+
+/// A page attribute, inherited through the page tree.
+fn inherited<'a>(doc: &'a lopdf::Document, page: &'a lopdf::Dictionary, key: &[u8]) -> Option<&'a lopdf::Object> {
+    let mut d = page;
+    for _ in 0..32 {
+        if let Ok(v) = d.get(key) {
+            return Some(v);
+        }
+        let parent = d.get(b"Parent").ok()?.as_reference().ok()?;
+        d = doc.get_dictionary(parent).ok()?;
+    }
+    None
+}
+
+fn lo_num(o: Option<&lopdf::Object>) -> f64 {
+    o.and_then(|o| o.as_float().ok().map(f64::from).or_else(|| o.as_i64().ok().map(|i| i as f64))).unwrap_or(0.0)
+}
+
+/// Glyph widths (thousandths of an em) by code, and whether codes are two bytes (Type 0).
+struct LoFont {
+    two_byte: bool,
+    widths: HashMap<u32, f64>,
+    default: f64,
+}
+
+fn lo_font(doc: &lopdf::Document, font: &lopdf::Dictionary) -> LoFont {
+    let deref = |o: &lopdf::Object| doc.dereference(o).ok().map(|(_, o)| o.clone());
+    let mut f = LoFont { two_byte: false, widths: HashMap::new(), default: 500.0 };
+    if font.get(b"Subtype").ok().and_then(|s| s.as_name().ok()) == Some(b"Type0".as_slice()) {
+        f.two_byte = true;
+        f.default = 1000.0;
+        let Some(desc) = font
+            .get(b"DescendantFonts")
+            .ok()
+            .and_then(deref)
+            .and_then(|a| a.as_array().ok().and_then(|a| a.first().cloned()))
+            .and_then(|d| deref(&d))
+        else {
+            return f;
+        };
+        let Ok(desc) = desc.as_dict() else { return f };
+        if let Ok(dw) = desc.get(b"DW") {
+            f.default = lo_num(Some(dw));
+        }
+        let w = desc.get(b"W").ok().and_then(deref).and_then(|w| w.as_array().ok().cloned()).unwrap_or_default();
+        let mut i = 0;
+        while i < w.len() && f.widths.len() < 65_536 {
+            let first = lo_num(w.get(i)) as u32;
+            match w.get(i + 1).and_then(deref) {
+                Some(lopdf::Object::Array(list)) => {
+                    for (k, v) in list.iter().enumerate().take(65_536) {
+                        f.widths.insert(first.saturating_add(k as u32), lo_num(Some(v)));
+                    }
+                    i += 2;
+                }
+                _ => {
+                    let last = lo_num(w.get(i + 1)) as u32;
+                    let v = lo_num(w.get(i + 2));
+                    for c in first..=last.min(first.saturating_add(65_535)) {
+                        f.widths.insert(c, v);
+                    }
+                    i += 3;
+                }
+            }
+        }
+    } else {
+        let first = lo_num(font.get(b"FirstChar").ok()) as u32;
+        let widths = font.get(b"Widths").ok().and_then(deref).and_then(|w| w.as_array().ok().cloned()).unwrap_or_default();
+        for (k, v) in widths.iter().enumerate().take(256) {
+            f.widths.insert(first.saturating_add(k as u32), lo_num(Some(v)));
+        }
+    }
+    f
+}
+
+fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
+    let bytes = std::fs::read(path).ok()?;
+    let doc = lopdf::Document::load_mem(&bytes).ok()?;
+    let id = *doc.get_pages().get(&u32::try_from(page).ok()?)?;
+    let dict = doc.get_dictionary(id).ok()?;
+    if inherited(&doc, dict, b"Rotate").map(|r| lo_num(Some(r)) as i64 % 360).is_some_and(|r| r != 0) {
+        return None;
+    }
+    let boxed = |key: &[u8]| -> Option<[f64; 4]> {
+        let a = doc.dereference(inherited(&doc, dict, key)?).ok()?.1.as_array().ok()?.clone();
+        let v: Vec<f64> = a.iter().map(|x| lo_num(Some(x))).collect();
+        (v.len() == 4).then(|| [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])])
+    };
+    let crop = boxed(b"CropBox").or_else(|| boxed(b"MediaBox"))?;
+    let fonts: HashMap<Vec<u8>, LoFont> = doc.get_page_fonts(id).ok()?.into_iter().map(|(n, f)| (n, lo_font(&doc, f))).collect();
+    let content = lopdf::content::Content::decode(&doc.get_page_content(id)).ok()?;
+    type M = [f64; 6];
+    let mul = |a: M, b: M| -> M {
+        [
+            a[0] * b[0] + a[1] * b[2],
+            a[0] * b[1] + a[1] * b[3],
+            a[2] * b[0] + a[3] * b[2],
+            a[2] * b[1] + a[3] * b[3],
+            a[4] * b[0] + a[5] * b[2] + b[4],
+            a[4] * b[1] + a[5] * b[3] + b[5],
+        ]
+    };
+    const ID: M = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    #[derive(Clone)]
+    struct St {
+        ctm: [f64; 6],
+        fill: String,
+        font: Vec<u8>,
+        size: f64,
+        tc: f64,
+        tw: f64,
+        tz: f64,
+        tl: f64,
+        ts: f64,
+        tr: i64,
+    }
+    let mut st = St { ctm: ID, fill: String::new(), font: Vec::new(), size: 0.0, tc: 0.0, tw: 0.0, tz: 100.0, tl: 0.0, ts: 0.0, tr: 0 };
+    let mut stack: Vec<St> = Vec::new();
+    let (mut tm, mut tlm) = (ID, ID);
+    let mut out = Vec::new();
+    let r3 = |v: f64| format!("{:.3}", v);
+    for op in &content.operations {
+        let a = &op.operands;
+        match op.operator.as_str() {
+            "q" if stack.len() < 256 => stack.push(st.clone()),
+            "Q" => {
+                if let Some(s) = stack.pop() {
+                    st = s;
+                }
+            }
+            "cm" => {
+                let m = [lo_num(a.first()), lo_num(a.get(1)), lo_num(a.get(2)), lo_num(a.get(3)), lo_num(a.get(4)), lo_num(a.get(5))];
+                st.ctm = mul(m, st.ctm);
+            }
+            "g" | "rg" | "k" | "cs" | "sc" | "scn" => {
+                let v: Vec<String> =
+                    a.iter().map(|o| o.as_name().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|_| r3(lo_num(Some(o))))).collect();
+                let this = format!("{} {}", v.join(" "), op.operator);
+                st.fill = if matches!(op.operator.as_str(), "sc" | "scn") { format!("{} {this}", st.fill) } else { this };
+            }
+            "BT" => {
+                tm = ID;
+                tlm = ID;
+            }
+            "Tf" => {
+                if let Some(n) = a.first().and_then(|n| n.as_name().ok()) {
+                    st.font = n.to_vec();
+                }
+                st.size = lo_num(a.get(1));
+            }
+            "Tc" => st.tc = lo_num(a.first()),
+            "Tw" => st.tw = lo_num(a.first()),
+            "Tz" => st.tz = lo_num(a.first()),
+            "TL" => st.tl = lo_num(a.first()),
+            "Ts" => st.ts = lo_num(a.first()),
+            "Tr" => st.tr = lo_num(a.first()) as i64,
+            "Td" | "TD" => {
+                let (x, y) = (lo_num(a.first()), lo_num(a.get(1)));
+                if op.operator == "TD" {
+                    st.tl = -y;
+                }
+                tlm = mul([1.0, 0.0, 0.0, 1.0, x, y], tlm);
+                tm = tlm;
+            }
+            "Tm" => {
+                tlm = [lo_num(a.first()), lo_num(a.get(1)), lo_num(a.get(2)), lo_num(a.get(3)), lo_num(a.get(4)), lo_num(a.get(5))];
+                tm = tlm;
+            }
+            "T*" => {
+                tlm = mul([1.0, 0.0, 0.0, 1.0, 0.0, -st.tl], tlm);
+                tm = tlm;
+            }
+            "Tj" | "TJ" | "'" | "\"" => {
+                if matches!(op.operator.as_str(), "'" | "\"") {
+                    if op.operator == "\"" {
+                        st.tw = lo_num(a.first());
+                        st.tc = lo_num(a.get(1));
+                    }
+                    tlm = mul([1.0, 0.0, 0.0, 1.0, 0.0, -st.tl], tlm);
+                    tm = tlm;
+                }
+                let trm = mul(mul([1.0, 0.0, 0.0, 1.0, 0.0, st.ts], tm), st.ctm);
+                let (x, y) = (trm[4] - crop[0], crop[3] - trm[5]);
+                let pieces: Vec<lopdf::Object> = match op.operator.as_str() {
+                    "TJ" => a.first().and_then(|x| x.as_array().ok()).cloned().unwrap_or_default(),
+                    _ => a.last().cloned().into_iter().collect(),
+                };
+                let font = fonts.get(&st.font);
+                let mut shown = String::new();
+                let mut advance = 0.0;
+                for p in &pieces {
+                    match p {
+                        lopdf::Object::String(bytes, _) => {
+                            for b in bytes {
+                                shown.push_str(&format!("{b:02x}"));
+                            }
+                            let two = font.is_some_and(|f| f.two_byte);
+                            let codes: Vec<(u32, bool)> = if two {
+                                bytes.chunks(2).map(|c| (c.iter().fold(0u32, |v, b| v << 8 | u32::from(*b)), false)).collect()
+                            } else {
+                                bytes.iter().map(|b| (u32::from(*b), *b == 32)).collect()
+                            };
+                            for (code, space) in codes {
+                                let w = font.and_then(|f| f.widths.get(&code).copied().or(Some(f.default))).unwrap_or(500.0);
+                                advance += (w / 1000.0 * st.size + st.tc + if space { st.tw } else { 0.0 }) * st.tz / 100.0;
+                            }
+                        }
+                        other => {
+                            let n = lo_num(Some(other));
+                            shown.push_str(&format!(" {n:.1} "));
+                            advance -= n / 1000.0 * st.size * st.tz / 100.0;
+                        }
+                    }
+                }
+                let key = format!(
+                    "{}|{}|{}|{}|{}|{}|{}|{}|tm {} {} {} {}|ctm {} {} {} {}|at {:.1} {:.1}|{}",
+                    String::from_utf8_lossy(&st.font),
+                    r3(st.size),
+                    r3(st.tc),
+                    r3(st.tw),
+                    r3(st.tz),
+                    r3(st.ts),
+                    st.tr,
+                    st.fill,
+                    r3(tm[0]),
+                    r3(tm[1]),
+                    r3(tm[2]),
+                    r3(tm[3]),
+                    r3(st.ctm[0]),
+                    r3(st.ctm[1]),
+                    r3(st.ctm[2]),
+                    r3(st.ctm[3]),
+                    x,
+                    y,
+                    shown
+                );
+                out.push(ShowOp { x, y, key });
+                tm = mul([1.0, 0.0, 0.0, 1.0, advance, 0.0], tm);
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// The operators drawn at line `rect` (top-left-origin points): those starting inside it (its
+/// baseline lies between its descent and ascent), sorted.
+fn ops_at(ops: &[ShowOp], rect: [f64; 4], size: f64) -> Vec<String> {
+    let pad = (size * 0.25).max(1.0);
+    let mut v: Vec<String> = ops
+        .iter()
+        .filter(|o| o.x >= rect[0] - pad && o.x <= rect[2] + pad && o.y >= rect[1] - 1.0 && o.y <= rect[3] + 1.0)
+        .map(|o| o.key.clone())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Of the lines whose text the edit didn't change (`unedited`, pairs of indexes into `before` and
+/// `after`), how many there are and how many of them are drawn by other operators than before.
+fn reemitted(unedited: &[(usize, usize)], before: &[Item], after: &[Item], source: &[ShowOp], edited: &[ShowOp]) -> (usize, usize) {
+    let mut n = 0;
+    let mut changed = 0;
+    for (b, a) in unedited {
+        let (Some(b), Some(a)) = (before.get(*b), after.get(*a)) else { continue };
+        n += 1;
+        if ops_at(source, b.rect, b.size) != ops_at(edited, a.rect, a.size) {
+            changed += 1;
+        }
+    }
+    (n, changed)
+}
+
 // ---- summary -------------------------------------------------------------------------------------
 
 fn stats(diffs: &mut [f64]) -> Value {
@@ -1192,6 +1628,8 @@ fn rotated(angle: f64) -> bool {
 
 fn retype_summary(retypes: &[&Retype]) -> Value {
     let ok = |r: &&&Retype| r.error.is_none() && r.reads_new == Some(true) && r.fonts_kept == Some(true) && r.outside_changed_px == Some(0);
+    let strict = |r: &&&Retype| ok(r) && r.outside_lines_changed_px == Some(0) && r.unedited_lines_reemitted == Some(0);
+    let measured: Vec<&&Retype> = retypes.iter().filter(|r| r.unedited_lines_reemitted.is_some()).collect();
     json!({
         "attempted": retypes.len(),
         "errors": retypes.iter().filter(|r| r.error.is_some()).count(),
@@ -1199,6 +1637,15 @@ fn retype_summary(retypes: &[&Retype]) -> Value {
         "fonts_kept": retypes.iter().filter(|r| r.fonts_kept == Some(true)).count(),
         "outside_unchanged": retypes.iter().filter(|r| r.outside_changed_px == Some(0)).count(),
         "all_pass": retypes.iter().filter(ok).count(),
+        "outside_lines_measured": retypes.iter().filter(|r| r.outside_lines_changed_px.is_some()).count(),
+        "outside_lines_unchanged": retypes.iter().filter(|r| r.outside_lines_changed_px == Some(0)).count(),
+        "outside_lines_changed_px_total": retypes.iter().filter_map(|r| r.outside_lines_changed_px).sum::<u64>(),
+        "reemit_measured": measured.len(),
+        "no_unedited_line_reemitted": measured.iter().filter(|r| r.unedited_lines_reemitted == Some(0)).count(),
+        "unedited_lines": measured.iter().filter_map(|r| r.unedited_lines).sum::<usize>(),
+        "unedited_lines_reemitted": measured.iter().filter_map(|r| r.unedited_lines_reemitted).sum::<usize>(),
+        "edited_lines_before": retypes.iter().filter_map(|r| r.edited_lines.map(|e| e.0)).sum::<usize>(),
+        "all_pass_strict": retypes.iter().filter(strict).count(),
     })
 }
 
@@ -1312,6 +1759,19 @@ fn markdown(o: &Options, cli: &Path, s: &Value, files: &[FileReport]) -> String 
             "- {name}: {} attempted, {} errors; reads the new text {}, keeps its fonts {}, page outside the box unchanged {}; all three {}",
             r["attempted"], r["errors"], r["reads_new"], r["fonts_kept"], r["outside_unchanged"], r["all_pass"]
         ));
+        line(format!(
+            "  - per edited line: page outside the edited lines unchanged {} of {} ({} px changed in all); no unedited line \
+             written again {} of {} ({} of {} unedited lines re-emitted; {} lines edited); all pass, strict {}",
+            r["outside_lines_unchanged"],
+            r["outside_lines_measured"],
+            r["outside_lines_changed_px_total"],
+            r["no_unedited_line_reemitted"],
+            r["reemit_measured"],
+            r["unedited_lines_reemitted"],
+            r["unedited_lines"],
+            r["edited_lines_before"],
+            r["all_pass_strict"]
+        ));
     }
     let c = &s["coverage"];
     line(format!(
@@ -1420,6 +1880,40 @@ mod tests {
         assert_eq!(overhang(&blank, &ink, area, 0.0), 0);
         // The detached change never counts.
         assert_eq!(overhang(&blank, &ink, area, 30.0), 11);
+    }
+
+    fn item(text: &str, rect: [f64; 4]) -> Item {
+        Item { index: 0, text: text.into(), font: String::new(), rect, angle: 0.0, lines: Vec::new(), scanned: false, size: 10.0 }
+    }
+
+    #[test]
+    fn edited_lines_are_those_whose_text_changed_even_when_others_moved() {
+        let before =
+            [item("One line", [0.0, 0.0, 50.0, 10.0]), item("the edited one", [0.0, 12.0, 60.0, 22.0]), item("last", [0.0, 24.0, 20.0, 34.0])];
+        // The edit changed the second line and moved the third (it is still unedited text).
+        let after = [item("One line", [0.0, 0.0, 50.0, 10.0]), item("the tide one", [0.0, 12.0, 55.0, 22.0]), item("last", [0.0, 30.0, 20.0, 40.0])];
+        let e = edited_lines(&before, &after);
+        assert_eq!(e.before, vec![[0.0, 12.0, 60.0, 22.0]]);
+        assert_eq!(e.after, vec![[0.0, 12.0, 55.0, 22.0]]);
+        assert_eq!(e.unedited, vec![(0, 0), (2, 2)]);
+    }
+
+    #[test]
+    fn changes_outside_the_edited_lines_count_but_their_own_ink_does_not() {
+        let blank = Image { w: 40, h: 20, rgba: vec![255; 40 * 20 * 4] };
+        let mut ink = Image { w: 40, h: 20, rgba: blank.rgba.clone() };
+        let mut dot = |x: usize, y: usize| ink.rgba[(y * 40 + x) * 4..(y * 40 + x) * 4 + 3].fill(0);
+        // A stroke from inside the first box 2 px past it, a change in the second box, and a
+        // change far from both (a redrawn unedited line).
+        for x in 3..12 {
+            dot(x, 3);
+        }
+        dot(25, 15);
+        dot(35, 2);
+        dot(36, 2);
+        let boxes = [[0, 0, 10, 6], [20, 10, 30, 20]];
+        assert_eq!(changed_outside(&blank, &ink, &boxes, 3.0), 2);
+        assert_eq!(changed_outside(&blank, &ink, &boxes, 0.0), 4);
     }
 
     #[test]
