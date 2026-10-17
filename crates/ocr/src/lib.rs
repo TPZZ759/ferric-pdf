@@ -181,6 +181,38 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("cy", "Welsh"),
 ];
 
+/// Other spellings people write for a code in [`LANGUAGES`] (lower case): old ISO 639 codes and
+/// the Chinese region tags. [`language_code`] reads them.
+pub const LANGUAGE_ALIASES: &[(&str, &str)] = &[
+    ("zh", "zh-Hans"),
+    ("zh-cn", "zh-Hans"),
+    ("zh-sg", "zh-Hans"),
+    ("zh-tw", "zh-Hant"),
+    ("zh-hk", "zh-Hant"),
+    ("zh-mo", "zh-Hant"),
+    ("iw", "he"),
+    ("in", "id"),
+    ("tl", "fil"),
+    ("no", "nb"),
+];
+
+/// The code in [`LANGUAGES`] that `code` means, or `None` when it means no language there. Case
+/// doesn't matter, nor does `_` for `-`; an alias in [`LANGUAGE_ALIASES`] counts; and a region or
+/// script tag that isn't listed falls back to the code before it (`en-GB` is `en`, `zh-Hant-HK` is
+/// `zh-Hant`).
+pub fn language_code(code: &str) -> Option<&'static str> {
+    let mut key = code.trim().replace('_', "-").to_ascii_lowercase();
+    loop {
+        if let Some(l) = LANGUAGES.iter().find(|(c, _)| c.to_ascii_lowercase() == key) {
+            return Some(l.0);
+        }
+        if let Some((_, to)) = LANGUAGE_ALIASES.iter().find(|(from, _)| *from == key) {
+            return Some(*to);
+        }
+        key = key.rsplit_once('-')?.0.to_owned();
+    }
+}
+
 /// The model that reads `language` (a code from [`LANGUAGES`]). [`AUTO`] needs only the main model
 /// installed (it tries the packs that are), so it maps to [`Script::Main`] here; recognition
 /// picks the script from the page.

@@ -996,13 +996,13 @@ pub fn tools() -> Vec<ToolDef> {
                 json!({ "doc": doc(), "path": { "type": "string" }, "layout": { "type": "string", "enum": ["flowing", "exact"], "description": "Word: flowing text (default) or the exact page layout. PowerPoint: the exact page layout (default) or flowing slides." } }),
                 &["doc", "path"],
             )),
-        t("pdfa_verify", "Verify PDF/A", "Standards ▸ Verify PDF/A compliance: the PDF/A-2b or 3b rules the document breaks (ISO 19005 clause, message, page, whether Save as PDF/A can fix it), plus what it declares.")
+        t("pdfa_verify", "Verify PDF/A", "Standards ▸ Verify PDF/A compliance: the PDF/A-2a/2b or 3a/3b rules the document breaks (ISO 19005 clause, message, page, whether Save as PDF/A can fix it), plus what it declares.")
             .ro()
             .cmd("standards.pdfa")
-            .with(schema(json!({ "doc": doc(), "level": { "type": "string", "enum": ["2b", "3b"], "description": "Default 2b." } }), &["doc"])),
-        t("pdfa_convert", "Save as PDF/A", "Standards ▸ Save as PDF/A: fix what can be fixed for PDF/A-2b or 3b (XMP identification and metadata, an sRGB output intent, forbidden actions and JavaScript, annotation print flags, image interpolation, encryption). Returns what was fixed and what remains (e.g. fonts that aren't embedded). Undoable; save the document to keep it.")
+            .with(schema(json!({ "doc": doc(), "level": { "type": "string", "enum": ["2a", "2b", "3a", "3b"], "description": "Default 2b." } }), &["doc"])),
+        t("pdfa_convert", "Save as PDF/A", "Standards ▸ Save as PDF/A: fix what can be fixed for PDF/A-2a/2b or 3a/3b (XMP identification and metadata, an sRGB output intent, forbidden actions and JavaScript, annotation print flags, image interpolation, encryption). Returns what was fixed and what remains (e.g. fonts that aren't embedded). Undoable; save the document to keep it.")
             .cmd("standards.pdfa")
-            .with(schema(json!({ "doc": doc(), "level": { "type": "string", "enum": ["2b", "3b"] } }), &["doc"])),
+            .with(schema(json!({ "doc": doc(), "level": { "type": "string", "enum": ["2a", "2b", "3a", "3b"] } }), &["doc"])),
         t("action_list", "List actions", "Action Wizard: the built-in actions (name, description, steps) and every step an action can use (id, label, whether it takes a text argument).")
             .ro()
             .cmd("actions.wizard")
@@ -1054,7 +1054,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "doc": doc(),
                     "pages": pages("to recognise (default: all)"),
                     "dpi": { "type": "number", "minimum": 72, "maximum": 600, "description": "Resolution pages are read at (default 300; a scanned page is read at most at its own resolution)." },
-                    "language": { "type": "string", "enum": ocr_language_codes(), "description": "Document language (default en): picks the recognition model; \"auto\" detects the script from the first page with text (each page then reports the language it was read as). ocr_status says which are installed." },
+                    "language": { "type": "string", "description": format!("Document language (default en), one of {}; aliases such as zh (Simplified Chinese), zh-TW, iw and en-GB also work. Picks the recognition model; \"auto\" detects the script from the first page with text (each page then reports the language it was read as). ocr_status says which are installed.", ocr_language_codes().join(", ")) },
                     "skip_text_pages": { "type": "boolean", "description": "Leave pages that already contain text alone (default true). false also reads pictures on such pages, without adding their text again." },
                     "accurate": { "type": "boolean", "description": "Read with the larger, slower models (default false; ocr_status says whether they are installed)." },
                 }),
@@ -1067,7 +1067,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "folder": { "type": "string" },
                     "dpi": { "type": "number", "minimum": 72, "maximum": 600 },
-                    "language": { "type": "string", "enum": ocr_language_codes() },
+                    "language": { "type": "string", "description": format!("Document language, one of {} (aliases such as zh and zh-TW also work; see ocr_recognize).", ocr_language_codes().join(", ")) },
                     "skip_text_pages": { "type": "boolean", "description": "Leave pages that already contain text alone (default true); see ocr_recognize." },
                     "accurate": { "type": "boolean" },
                 }),
@@ -1349,7 +1349,7 @@ pub(crate) fn check_args(def: &ToolDef, args: &Value) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// The OCR document languages, for the tools' `language` enums.
-fn ocr_language_codes() -> Vec<&'static str> {
+/// The OCR document language codes the tools list in their descriptions (the aliases are read too).
+pub(crate) fn ocr_language_codes() -> Vec<&'static str> {
     pdfcraft_engine::ocr::LANGUAGES.iter().map(|l| l.0).collect()
 }
