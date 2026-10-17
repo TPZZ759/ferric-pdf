@@ -2236,8 +2236,8 @@ fn patched_runs(
     let shown = interpret(doc, &ops, &fonts_res, &mut HashMap::new(), &mut Carry::new(), None, false);
     let spacing = spacing::Spacing::observe(&ops, &shown);
     let line_fonts: Vec<Vec<u8>> = shown.iter().filter(|s| targets.iter().any(|t| t.0.ops.contains(&s.op))).map(|s| s.font.clone()).collect();
-    let kerning = page_kerning(doc, &fonts_res, line_fonts);
-    let cx = patch::Context { spacing: &spacing, kerning: &kerning };
+    let kerning = page_kerning(doc, &fonts_res, line_fonts.clone());
+    let cx = patch::Context { spacing: &spacing, kerning: &kerning, push_along: respace.is_some() };
     let page_words = PageWords::of(&ops, &shown);
     // A word its run's font can't show is set in another subset of the same face on the page, else
     // (a word the page shows, moved here from another run) in the fonts the page shows it in, else
@@ -2249,6 +2249,10 @@ fn patched_runs(
         let doc = &mut *doc;
         let mut fallback = |s: &Shown, word: &str| -> Option<patch::WordFont> {
             let (_, m) = s.state.font.as_ref()?;
+            // A word moved from another of the lines edited together keeps the fonts it had there.
+            if let Some(moved) = page_words.word(s, word, Some(&line_fonts)) {
+                return Some(moved);
+            }
             let key = pdfcraft_fonts::embedding::face_key(&m.base_font);
             for (name, f) in fonts_res.iter().take(256) {
                 let Some(dict) = doc.resolve(f).as_dict().cloned().filter(|_| name.as_slice() != s.font.as_slice()) else { continue };
@@ -2273,7 +2277,7 @@ fn patched_runs(
                     more: Vec::new(),
                 });
             }
-            if let Some(moved) = page_words.word(s, word) {
+            if let Some(moved) = page_words.word(s, word, None) {
                 return Some(moved);
             }
             // A horizontal fallback can't stand in a vertical run.
@@ -2421,29 +2425,35 @@ impl PageWords {
     /// some: only a word the page shows (so it was moved), in fonts written the same way that the
     /// page sets within half to twice the run's size; each stretch in the font that shows the most
     /// of it, the run's own font first, at the size the page sets that font nearest the run's (a
-    /// moved word keeps its size).
-    fn word(&self, host: &Shown, word: &str) -> Option<patch::WordFont> {
+    /// moved word keeps its size). With `only`, just those fonts and the run's own, at any size
+    /// the page sets them (a word moved between the lines edited together, a bullet and its text).
+    fn word(&self, host: &Shown, word: &str, only: Option<&[Vec<u8>]>) -> Option<patch::WordFont> {
         if word.is_empty() || !self.text.contains(word) || host.size <= 0.0 {
             return None;
         }
+        let (low, high) = if only.is_some() { (0.0, f64::INFINITY) } else { (0.5, 2.0) };
         let size_of = |(_, sizes, _): &PageFont| {
             sizes
                 .iter()
                 .copied()
-                .filter(|z| *z >= host.size * 0.5 && *z <= host.size * 2.0)
+                .filter(|z| *z >= host.size * low && *z <= host.size * high)
                 .min_by(|a, b| (a - host.size).abs().total_cmp(&(b - host.size).abs()))
         };
         let fits = |f: &PageFont| f.0.vertical == host.vertical && size_of(f).is_some();
+        let allowed = |name: &Vec<u8>| only.is_none_or(|only| only.contains(name));
         let chars: Vec<char> = word.chars().collect();
         let mut segments: Vec<patch::WordFont> = Vec::new();
         let mut at = 0usize;
         while at < chars.len() {
             let longest = |codes: &HashMap<char, Vec<u8>>| chars.get(at..).unwrap_or_default().iter().take_while(|c| codes.contains_key(c)).count();
             let own = self.fonts.get(&host.font).filter(|f| fits(f)).map(|f| (&host.font, longest(&f.2)));
-            let best = self.fonts.iter().filter(|(_, f)| fits(f)).map(|(name, f)| (name, longest(&f.2))).fold(own, |best, (name, n)| match best {
-                Some((_, b)) if b >= n => best,
-                _ => Some((name, n)),
-            });
+            let best =
+                self.fonts.iter().filter(|(name, f)| fits(f) && allowed(name)).map(|(name, f)| (name, longest(&f.2))).fold(own, |best, (name, n)| {
+                    match best {
+                        Some((_, b)) if b >= n => best,
+                        _ => Some((name, n)),
+                    }
+                });
             let (name, n) = best.filter(|(_, n)| *n > 0)?;
             let font = self.fonts.get(name)?;
             let (m, size, codes) = (&font.0, size_of(font)?, &font.2);

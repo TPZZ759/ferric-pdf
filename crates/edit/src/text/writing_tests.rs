@@ -245,3 +245,18 @@ fn a_longer_word_runs_over_a_space_drawn_on_its_own_and_takes_it_along() {
     let blocks = text_blocks(&doc, 0).unwrap();
     assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["yyy x"]);
 }
+
+#[test]
+fn a_word_placed_on_its_own_after_a_swapped_one_moves_along_with_it() {
+    // The second run places its last word with a move of its own: it keeps its gap as the swapped
+    // word before it grows, and the row ends where it did.
+    let mut doc = two_font_page("BT /F1 10 Tf 72 700 Td (aaaa ) Tj ET BT /F2 10 Tf 102 700 Td (cc ) Tj 18 0 Td (d) Tj ET", "a ", "cd ");
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "aaaa cc d");
+    let end = text_lines(&doc, 0).unwrap().iter().map(|l| l.rect[2]).fold(f64::MIN, f64::max);
+    replace_block(&mut doc, 0, 0, "cc aaaa d").unwrap();
+    let doc = reopen(&doc);
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["cc aaaa d"]);
+    let right = text_lines(&doc, 0).unwrap().iter().map(|l| l.rect[2]).fold(f64::MIN, f64::max);
+    assert!((right - end).abs() < 0.01, "{right} vs {end}");
+}

@@ -106,7 +106,7 @@ fn dump_edit_from_env() {
     let shown = interpret(&doc, &ops, &fonts, &mut HashMap::new(), &mut Carry::new(), None, false);
     let spacing = spacing::Spacing::observe(&ops, &shown);
     let kerning = page_kerning(&doc, &fonts, shown.iter().map(|s| s.font.clone()));
-    let cx = patch::Context { spacing: &spacing, kerning: &kerning };
+    let cx = patch::Context { spacing: &spacing, kerning: &kerning, push_along: false };
     let change = one_line_change(&lines, b, &text, p.crop(&doc));
     println!("one_line_change: {:?}", change.as_ref().map(|(l, t, limit)| (l, t.chars().take(60).collect::<String>(), limit)));
     if let Some((li, t, limit)) = change {

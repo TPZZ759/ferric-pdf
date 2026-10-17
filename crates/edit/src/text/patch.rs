@@ -361,6 +361,9 @@ pub(super) type WordFallback<'a> = &'a mut dyn FnMut(&Shown, &str) -> Option<Wor
 pub(super) struct Context<'a> {
     pub(super) spacing: &'a Spacing,
     pub(super) kerning: &'a Kerning,
+    /// Whether runs placed after a word that changed width move along with it (keeping their gap)
+    /// instead of refusing the patch: the caller moves the rest of the row too.
+    pub(super) push_along: bool,
 }
 
 /// Patch `line` (one of `text_lines`) to read `new`. `ops` are the page's operators (its streams
@@ -849,7 +852,7 @@ fn patch_steps(
                 moved.insert(b_op, by);
             }
         }
-        match fits(line, ops, by_op, (&olds, &advances), &leads, (&moved, &blank)) {
+        match fits(line, ops, by_op, (&olds, &advances), &leads, (&moved, &blank, cx.push_along)) {
             // A right-to-left line keeps its right edge: one that would end elsewhere is laid out
             // again (from the right).
             Ok((right, _)) if line.rtl && (right - line.origin.frame.u[1]).abs() > line.size.max(1.0) * 0.05 => {
@@ -1186,7 +1189,7 @@ fn fits(
     by_op: &HashMap<usize, &Shown>,
     (olds, advances): (&HashMap<usize, f64>, &HashMap<usize, Option<f64>>),
     leads: &HashMap<usize, f64>,
-    (moved, blank): (&HashMap<usize, f64>, &std::collections::HashSet<usize>),
+    (moved, blank, push_along): (&HashMap<usize, f64>, &std::collections::HashSet<usize>, bool),
 ) -> Result<Fitted, (usize, f64)> {
     let mut overrun = Vec::new();
     let tol = line.size.max(1.0) * 0.05;
@@ -1210,24 +1213,32 @@ fn fits(
         prev_op = Some(oi);
         // A run whose placing move the patch changed starts where it now goes.
         let start_x = start_x + moved.get(&oi).copied().unwrap_or(0.0);
-        let start = if flows { start_x + shift } else { start_x };
+        // When runs move along, one placed where it is moves as far as the text before it did
+        // (unless the patch moved it already).
+        let pushed = push_along && !moved.contains_key(&oi);
+        let start = if flows || pushed { start_x + shift } else { start_x };
         let Some(adv) = advances.get(&oi).copied().flatten() else {
             shift = start - end_x;
             continue;
         };
+        if !flows && pushed && shift.abs() > tol {
+            overrun.push((oi, shift));
+        }
         // A run that grew past the start of one placed after it (one that already reached past it
         // may keep doing so, by as much).
         // Where its first glyph is drawn (after the adjustments it starts with).
         let glyphs_at = start_x + leads.get(&oi).copied().unwrap_or(0.0) * k;
         // A space placed where a longer word now runs moves to the word's end.
         let start = match last {
-            Some((_, _, new_end)) if !flows && blank.contains(&oi) && new_end > glyphs_at + tol => {
+            Some((_, _, new_end)) if !flows && !push_along && blank.contains(&oi) && new_end > glyphs_at + tol => {
                 overrun.push((oi, new_end - glyphs_at));
                 start + (new_end - glyphs_at)
             }
             _ => start,
         };
+        let glyphs_at = glyphs_at + (start - if flows || pushed { start_x + shift } else { start_x });
         if !flows
+            && !push_along
             && !blank.contains(&oi)
             && let Some((grown, old_end, new_end)) = last
             && new_end > glyphs_at + tol
@@ -1268,7 +1279,7 @@ mod tests {
         let shown = super::super::interpret(&doc, &ops, &fonts, &mut HashMap::new(), &mut super::super::Carry::new(), None, false);
         let spacing = Spacing::observe(&ops, &shown);
         let kerning = super::super::page_kerning(&doc, &fonts, shown.iter().map(|s| s.font.clone()));
-        let cx = Context { spacing: &spacing, kerning: &kerning };
+        let cx = Context { spacing: &spacing, kerning: &kerning, push_along: false };
         for (i, l) in lines.iter().enumerate() {
             let words: Vec<String> =
                 l.text.split(' ').map(|w| if w.chars().count() >= 3 { w.chars().rev().collect() } else { w.to_string() }).collect();
