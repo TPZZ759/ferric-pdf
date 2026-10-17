@@ -1193,7 +1193,25 @@ fn edited_lines(before: &[Item], after: &[Item], para: [f64; 4]) -> EditedLines 
     let mut taken = vec![false; after.len()];
     let mut out = EditedLines { before: Vec::new(), after: Vec::new(), unedited: Vec::new() };
     let centre = |r: [f64; 4]| ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+    // Lines that stayed where they were pair first (a page may repeat a line's text: the edited
+    // copy must not take another copy's partner), then the others by the nearest box.
+    let mut paired: Vec<Option<usize>> = vec![None; before.len()];
     for (i, b) in before.iter().enumerate() {
+        let text = normalized(&b.text);
+        let same = after
+            .iter()
+            .enumerate()
+            .find(|(j, a)| !taken[*j] && normalized(&a.text) == text && a.rect.iter().zip(&b.rect).all(|(x, y)| (x - y).abs() < 1.0));
+        if let Some((j, _)) = same {
+            taken[j] = true;
+            paired[i] = Some(j);
+        }
+    }
+    for (i, b) in before.iter().enumerate() {
+        if let Some(j) = paired.get(i).copied().flatten() {
+            out.unedited.push((i, j));
+            continue;
+        }
         let text = normalized(&b.text);
         let (bx, by) = centre(b.rect);
         let best = after
@@ -1925,6 +1943,16 @@ mod tests {
         let e = edited_lines(&before, &after, [0.0, 0.0, 60.0, 34.0]);
         assert_eq!(e.before, vec![[0.0, 12.0, 60.0, 22.0], [0.0, 24.0, 20.0, 34.0]]);
         assert_eq!(e.unedited, vec![(0, 0)]);
+    }
+
+    #[test]
+    fn a_line_whose_text_repeats_elsewhere_pairs_with_its_own_copy() {
+        // The page repeats the edited line's text further down: that copy stays unedited.
+        let before = [item("same text", [0.0, 0.0, 50.0, 10.0]), item("same text", [0.0, 40.0, 50.0, 50.0])];
+        let after = [item("same txet", [0.0, 0.0, 50.0, 10.0]), item("same text", [0.0, 40.0, 50.0, 50.0])];
+        let e = edited_lines(&before, &after, [0.0, 0.0, 50.0, 10.0]);
+        assert_eq!(e.unedited, vec![(1, 1)]);
+        assert_eq!(e.before, vec![[0.0, 0.0, 50.0, 10.0]]);
     }
 
     #[test]
