@@ -2280,9 +2280,12 @@ fn patched_runs(
             if let Some(moved) = page_words.word(s, word, None) {
                 return Some(moved);
             }
-            // A horizontal fallback can't stand in a vertical run.
+            // A vertical run takes the look-alike's glyphs in a font written vertically too.
             if s.vertical {
-                return None;
+                let face = crate::fallback::face_for(&m.base_font, Some(m), m.bold, m.italic, word)?;
+                let (name, glyphs) = vertical_fallback(doc, &mut fonts_out, &face, word).ok()?;
+                substituted = Some(format!("{} (look-alike)", face.family));
+                return Some(patch::WordFont { vertical: true, name, size: s.state.size, glyphs, more: Vec::new() });
             }
             let face = crate::fallback::face_for(&m.base_font, Some(m), m.bold, m.italic, word)?;
             let made = outline_type3(doc, &mut fonts_out, &face, word, Some(m)).ok()?;
@@ -2384,6 +2387,40 @@ fn patched_runs(
         }
     })?;
     Ok(Some(LineEdit { substituted }))
+}
+
+/// Glyphs of a font as code bytes, each with its advance (em).
+type CodedGlyphs = Vec<(Vec<u8>, f64)>;
+
+/// `word` drawn with `face` (a look-alike or installed face, subset as its licence allows) in a font
+/// written vertically (`Identity-V`, an em down the column a glyph, the face's vertical forms):
+/// what a vertical run shows a word its own font lacks with. Its resource name in `fonts` and each
+/// glyph's code bytes and advance down the column (em).
+fn vertical_fallback(
+    doc: &mut Document,
+    fonts: &mut Dict,
+    face: &pdfcraft_fonts::faces::Face,
+    word: &str,
+) -> Result<(String, CodedGlyphs), EditError> {
+    use pdfcraft_fonts::subset::{Layout, Style, SubsetGlyph, embed_cid_vertical, subset_as};
+    let gids = face.vertical_glyphs(word).ok_or_else(|| EditError::Invalid(format!("{} can't set \"{word}\" vertically", face.family)))?;
+    let glyphs: Vec<SubsetGlyph> = gids
+        .iter()
+        .map(|g| face.plan_glyph(*g).map(SubsetGlyph::planned))
+        .collect::<Option<_>>()
+        .ok_or_else(|| EditError::Invalid(format!("{} lacks a glyph of \"{word}\"", face.family)))?;
+    let subset = subset_as(&Style::of(face), Layout::Cid, &glyphs).map_err(|e| EditError::Invalid(e.to_string()))?;
+    let texts: Vec<String> = word.chars().map(String::from).collect();
+    let (font, _) = embed_cid_vertical(doc, &texts, &subset).map_err(|e| EditError::Invalid(e.to_string()))?;
+    let mut name = String::from("PCEdVertical");
+    let mut suffix = 0usize;
+    while fonts.contains(name.as_bytes()) {
+        suffix = suffix.saturating_add(1);
+        name = format!("PCEdVertical{suffix}");
+    }
+    fonts.set(name.as_bytes().to_vec(), Object::Ref(font));
+    let codes = (1..=gids.len()).map(|k| Some((u16::try_from(k).ok()?.to_be_bytes().to_vec(), 1.0))).collect::<Option<Vec<_>>>();
+    Ok((name, codes.ok_or_else(|| EditError::Invalid("the word is too long".into()))?))
 }
 
 /// The words a page shows and the fonts it shows them in: a word moved from one run into another

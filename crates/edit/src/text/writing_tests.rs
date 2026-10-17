@@ -331,3 +331,31 @@ fn devanagari_a_styled_paragraph_s_fonts_lack_is_shaped_by_its_look_alike_and_em
     let text: Vec<String> = text_blocks(&doc, 0).unwrap().iter().map(|b| b.text.clone()).collect();
     assert!(text.iter().any(|t| t.contains("\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}")), "{text:?}");
 }
+
+#[test]
+fn a_character_a_vertical_line_s_font_lacks_comes_from_a_look_alike_written_vertically() {
+    let Some(dir) = pdfcraft_fonts::faces::look_alike_dirs().into_iter().find(|d| d.join("lookalike-bizudpgothic-regular.ttf").is_file()) else {
+        eprintln!("skipped: the look-alike fonts are not fetched (cargo xtask models, or set PDFCRAFT_MODELS)");
+        return;
+    };
+    let face = pdfcraft_fonts::faces::Face::from_file(
+        &dir.join("lookalike-bizudpgothic-regular.ttf"),
+        "BIZ UDPGothic",
+        pdfcraft_fonts::faces::Source::LookAlike,
+    );
+    pdfcraft_fonts::faces::override_on_this_thread(face);
+    let mut doc = cid_page("BT /F1 20 Tf 1 0 0 1 300 700 Tm <00010002> Tj ET", "Identity-V", "");
+    // A kana the subset has no code for, typed between the two ideographs.
+    let edit = replace_line(&mut doc, 0, 0, "\u{4e00}\u{3042}\u{4e01}").unwrap();
+    assert!(edit.substituted.is_some());
+    let doc = reopen(&doc);
+    let page = page_dict(&doc, 0).unwrap();
+    let res = page.dict.get(b"Resources").and_then(|r| doc.dict(r)).unwrap();
+    let fonts = res.get(b"Font").and_then(|f| doc.dict(f)).unwrap();
+    let vertical = fonts.get(b"PCEdVertical").and_then(|f| doc.dict(f)).expect("a vertical fallback font");
+    assert_eq!(vertical.name(b"Encoding"), Some(b"Identity-V".as_slice()));
+    // Still one column, reading as typed, three ems long.
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| (l.text.as_str(), l.vertical)).collect::<Vec<_>>(), [("\u{4e00}\u{3042}\u{4e01}", true)]);
+    assert!((lines[0].rect[1] - 640.0).abs() < 0.5, "{:?}", lines[0].rect);
+}

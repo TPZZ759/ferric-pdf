@@ -43,7 +43,7 @@ use crate::faces::{Face, GlyphPlan, Source};
 
 mod embed;
 
-pub use embed::{Embedded, audit, embed_cid, embed_simple, open_embedded, update_simple};
+pub use embed::{Embedded, audit, embed_cid, embed_cid_vertical, embed_simple, open_embedded, update_simple};
 
 /// Codes (and glyphs besides `.notdef` and composite components) one simple font holds.
 pub const MAX_CODES: usize = 254;

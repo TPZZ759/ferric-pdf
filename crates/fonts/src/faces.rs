@@ -166,6 +166,29 @@ impl Face {
         crate::source_shaping::shape(&self.bytes, text)
     }
 
+    /// The glyph this face (not a fallback) draws each character of `text` with when it is set
+    /// vertically: shaped top to bottom, so the face's vertical forms (`vert`, `vrt2`: rotated
+    /// brackets and dashes, the long vowel mark) are taken. `None` unless every character has
+    /// exactly one glyph of its own.
+    pub fn vertical_glyphs(&self, text: &str) -> Option<Vec<skrifa::GlyphId>> {
+        if self.index != 0 || text.is_empty() || text.len() > 4096 {
+            return None;
+        }
+        let font = self.font()?;
+        let data = harfrust::ShaperData::new(&font);
+        let shaper = data.shaper(&font).build();
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        buffer.set_direction(harfrust::Direction::TopToBottom);
+        let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new());
+        let infos = shaped.glyph_infos();
+        if infos.len() != text.chars().count() || infos.iter().any(|g| g.glyph_id == 0) {
+            return None;
+        }
+        Some(infos.iter().map(|g| skrifa::GlyphId::new(g.glyph_id)).collect())
+    }
+
     /// Glyph `gid` of this face (not a fallback) as it is, to go into a subset
     /// ([`crate::subset::SubsetGlyph::planned`]): a glyph shaping chose. `None` past its glyphs.
     pub fn plan_glyph(&self, gid: skrifa::GlyphId) -> Option<GlyphPlan<'_>> {

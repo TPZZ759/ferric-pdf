@@ -133,6 +133,18 @@ pub fn embed_simple(
 /// (`/CIDToGIDMap /Identity`). Returns the font object, for the caller to name in its resources, and
 /// each code's width in em.
 pub fn embed_cid(doc: &mut Document, texts: &[String], subset: &Subset) -> Result<(ObjRef, Vec<f64>), SubsetError> {
+    embed_cid_as(doc, texts, subset, false)
+}
+
+/// [`embed_cid`] written vertically: the `Identity-V` encoding and the default vertical metrics
+/// (`/DW2 [880 -1000]`: each glyph one em down the column, its horizontal origin half its width
+/// left of the column's centre and 0.88 em below the text position), for text set in a font
+/// written vertically (ISO 32000-2 §9.7.4.3).
+pub fn embed_cid_vertical(doc: &mut Document, texts: &[String], subset: &Subset) -> Result<(ObjRef, Vec<f64>), SubsetError> {
+    embed_cid_as(doc, texts, subset, true)
+}
+
+fn embed_cid_as(doc: &mut Document, texts: &[String], subset: &Subset, vertical: bool) -> Result<(ObjRef, Vec<f64>), SubsetError> {
     check_texts(texts, subset, MAX_CID_CODES)?;
     if subset.layout != Layout::Cid {
         return Err(unsupported("not a CID-font program"));
@@ -155,12 +167,15 @@ pub fn embed_cid(doc: &mut Document, texts: &[String], subset: &Subset) -> Resul
     cid.set(b"DW".to_vec(), Object::Int(1000));
     cid.set(b"W".to_vec(), Object::Array(vec![Object::Int(1), Object::Array(widths.iter().map(|w| real(*w)).collect())]));
     cid.set(b"CIDToGIDMap".to_vec(), Object::name("Identity"));
+    if vertical {
+        cid.set(b"DW2".to_vec(), Object::Array(vec![Object::Int(880), Object::Int(-1000)]));
+    }
     let cid = doc.add(Object::Dict(cid));
     let mut font = Dict::new();
     font.set(b"Type".to_vec(), Object::name("Font"));
     font.set(b"Subtype".to_vec(), Object::name("Type0"));
     font.set(b"BaseFont".to_vec(), Object::name(&base));
-    font.set(b"Encoding".to_vec(), Object::name("Identity-H"));
+    font.set(b"Encoding".to_vec(), Object::name(if vertical { "Identity-V" } else { "Identity-H" }));
     font.set(b"DescendantFonts".to_vec(), Object::Array(vec![Object::Ref(cid)]));
     font.set(b"ToUnicode".to_vec(), Object::Ref(to_unicode));
     let font = doc.add(Object::Dict(font));
