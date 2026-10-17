@@ -3863,6 +3863,28 @@ fn group_move_respects_modify_permission_and_display_coordinate_rotation() {
     assert!(!doc.dirty && doc.can_undo().is_none() && doc.edit_generation() == generation);
 }
 
+/// pdf.js `boundingBox_invalid`: pages whose crop box is empty (`/MediaBox [0 0 0 0]`, or a
+/// crop box outside the media box) are shown at a default size. Moving their objects turned every
+/// drag into a zero offset ("the move must be finite and non-zero").
+#[test]
+fn objects_move_on_pages_with_an_empty_crop_box() {
+    for boxes in ["/MediaBox [0 0 0 0]", "/MediaBox [0 0 800 600] /CropBox [0 0 0 0]", "/MediaBox [0 0 600 800] /CropBox [600 800 1000 1000]"] {
+        let pdf = String::from_utf8(fixture(1))
+            .unwrap()
+            .replace("/MediaBox [0 0 200 300]", "")
+            .replace("/Type /Page /Parent 2 0 R", &format!("/Type /Page /Parent 2 0 R {boxes}"));
+        // The xref offsets move with the edit; the reader rebuilds them.
+        let mut s = Session::new();
+        let id = s.open("empty-box.pdf", None, Arc::new(pdf.into_bytes()), None).expect("opens");
+        let doc = s.get(id).unwrap();
+        let offset = doc.object_move_offset(0, [12.0, 0.0]).unwrap();
+        assert!(offset[0].abs() > 1.0 && offset.iter().all(|v| v.is_finite()), "{boxes}: {offset:?}");
+        let objects: Vec<_> = doc.editable_objects(0).unwrap().iter().map(|o| o.target).collect();
+        assert!(!objects.is_empty(), "{boxes}");
+        s.apply(id, Edit::MoveObjects { page: 0, objects, offset }).unwrap_or_else(|e| panic!("{boxes}: {e}"));
+    }
+}
+
 #[test]
 fn group_moves_preserve_rotated_added_content_raster_geometry() {
     let (mut s, id) = session_with(1);
