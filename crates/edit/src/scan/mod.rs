@@ -705,8 +705,8 @@ fn page_weight(scan: &Scan, lines: &[TextLine], ml: &Measured, name: &str, itali
 /// [`BOLD_MARGIN`]) as they stand and relative to the page's own weight (`page`, a line of the
 /// page's usual weight reading as its regular; within [`PAGE_WEIGHT`]). The face's strokes are
 /// read the scan's way, at its resolution and through its blur ([`face_weight`]). Fitted on the
-/// corpus scans' lines with a matched face (566): 6 false bolds and 8 bold lines missed, against
-/// 51 and 13 from the old reading (whole-pixel runs, faces drawn sharp at 40 pixels).
+/// corpus scans (692 lines, 121 bold): 10 false bolds and 8 bold lines missed in all, against 60
+/// and 20 from the old reading (whole-pixel runs, faces drawn sharp at 40 pixels).
 fn bold_by_face(q: f64, face: [f64; 2], page: Option<f64>) -> Option<bool> {
     let [reg, bold] = face;
     if !(reg > 0.0 && bold > reg && q.is_finite()) {
