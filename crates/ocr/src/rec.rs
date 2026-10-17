@@ -574,6 +574,57 @@ pub(crate) fn letter_list(line: &LineRead) -> Vec<(f32, f32)> {
     out
 }
 
+/// Tamil vowel signs written in two parts, either side of the consonant (ொ is ெ before it and ா
+/// after it), as one character in logical order, as Unicode composes them: a model reading the two
+/// parts as two characters ("ெ" "ா"), or the whole sign and then its right part again ("தொான்"
+/// for "தொன்"), gives one sign; and the vowel letter ஔ, which prints as ஒ followed by ள, read as
+/// those two letters on their own ("ஒள" between spaces), is ஔ.
+pub(crate) fn join_vowel_signs(line: &mut LineRead) {
+    if !line.glyphs.iter().any(|g| g.text.chars().any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c))) {
+        return;
+    }
+    let old = std::mem::take(&mut line.glyphs);
+    let mut out: Vec<Glyph> = Vec::with_capacity(old.len());
+    for g in old {
+        let joined = match (out.last().map(|p| p.text.as_str()), g.text.as_str()) {
+            // The whole sign, then its right part again.
+            (Some("\u{0BCA}" | "\u{0BCB}"), "\u{0BBE}") | (Some("\u{0BCC}"), "\u{0BD7}") => Some(None),
+            (Some("\u{0BC6}"), "\u{0BBE}") => Some(Some("\u{0BCA}")),
+            (Some("\u{0BC7}"), "\u{0BBE}") => Some(Some("\u{0BCB}")),
+            (Some("\u{0BC6}"), "\u{0BD7}") => Some(Some("\u{0BCC}")),
+            _ => None,
+        };
+        match joined {
+            Some(None) => {}
+            Some(Some(sign)) => {
+                if let Some(p) = out.last_mut() {
+                    p.text = sign.to_string();
+                    p.fu1 = p.fu1.max(g.fu1);
+                    p.prob = p.prob.min(g.prob);
+                }
+            }
+            None => out.push(g),
+        }
+    }
+    // ஒ ள alone between spaces: ஔ.
+    let word_edge = |g: Option<&Glyph>| g.is_none_or(Glyph::is_space);
+    let mut i = 0;
+    while i + 1 < out.len() {
+        let pair = out.get(i).map(|g| g.text.as_str()) == Some("\u{0B92}") && out.get(i + 1).map(|g| g.text.as_str()) == Some("\u{0BB3}");
+        if pair && word_edge(i.checked_sub(1).and_then(|k| out.get(k))) && word_edge(out.get(i + 2)) {
+            let second = out.remove(i + 1);
+            if let Some(p) = out.get_mut(i) {
+                p.text = "\u{0B94}".into();
+                p.fu1 = p.fu1.max(second.fu1);
+                p.prob = p.prob.min(second.prob);
+            }
+        }
+        i += 1;
+    }
+    line.glyphs = out;
+    line.confidence = confidence(&line.glyphs);
+}
+
 /// A full stop is at most this wide (a fraction of the cut's height)…
 const STOP_WIDE: f32 = 0.2;
 /// …and this tall, with its bottom this close to the line's baseline…
@@ -1358,6 +1409,31 @@ mod tests {
             })
             .collect();
         LineRead { confidence: confidence(&glyphs), glyphs, ink: core.clone(), core, rows: Vec::new() }
+    }
+
+    #[test]
+    fn tamil_two_part_vowel_signs_come_out_as_one() {
+        let tamil = |parts: &[&str]| {
+            let glyphs: Vec<Glyph> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Glyph { text: (*t).into(), fu0: i as f32 * 0.05, fu1: (i + 1) as f32 * 0.05, prob: 0.9 })
+                .collect();
+            let mut l = LineRead { confidence: confidence(&glyphs), glyphs, ..Default::default() };
+            join_vowel_signs(&mut l);
+            text(&l)
+        };
+        // மொழி read as ம, the left part, the right part; தொன் read with the right part twice.
+        assert_eq!(tamil(&["ம", "\u{0BC6}", "\u{0BBE}", "ழ", "ி"]), "மொழி");
+        assert_eq!(tamil(&["த", "\u{0BCA}", "\u{0BBE}", "ன", "்"]), "தொன்");
+        assert_eq!(tamil(&["ப", "\u{0BC7}", "\u{0BBE}"]), "போ");
+        assert_eq!(tamil(&["க", "\u{0BC6}", "\u{0BD7}"]), "கௌ");
+        // ஒ and ள alone between spaces are the letter ஔ; in a word (ஒளி) they stay.
+        assert_eq!(tamil(&["ஓ", " ", "ஒ", "ள", " ", "க"]), "ஓ ஔ க");
+        assert_eq!(tamil(&["ஒ", "ள", "ி"]), "ஒளி");
+        // Other scripts are untouched.
+        assert_eq!(tamil(&["a", "\u{0BBE}"]), "a\u{0BBE}");
+        assert_eq!(tamil(&[]), "");
     }
 
     #[test]

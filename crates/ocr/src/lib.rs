@@ -669,6 +669,7 @@ impl Ocr {
         for r in &mut reads {
             rec::split_at_gaps(r);
             rec::add_full_stops(r);
+            rec::join_vowel_signs(r);
         }
         let (mut rtl_lines, mut ltr_lines) = (0usize, 0usize);
         let lines: Vec<Line> = reads
