@@ -90,8 +90,17 @@ pub(crate) struct Measure {
     pub top_t: f64,
     /// Lowest ink (descenders), as `t`.
     pub bottom_t: f64,
-    /// Median stroke thickness across (horizontal runs) and along (vertical runs), pixels.
+    /// The top of the tall letters (capitals, ascenders) without the marks over them (accents,
+    /// a hat, superscripts), as `t`: the median over the columns whose ink rises well above the
+    /// x-height without a gap. `None` when too few columns do.
+    pub cap_t: Option<f64>,
+    /// Median stroke thickness across (horizontal runs) and along (vertical runs), pixels: the
+    /// stroke's own width, read back through the blur ([`through_blur`]).
     pub stroke: f64,
+    /// The horizontal runs' ink as read, in units of the darkest the letters' cores reach (wider
+    /// than `stroke` where the blur keeps thin strokes from the ink's own darkness): what a face
+    /// drawn the scan's way is compared with ([`super::family::face_stroke`]).
+    pub stroke_read: f64,
     pub stroke_v: Option<f64>,
     /// How much wider the stems' ink is at their feet than across the x-height (median ratio),
     /// when the scan is fine enough to tell.
@@ -130,13 +139,16 @@ impl Measure {
 
     /// Whether the face has serifs, weighing two pieces of evidence: feet on its stems (wider
     /// than [`SERIF_FEET`] times the stem) and the stroke contrast of a serif face (horizontals
-    /// thinner than [`SERIF_CONTRAST`] of the verticals), the contrast counting four times as
-    /// much per unit of its spread (it survives blur and low resolution better). Fitted on the
-    /// corpus scans, whose source fonts are known: 88% of sans/serif lines right (86% leaving
-    /// each scan out of the fit), against 74% for feet alone.
-    pub fn serif(&self) -> bool {
-        let feet = self.serif_feet.map_or(0.0, |f| 0.5 * (f - SERIF_FEET) / 0.4);
-        let contrast = self.stroke_v.filter(|_| self.stroke > 0.0).map_or(0.0, |v| 2.0 * (SERIF_CONTRAST - v / self.stroke) / 0.15);
+    /// thinner than [`SERIF_CONTRAST`] of the verticals, both read as ink, or than its second
+    /// value for `heavy` strokes: a bold face's contrast is lower, a bold sans's too), the
+    /// contrast counting eight times as much per unit of its spread (it survives blur and low
+    /// resolution better). Fitted on the corpus scans, whose source fonts are known: 93% of
+    /// sans/serif lines right (91% leaving each scan out of the fit), against 89% with one
+    /// contrast for every weight.
+    pub fn serif(&self, heavy: bool) -> bool {
+        let feet = self.serif_feet.map_or(0.0, |f| 0.25 * (f - SERIF_FEET) / 0.4);
+        let limit = if heavy { SERIF_CONTRAST.1 } else { SERIF_CONTRAST.0 };
+        let contrast = self.stroke_v.filter(|_| self.stroke_read > 0.0).map_or(0.0, |v| 2.0 * (limit - v / self.stroke_read) / 0.15);
         feet + contrast > 0.0
     }
 }
@@ -231,16 +243,19 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
     let paper: Vec<usize> = ring.iter().filter(|x| (x.0 - bg_lum).abs() <= 3.0 * noise).map(|x| x.1).collect();
     let bg_raw = typical_raw(r, &paper)?;
     let bg = mean_rgb(r, &paper);
-    // Grain: paper pixels' deviations from their mean (zero-mean, so the fill isn't darker or
-    // lighter on average). Clean paper (a rendered or JPEG-smoothed page) gets none.
+    // Grain: paper pixels' deviations from the pixels around them (zero-mean, so the fill isn't
+    // darker or lighter on average; and local, so shading across the page, a photographed
+    // page's light falling off, isn't taken for grain). Clean paper (a rendered or JPEG-smoothed
+    // page) gets none.
     let mut grain: Vec<Vec<f32>> = Vec::new();
     if noise >= 2.0 {
         let every = (paper.len() / 2048).max(1);
-        let samples: Vec<&[u8]> = paper.iter().step_by(every).filter_map(|&p| r.data.get(p * r.n..(p + 1) * r.n)).collect();
-        let mean: Vec<f32> = (0..r.n)
-            .map(|c| samples.iter().map(|px| f32::from(px.get(c).copied().unwrap_or(0))).sum::<f32>() / samples.len().max(1) as f32)
-            .collect();
-        grain = samples.iter().map(|px| px.iter().zip(&mean).map(|(v, m)| f32::from(*v) - m).collect()).collect();
+        let devs: Vec<(f32, Vec<f32>)> =
+            paper.iter().step_by(every).filter_map(|&p| Some((local_lum_deviation(r, p)?, local_deviation(r, p)?))).collect();
+        let mut lum_dev: Vec<f32> = devs.iter().map(|d| d.0.abs()).collect();
+        let fine_noise = median(&mut lum_dev).map_or(noise, |d| (d * 1.4826).clamp(1.0, noise));
+        // (Not a pixel next to ink or a speck: that is no grain.)
+        grain = devs.into_iter().filter(|d| d.0.abs() <= 3.0 * fine_noise).map(|d| d.1).collect();
     }
 
     // The ink: cells in the box far from the paper; the darker (or lighter) side of the paper.
@@ -296,7 +311,13 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
     // The line's slope (a crooked scan), from the ink in the box: the slope that lines the ink
     // up best along the line (the sharpest profile across it). Everything across the line is
     // then measured as `t'`, the height over that slope through the middle of the line.
-    let ink_at = |row: usize, c: usize| cells.get(row * cols + c).is_some_and(|(l, p)| p.is_some() && is_ink(*l));
+    // Ink cells, rules left out: a run of ink along the line longer than [`RULE_ALONG`] line
+    // heights (an underline, a table's or a form's rule, a heading's band) or across it taller
+    // than [`RULE_ACROSS`] (a column's rule) is no letter, and would be read as the line's
+    // densest band.
+    let mut inked_cells: Vec<bool> = cells.iter().map(|(l, p)| p.is_some() && is_ink(*l)).collect();
+    drop_rules(&mut inked_cells, cols, rows, ((RULE_ALONG * h_along / step).ceil() as usize, (RULE_ACROSS * h / step).ceil() as usize));
+    let ink_at = |row: usize, c: usize| inked_cells.get(row * cols + c).copied().unwrap_or(false);
     let rows_in: Vec<usize> = (0..rows).filter(|&row| (-0.15 * h..=1.15 * h).contains(&t_of(row))).collect();
     let cols_in: Vec<usize> = (0..cols).filter(|&c| (0.0..=line.len).contains(&s_of(c))).collect();
     let s_ref = line.len / 2.0;
@@ -313,15 +334,54 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         let k = ((hi_t - t) / step).floor();
         (k >= 0.0 && (k as usize) < bins).then_some(k as usize)
     };
-    let profile_of = |cols: &[usize]| -> Vec<(usize, usize)> {
-        let mut counts = vec![0usize; bins];
+    // Each ink cell counts as one, but a long run along a row (a bar, the foot of a 1, the arc
+    // over an o) no more in all than [`BAR_STEMS`] strokes: the profile counts strokes crossed,
+    // so the band of a line of digits or capitals (whose bars are its densest rows) is as tall
+    // as its letters, and a line's x-height band stays the band most stems cross.
+    let mut weight = vec![0f32; inked_cells.len()];
+    let mut run_lens: Vec<f32> = Vec::new();
+    for &row in &rows_in {
+        let mut start: Option<usize> = None;
+        for k in 0..=cols_in.len() {
+            let on = cols_in.get(k).is_some_and(|&c| ink_at(row, c));
+            match (on, start) {
+                (true, None) => start = Some(k),
+                (false, Some(a)) => {
+                    run_lens.push((k - a) as f32);
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    let cap = (BAR_STEMS * median(&mut run_lens).unwrap_or(1.0)).max(2.0);
+    for &row in &rows_in {
+        let mut start: Option<usize> = None;
+        for k in 0..=cols_in.len() {
+            let on = cols_in.get(k).is_some_and(|&c| ink_at(row, c));
+            match (on, start) {
+                (true, None) => start = Some(k),
+                (false, Some(a)) => {
+                    let w = (cap / (k - a) as f32).min(1.0);
+                    for &c in cols_in.get(a..k).unwrap_or_default() {
+                        if let Some(v) = weight.get_mut(row * cols + c) {
+                            *v = w;
+                        }
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    let profile_of = |which: &[usize]| -> Vec<(usize, f64)> {
+        let mut counts = vec![0f64; bins];
         for &row in &rows_in {
-            for &c in cols {
-                if ink_at(row, c)
-                    && let Some(k) = bin_of(tp(row, c))
+            for &c in which {
+                if let Some(k) = bin_of(tp(row, c))
                     && let Some(n) = counts.get_mut(k)
                 {
-                    *n += 1;
+                    *n += f64::from(weight.get(row * cols + c).copied().unwrap_or(0.0));
                 }
             }
         }
@@ -331,48 +391,65 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
     let prefer = 0.42 * h;
     let (base_t, x_t, top_t, bottom_t) = bands(&profile, &bin_t, step, prefer)?;
 
-    // Stroke thickness: horizontal runs of ink in the middle of the x-height band, and vertical
-    // runs in its columns (thin horizontal strokes show in serif faces).
+    // Stroke thickness: horizontal runs of ink in the middle of the x-height band, each as much
+    // ink as it holds (its cells' and the cells either side's darkness over the ink's: a stem's
+    // width to a fraction of a pixel, however soft its edges or coarse the scan, where a count of
+    // dark cells would read a 1.3-pixel stem as 2), and vertical runs in its columns (thin
+    // horizontal strokes show in serif faces).
     let (band_lo, band_hi) = (base_t + 0.25 * (x_t - base_t), x_t - 0.25 * (x_t - base_t));
+    let ink_lum = 0.299 * ink[0] + 0.587 * ink[1] + 0.114 * ink[2];
+    let full = (bg_lum - ink_lum).abs().max(far);
+    let inkiness = |row: usize, c: usize| -> f32 {
+        cells
+            .get(row * cols + c)
+            .filter(|(_, p)| p.is_some())
+            .map_or(0.0, |(l, _)| ((if dark { bg_lum - l } else { l - bg_lum }) / full).clamp(0.0, 1.0))
+    };
     let mut runs: Vec<f32> = Vec::new();
     for &row in &rows_in {
-        let mut run = 0usize;
-        for &c in &cols_in {
-            if ink_at(row, c) && (band_lo..=band_hi).contains(&tp(row, c)) {
-                run += 1;
-            } else if run > 0 {
-                runs.push(run as f32);
-                run = 0;
+        let mut run: Option<usize> = None;
+        for (k, &c) in cols_in.iter().enumerate() {
+            let on = ink_at(row, c) && (band_lo..=band_hi).contains(&tp(row, c));
+            match (on, run) {
+                (true, None) => run = Some(k),
+                (false, Some(start)) => {
+                    let lo = start.saturating_sub(1);
+                    let mass: f32 = cols_in.get(lo..=k).map_or(0.0, |cs| cs.iter().map(|&c| inkiness(row, c)).sum());
+                    runs.push(mass.max(0.25));
+                    run = None;
+                }
+                _ => {}
             }
         }
     }
     let stroke = f64::from(median(&mut runs).unwrap_or(1.0)) * step;
+    let band_h = ((x_t - base_t) / step).max(1.0) as f32;
     let mut vruns: Vec<f32> = Vec::new();
     for &c in &cols_in {
-        let mut run = 0usize;
+        let mut run: Option<usize> = None;
         let mut started = false;
-        for &row in &rows_in {
+        for (k, &row) in rows_in.iter().enumerate() {
             if !(base_t..=x_t).contains(&tp(row, c)) {
                 continue;
             }
             if ink_at(row, c) {
-                run += 1;
-            } else if run > 0 {
+                run.get_or_insert(k);
+            } else if let Some(a) = run.take() {
                 // Runs that end at the band's edge may be stems seen end-on; inner ones are bars.
-                if started {
-                    vruns.push(run as f32);
+                // A stem (a full-height vertical run) is not a horizontal bar. Each as much ink
+                // as it holds, like the horizontal runs.
+                if started && ((k - a) as f32) < band_h * 0.5 {
+                    let mass: f32 = rows_in.get(a.saturating_sub(1)..=k).map_or(0.0, |rs| rs.iter().map(|&r| inkiness(r, c)).sum());
+                    vruns.push(mass.max(0.25));
                 }
-                run = 0;
                 started = true;
             } else {
                 started = true;
             }
         }
     }
-    // A stem (a full-height vertical run) is not a horizontal bar.
-    let band_h = ((x_t - base_t) / step).max(1.0) as f32;
-    vruns.retain(|v| *v < band_h * 0.5);
     let stroke_v = if vruns.len() >= 12 { median(&mut vruns).map(|v| f64::from(v) * step) } else { None };
+    let cap_t = tall_top(&rows_in, &cols_in, &ink_at, &tp, step, (base_t, x_t));
 
     // Slant: the shear (`s` per `t'`) that stands the strokes of the x-height band upright best,
     // then measured against the baseline in the image (the frame may be oblique and the line
@@ -482,16 +559,35 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         let space = 0.45 * xh_along / step;
         let gaps: Vec<usize> = inked.windows(2).enumerate().filter(|(_, w)| (w[1] - w[0]) as f64 > space).map(|(i, _)| i).collect();
         let width = |v: &[usize]| v.first().zip(v.last()).map_or(0, |(a, b)| b - a + 1);
+        // ... when it lies nearer the ink outside the box than the rest of the word: a soft,
+        // noisy scan's letters break up into pieces with gaps that wide inside a word.
+        // (From the end of the piece of ink the box cuts to the neighbour's ink: the ink in or
+        // past the neighbouring box.)
+        let inked_at = |k: usize| inked_cols.get(k).copied().unwrap_or(false);
+        let prev_end = wi.checked_sub(1).and_then(|p| words.get(p)).map(|p| p.1);
+        let next_start = words.get(wi + 1).map(|n| n.0);
+        let before = |c: usize| {
+            let start = (0..=c).rev().find(|&k| !inked_at(k)).map_or(0, |k| k + 1);
+            let Some(pe) = prev_end else { return usize::MAX };
+            (0..start).rev().find(|&k| inked_at(k) && s_of(k) <= pe + step).map_or(usize::MAX, |k| start - k)
+        };
+        let after = |c: usize| {
+            let end = (c..cols).find(|&k| !inked_at(k)).map_or(cols, |k| k.saturating_sub(1));
+            let Some(ns) = next_start else { return usize::MAX };
+            (end + 1..cols).find(|&k| inked_at(k) && s_of(k) >= ns - step).map_or(usize::MAX, |k| k - end)
+        };
         if let Some(&g) = gaps.first() {
             let (head, rest) = inked.split_at(g + 1);
-            if width(head) * 2 < width(rest) {
+            let gap = rest.first().zip(head.last()).map_or(0, |(r, h)| r - h);
+            if width(head) * 2 < width(rest) && head.first().is_some_and(|&h| before(h) < gap) {
                 inked = rest.to_vec();
             }
         }
         let gaps: Vec<usize> = inked.windows(2).enumerate().filter(|(_, w)| (w[1] - w[0]) as f64 > space).map(|(i, _)| i).collect();
         if let Some(&g) = gaps.last() {
             let (rest, tail) = inked.split_at(g + 1);
-            if width(tail) * 2 < width(rest) {
+            let gap = tail.first().zip(rest.last()).map_or(0, |(t, r)| t - r);
+            if width(tail) * 2 < width(rest) && tail.last().is_some_and(|&t| after(t) < gap) {
                 inked = rest.to_vec();
             }
         }
@@ -523,8 +619,25 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         let base = if wc.len() >= 3 { bands(&profile_of(&wc), &bin_t, step, (base_t + x_t) / 2.0).map(|b| b.0) } else { None };
         out_words.push(WordInk { box_s: (ws0, ws1), ink_s, base_t: base });
     }
-    let ink_lum = 0.299 * ink[0] + 0.587 * ink[1] + 0.114 * ink[2];
     let blur = edge_blur(r, line, (slope, s_ref), (base_t + 0.3 * (x_t - base_t), x_t - 0.3 * (x_t - base_t)), bg_lum, ink_lum);
+    // Strokes thinner than the blur never reach the ink's own darkness: their cores read paler
+    // and their ink, in units of that paler colour, wider. The stroke's width and the ink are
+    // read back through the blur ([`through_blur`]); new letters drawn that thin in that ink,
+    // softened the same way, come out as dark and as heavy as the scan's.
+    let stroke_read = stroke;
+    let peak = if r.continuous() { through_blur(stroke, super::extra_blur(blur)).1 } else { 1.0 };
+    // Never deeper than the darkest of the line's own ink (its strongest hundredth): what isn't
+    // seen anywhere in the scan isn't its ink.
+    let darkest = f64::from(strength.get(strength.len() * 99 / 100).copied().unwrap_or(core));
+    let seen = f64::from((bg_lum - ink_lum).abs());
+    let peak = if darkest > 0.0 { peak.max((seen / darkest).min(1.0)) } else { 1.0 };
+    // As much ink in all: so wide in the ink that deep (the width read through the blur, unless
+    // the depth was capped).
+    let stroke = stroke_read * peak;
+    let deepen = |v: f32, paper: f32, max: f32| (paper + (v - paper) / peak as f32).clamp(0.0, max);
+    let ink = [0, 1, 2].map(|k| deepen(ink[k], bg[k], 255.0));
+    let max = f32::from(r.max());
+    let ink_raw: Vec<f32> = ink_raw.iter().enumerate().map(|(k, v)| deepen(*v, f32::from(bg_raw.get(k).copied().unwrap_or(0)), max)).collect();
     Some(Measure {
         bg,
         bg_lum,
@@ -540,7 +653,9 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         x_t,
         top_t,
         bottom_t,
+        cap_t,
         stroke,
+        stroke_read,
         stroke_v,
         serif_feet,
         slant,
@@ -548,6 +663,148 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         s_ref,
         words: out_words,
     })
+}
+
+/// A run of ink along a row counts in a line's profile as at most this many typical strokes.
+const BAR_STEMS: f32 = 1.5;
+/// Ink runs along a line longer than this many line heights are rules, not letters (an em dash
+/// is about one).
+const RULE_ALONG: f64 = 2.0;
+/// Ink runs across a line taller than this many line heights are rules (the patch is 1.7 high).
+const RULE_ACROSS: f64 = 1.5;
+
+/// Clear the runs of `ink` (`cols` × `rows`, row by row) longer than `max.0` cells along a row or
+/// `max.1` down a column. Both are found on the cells as given, then cleared.
+fn drop_rules(ink: &mut [bool], cols: usize, rows: usize, max: (usize, usize)) {
+    if cols == 0 || ink.len() != cols * rows {
+        return;
+    }
+    let mut rule = vec![false; ink.len()];
+    for row in 0..rows {
+        let mut start = None;
+        for c in 0..=cols {
+            let on = c < cols && ink.get(row * cols + c).copied().unwrap_or(false);
+            match (on, start) {
+                (true, None) => start = Some(c),
+                (false, Some(a)) => {
+                    if c - a > max.0 {
+                        rule.iter_mut().skip(row * cols + a).take(c - a).for_each(|v| *v = true);
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    for c in 0..cols {
+        let mut start = None;
+        for row in 0..=rows {
+            let on = row < rows && ink.get(row * cols + c).copied().unwrap_or(false);
+            match (on, start) {
+                (true, None) => start = Some(row),
+                (false, Some(a)) => {
+                    if row - a > max.1 {
+                        for k in a..row {
+                            if let Some(v) = rule.get_mut(k * cols + c) {
+                                *v = true;
+                            }
+                        }
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    for (v, r) in ink.iter_mut().zip(&rule) {
+        if *r {
+            *v = false;
+        }
+    }
+}
+
+/// The fewest columns of tall letters [`tall_top`] reads a height from.
+const MIN_TALL_COLUMNS: usize = 3;
+/// Tall letters rise more than this many x-heights above the baseline (capitals and ascenders
+/// stand about 1.3 to 1.6 x-heights high), and less than the most (an accent joined to its
+/// capital, or a superscript joined to a letter, stands higher).
+const TALL_RISE: (f64, f64) = (1.2, 1.75);
+
+/// The top of a line's tall letters (`t'`): in every column of the patch (`cols`, rows `rows`
+/// top first; ink by `ink_at`, height across the line by `tp`), the ink is followed up without a
+/// gap from its topmost cell in the core band (`core`: baseline to x-height); where it ends is
+/// that column's top (a single cell of paper on the way, a speck of noise, is crossed). The
+/// median over the columns whose top lies within [`TALL_RISE`]. A mark over a letter (an accent,
+/// the hat over θ, a dot) stands further apart from it and is never reached; a superscript beside
+/// a letter starts above the core band.
+pub(crate) fn tall_top(
+    rows: &[usize],
+    cols: &[usize],
+    ink_at: &dyn Fn(usize, usize) -> bool,
+    tp: &dyn Fn(usize, usize) -> f64,
+    step: f64,
+    core: (f64, f64),
+) -> Option<f64> {
+    let (base, x) = core;
+    let xh = x - base;
+    if !(xh.is_finite() && xh > 2.0 * step) {
+        return None;
+    }
+    let (lo, hi) = (base + TALL_RISE.0 * xh, base + TALL_RISE.1 * xh);
+    let mut tops: Vec<f32> = Vec::new();
+    for &c in cols {
+        let Some(k) = rows.iter().position(|&row| ink_at(row, c) && (base..=x).contains(&tp(row, c))) else { continue };
+        // Up the ink, over a single cell of paper (a speck of noise in a stem; a mark stands
+        // further off).
+        let mut top = k;
+        let inked = |i: usize| rows.get(i).is_some_and(|&row| ink_at(row, c));
+        loop {
+            if top > 0 && inked(top - 1) {
+                top -= 1;
+            } else if top > 1 && inked(top - 2) {
+                top -= 2;
+            } else {
+                break;
+            }
+        }
+        let Some(&row) = rows.get(top) else { continue };
+        let t = tp(row, c) + step / 2.0;
+        if (lo..=hi).contains(&t) {
+            tops.push(t as f32);
+        }
+    }
+    if tops.len() < MIN_TALL_COLUMNS {
+        return None;
+    }
+    median(&mut tops).map(f64::from)
+}
+
+/// The error function (Abramowitz and Stegun 7.1.26, within 1.5e-7).
+fn erf(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let y = 1.0 - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t + 0.254_829_592) * t * (-x * x).exp();
+    if x < 0.0 { -y } else { y }
+}
+
+/// A stroke whose ink, in units of the darkest its cores reach, is `mass` pixels wide, read
+/// through the scan's blur (`sigma`, a Gaussian on top of a pixel's own area): its true width and
+/// the share of the ink's darkness its cores reach. A stem `w` wide blurred by σ peaks at
+/// erf(w / 2√2σ) of the ink, so its ink reads `w / erf(w / 2√2σ)` wide; that is solved for `w`
+/// (the largest root, by fixed-point steps). Left as it is when the blur is negligible or no
+/// width explains the reading.
+pub(crate) fn through_blur(mass: f64, sigma: f64) -> (f64, f64) {
+    // The pixel's own area (a box one pixel wide) as a Gaussian of the same variance.
+    let s = (sigma * sigma + 1.0 / 12.0).sqrt();
+    if !(mass.is_finite() && mass > 0.0 && sigma > 0.05) {
+        return (mass, 1.0);
+    }
+    let k = 1.0 / (2.0 * std::f64::consts::SQRT_2 * s);
+    let mut w = mass;
+    for _ in 0..40 {
+        w = mass * erf(w * k);
+    }
+    let peak = erf(w * k);
+    if w < 0.3 * mass || !(peak.is_finite() && peak > 0.2) { (mass, 1.0) } else { (w, peak) }
 }
 
 /// How far (in line heights) recognised boxes may sit off their letters along the line and still
@@ -697,7 +954,9 @@ pub(crate) fn blank(r: &Raster, line: &Frame, words: &[(f64, f64)], known: &Know
         x_t: known.x_t,
         top_t: known.top_t,
         bottom_t: known.bottom_t,
+        cap_t: None,
         stroke: known.stroke,
+        stroke_read: known.stroke,
         stroke_v: None,
         serif_feet: None,
         slant: Some(known.slant),
@@ -705,6 +964,50 @@ pub(crate) fn blank(r: &Raster, line: &Frame, words: &[(f64, f64)], known: &Know
         s_ref: known.s_ref,
         words: words.iter().map(|&(a, b)| WordInk { box_s: (a, b), ink_s: (b > a).then_some((a, b)), base_t: None }).collect(),
     })
+}
+
+/// How far pixel `p`'s raw samples lie from the mean of the pixels around it (its eight
+/// neighbours inside the picture), scaled so independent noise keeps its spread; `None` at a
+/// corner with no neighbours.
+fn local_deviation(r: &Raster, p: usize) -> Option<Vec<f32>> {
+    let (x, y) = (p % r.w.max(1), p / r.w.max(1));
+    let mut sum = vec![0f32; r.n];
+    let mut k = 0f32;
+    for dy in -1i64..=1 {
+        for dx in -1i64..=1 {
+            let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+            if (dx == 0 && dy == 0) || nx < 0 || ny < 0 || nx >= r.w as i64 || ny >= r.h as i64 {
+                continue;
+            }
+            let q = ny as usize * r.w + nx as usize;
+            for (c, s) in sum.iter_mut().enumerate() {
+                *s += f32::from(r.data.get(q * r.n + c).copied().unwrap_or(0));
+            }
+            k += 1.0;
+        }
+    }
+    if k < 1.0 {
+        return None;
+    }
+    let scale = (k / (k + 1.0)).sqrt();
+    Some((0..r.n).map(|c| (f32::from(r.data.get(p * r.n + c).copied().unwrap_or(0)) - sum.get(c).copied().unwrap_or(0.0) / k) * scale).collect())
+}
+
+/// The same for lightness.
+fn local_lum_deviation(r: &Raster, p: usize) -> Option<f32> {
+    let (x, y) = (p % r.w.max(1), p / r.w.max(1));
+    let (mut sum, mut k) = (0f32, 0f32);
+    for dy in -1i64..=1 {
+        for dx in -1i64..=1 {
+            let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+            if (dx == 0 && dy == 0) || nx < 0 || ny < 0 || nx >= r.w as i64 || ny >= r.h as i64 {
+                continue;
+            }
+            sum += r.lum(ny as usize * r.w + nx as usize);
+            k += 1.0;
+        }
+    }
+    (k >= 1.0).then(|| (r.lum(p) - sum / k) * (k / (k + 1.0)).sqrt())
 }
 
 /// Per channel, the typical raw sample of `px` ([`typical_raw`]) and its spread (1.4826 × the
@@ -842,9 +1145,10 @@ fn fit_slope(ink: &[(f64, f64)], step: f64, len: f64) -> f64 {
 }
 
 /// Feet this much wider than their stems (median) speak for serifs.
-const SERIF_FEET: f64 = 1.6;
-/// Horizontal strokes thinner than this share of the vertical ones speak for serifs.
-const SERIF_CONTRAST: f64 = 0.7;
+const SERIF_FEET: f64 = 1.7;
+/// Horizontal strokes thinner than this share of the vertical ones speak for serifs: regular
+/// strokes, heavy ones ([`Measure::serif`]).
+const SERIF_CONTRAST: (f64, f64) = (0.8, 0.65);
 
 /// The shear `k` (`s` per `t`, about -22° to +27°) that stands `ink` (cells as (`s`, `t`), `t`
 /// from the middle of the band) upright best: the sharpest profile along the line of
@@ -884,8 +1188,8 @@ fn fit_shear(ink: &[(f64, f64)], step: f64, band: f64) -> Option<f64> {
 /// generous, leading tight, a crooked scan's boxes tall): the line is the dense band (rows with at
 /// least 40% of the peak) with the most ink near `prefer`, and its ascenders and descenders are
 /// the ink joined to it, within reach of its height.
-fn bands(profile: &[(usize, usize)], t_of: &impl Fn(usize) -> f64, step: f64, prefer: f64) -> Option<(f64, f64, f64, f64)> {
-    let counts: Vec<f64> = profile.iter().map(|p| p.1 as f64).collect();
+fn bands(profile: &[(usize, f64)], t_of: &impl Fn(usize) -> f64, step: f64, prefer: f64) -> Option<(f64, f64, f64, f64)> {
+    let counts: Vec<f64> = profile.iter().map(|p| p.1).collect();
     let n = counts.len();
     // Smoothed over three rows.
     let smooth: Vec<f64> = (0..n)
@@ -921,10 +1225,11 @@ fn bands(profile: &[(usize, usize)], t_of: &impl Fn(usize) -> f64, step: f64, pr
         r.2 / (1.0 + (mid - prefer).abs() / (0.12 * span))
     };
     let &(first, last, _) = runs.iter().max_by(|a, b| score(a).total_cmp(&score(b)))?;
+    let first = x_height_step(&counts, first, last);
     let band = (last - first + 1) as f64;
     // Ink joined to the band: lit rows with gaps of at most a few rows, up to 0.9 of the band's
     // height above it (capitals, ascenders, accents) and 0.7 below (descenders).
-    let lit = |i: usize| counts.get(i).is_some_and(|v| *v >= 1.0);
+    let lit = |i: usize| counts.get(i).is_some_and(|v| *v > 0.0);
     let gap = (band * 0.12).ceil().max(2.0) as usize;
     let reach_up = (band * 0.9).ceil() as usize;
     let reach_down = (band * 0.7).ceil() as usize;
@@ -944,13 +1249,62 @@ fn bands(profile: &[(usize, usize)], t_of: &impl Fn(usize) -> f64, step: f64, pr
             bottom = i;
         }
     }
-    // Rows' t is their centre; the baseline is below the last dense row, the tops above.
-    let base_t = t_of(row(last)?) - step / 2.0;
-    let x_t = t_of(row(first)?) + step / 2.0;
+    // Rows' t is their centre; the baseline is below the last dense row, the tops above. The
+    // band's edge rows are mostly only partly covered (letters' bottoms and tops seldom fall on
+    // a pixel's edge): each counts as far as its ink lies between the band's own level and the
+    // level beyond it (descenders below, ascenders above), so the band is read to a fraction of
+    // a row, not a whole row too tall on a coarse scan.
+    let mut dense_counts: Vec<f64> = counts.get(first..=last).map(<[f64]>::to_vec).unwrap_or_default();
+    dense_counts.sort_by(f64::total_cmp);
+    let level = dense_counts.get(dense_counts.len() / 2).copied().unwrap_or(0.0);
+    let part = |edge: usize, beyond: Option<usize>| -> f64 {
+        let outside = beyond.and_then(|i| counts.get(i)).copied().unwrap_or(0.0);
+        let c = counts.get(edge).copied().unwrap_or(level);
+        if level - outside > 1.0 { ((c - outside) / (level - outside)).clamp(0.0, 1.0) } else { 1.0 }
+    };
+    let (f_top, f_base) = if last > first + 2 { (part(first, first.checked_sub(2)), part(last, Some(last + 2))) } else { (1.0, 1.0) };
+    let base_t = t_of(row(last)?) + step / 2.0 - f_base * step;
+    let x_t = t_of(row(first)?) - step / 2.0 + f_top * step;
     let top_t = t_of(row(top)?) + step / 2.0;
     let bottom_t = t_of(row(bottom)?) - step / 2.0;
     Some((base_t, x_t.max(base_t + step), top_t.max(x_t), bottom_t.min(base_t)))
 }
+
+/// Where a dense run of a profile (`counts`, rows `first..=last` top first) steps down from the
+/// x-height band to the capitals and ascenders above it: a line with many capitals, digits or
+/// ascenders has them dense too, the band they make over the small letters about half as dense
+/// as the small letters' own. The row where the two-level fit of the run is best, when its upper
+/// part is under [`STEP_RATIO`] of its lower part and the lower part is at least
+/// [`STEP_SHARE`] of the run; else `first`.
+fn x_height_step(counts: &[f64], first: usize, last: usize) -> usize {
+    let Some(run) = counts.get(first..=last) else { return first };
+    let n = run.len();
+    if n < 6 {
+        return first;
+    }
+    let total: f64 = run.iter().sum();
+    let mut best: Option<(f64, usize)> = None;
+    let mut above = 0.0;
+    for k in 1..=n.saturating_sub(2) {
+        above += run.get(k - 1).copied().unwrap_or(0.0);
+        let (na, nb) = (k as f64, (n - k) as f64);
+        let (ma, mb) = (above / na, (total - above) / nb);
+        if (nb / n as f64) < STEP_SHARE || ma >= STEP_RATIO * mb {
+            continue;
+        }
+        let split = na * nb * (mb - ma) * (mb - ma);
+        if best.is_none_or(|b| split > b.0) {
+            best = Some((split, k));
+        }
+    }
+    best.map_or(first, |(_, k)| first + k)
+}
+
+/// A profile's dense run steps down at the x-height when the part above is under this share of
+/// the part below ([`x_height_step`]).
+const STEP_RATIO: f64 = 0.65;
+/// ... and the part below is at least this share of the run.
+const STEP_SHARE: f64 = 0.45;
 
 fn mean_rgb(r: &Raster, px: &[usize]) -> [f32; 3] {
     if px.is_empty() {
@@ -1097,12 +1451,14 @@ pub(crate) fn ink_mask(r: &Raster, frame: &Frame, word: (f64, f64), lim: (f64, f
             stack.push((x, y));
             piece.clear();
             let (mut in_word, mut in_core, mut cut, mut ends) = (false, false, false, false);
+            let mut lowest = f64::INFINITY;
             while let Some((px, py)) = stack.pop() {
                 piece.push((px, py));
                 if let Some((ps, pt)) = local(px, py) {
                     let pt = m.across(ps, pt);
                     in_word |= (word.0..=word.1).contains(&ps);
                     in_core |= (core.0..=core.1).contains(&pt);
+                    lowest = lowest.min(pt);
                     cut |= pt <= t.0 + edge || pt >= t.1 - edge;
                     ends |= ps <= s.0 + edge || ps >= s.1 - edge;
                 }
@@ -1122,8 +1478,10 @@ pub(crate) fn ink_mask(r: &Raster, frame: &Frame, word: (f64, f64), lim: (f64, f
             }
             // A piece on the line's letters wholly between the neighbours (the region's ends) is
             // the word's too, though it lies past the ink found for it: a letter broken off by
-            // noise or blur, or one the recognised box stops short of.
-            if in_word && (in_core || !cut) || in_core && !cut && !ends {
+            // noise or blur, or one the recognised box stops short of; but not one that stands
+            // above the lower half of the small letters (a neighbour's superscript, a mark).
+            let low = lowest <= core.0 + 0.5 * (core.1 - core.0);
+            if in_word && (in_core || !cut) || in_core && low && !cut && !ends {
                 for &(px, py) in &piece {
                     chosen[idx(px, py)] = true;
                 }
@@ -1381,7 +1739,7 @@ mod tests {
         assert!((m.stroke - 4.0).abs() <= 0.5, "{}", m.stroke);
         assert_eq!(m.words.len(), 2);
         let w0 = m.words[0].ink_s.unwrap();
-        assert!((w0.0 - 8.0).abs() <= 1.0, "{w0:?}");
+        assert!((w0.0 - 8.0).abs() <= 1.0, "{w0:?} {m:?}");
         // Erase the first word only.
         let e = erase(&mut r, &line, w0, (w0.0 - 3.0, w0.1 + 3.0), (-4.0, 46.0), &m, &mut Rng::new(1));
         assert!(e.pixels > 0);

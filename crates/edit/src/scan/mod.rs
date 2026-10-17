@@ -115,6 +115,12 @@ pub struct ScanLook {
     /// give for the same text, read the same way.
     pub stroke_xh: f64,
     pub face_stroke: Option<[f64; 2]>,
+    /// The page's usual strokes over what the matched face gives (regular), when weighed: the
+    /// line's weight is read relative to it.
+    pub page_weight: Option<f64>,
+    /// The sizes (points) the line's x-height band, its tall letters' top and the top of all its
+    /// ink read as in the face, when they could be read (`size` is decided from them).
+    pub size_from: [Option<f64>; 3],
 }
 
 /// How well one family matched a scanned line ([`ScanLook::families`]).
@@ -420,8 +426,34 @@ fn face_name(family: Family) -> &'static str {
     }
 }
 
+/// A measured line's stroke (read along it) in pixels across it: on oblong pixels (a 200 × 100 dpi
+/// fax) a stroke of so many pixels along the line is half as many across.
+fn stroke_across(ml: &Measured) -> f64 {
+    ml.m.stroke / aspect(ml)
+}
+
+/// Pixels along a measured line per pixel across it ([`look::Frame::aspect`]).
+fn aspect(ml: &Measured) -> f64 {
+    if ml.frame.aspect.is_finite() && ml.frame.aspect > 0.0 { ml.frame.aspect } else { 1.0 }
+}
+
+/// A measured line's strokes as read ([`look::Measure::stroke_read`]) over its x-height, both
+/// across the line.
+fn stroke_xh(ml: &Measured) -> f64 {
+    ml.m.stroke_read / aspect(ml) / (ml.m.x_t - ml.m.base_t).max(1e-6)
+}
+
+/// How heavy `face` draws `ml`'s text read the way `ml`'s strokes are ([`family::face_stroke`]:
+/// at its x-height, in pixels along the line, and through its blur), over the x-height.
+fn face_weight(face: &Face, ml: &Measured) -> Option<f64> {
+    family::face_stroke(face, &ml.text, (ml.m.x_t - ml.m.base_t) * aspect(ml), extra_blur(ml.m.blur))
+}
+
+/// The weight of strokes `ratio` of the size thick, for a line no face was matched to (digits,
+/// scripts the families don't cover). Fitted on the corpus scans' such lines (126): 4 false
+/// bolds, none missed, against 9 at 0.118.
 fn weight_of(ratio: f64) -> Weight {
-    if ratio > 0.118 {
+    if ratio > 0.13 {
         Weight::Bold
     } else if ratio < 0.06 {
         Weight::Light
@@ -430,37 +462,127 @@ fn weight_of(ratio: f64) -> Weight {
     }
 }
 
-/// The size in pixels of a measured line in a face: from the baseline to the top of its ink,
-/// over the tallest letter's height; kept within reason of its box. When the recognised text has
-/// tall letters (capitals, ascenders) as well as small ones and the ink shows one height only
-/// (its top is about its x-height: a misread, Cyrillic read as Latin say), its x-height over the
-/// face's instead.
-fn size_px(ml: &Measured, metrics: &Metrics) -> f64 {
-    let top = metrics.top(&ml.text);
-    let ink = ml.m.top_t - ml.m.base_t;
-    let xh = ml.m.x_t - ml.m.base_t;
+/// What the size of a measured line in a face is read from (pixels): the x-height band over the
+/// face's x-height (or, for a line without small letters, over its capitals' height), the tall
+/// letters' top over the face's tall letters, and the top of all the ink over the face's tallest
+/// letter (which marks over the letters, an accent or a hat, inflate).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SizeFrom {
+    pub band: Option<f64>,
+    pub tall: Option<f64>,
+    pub top: Option<f64>,
+    /// Whether the text has no small letters (capitals and digits only): its band is theirs.
+    pub caps: bool,
+}
+
+/// Letters whose top in the face is within this share of its x-height are small ([`size_from`]).
+const SMALL_LETTER: (f64, f64) = (0.8, 1.06);
+/// Small letters with an ascender ([`size_from`]).
+const ASCENDERS: &str = "bdfhkltßþðđłħβδζθλξб";
+/// Letters whose top in the face is within this many x-heights are tall (capitals, ascenders;
+/// higher is an accented capital).
+const TALL_LETTER: (f64, f64) = (1.15, 1.75);
+/// How far apart (log ratio) the tall letters' and the x-height band's sizes may be and still be
+/// read together ([`size_px`]).
+const SIZE_AGREE: f64 = 0.1;
+/// The most a size read from the x-height may be over the recognised box's ([`size_from`]).
+const BOX_XH: f64 = 1.1;
+
+/// The evidence for the size of measured line `ml` in `metrics`' face ([`SizeFrom`]).
+fn size_from(ml: &Measured, metrics: &Metrics) -> SizeFrom {
+    let m = &ml.m;
+    let face_xh = metrics.face.as_ref().map_or_else(|| metrics.glyph('x').0, family::x_height);
+    let letters: Vec<f64> = ml.text.chars().filter(|c| c.is_alphanumeric()).map(|c| metrics.glyph(c).0).collect();
+    let small = letters.iter().filter(|t| (SMALL_LETTER.0 * face_xh..=SMALL_LETTER.1 * face_xh).contains(*t)).count();
+    // Tall letters as the ink shows them: capitals, digits and ascenders, not a small letter
+    // whose dot or accent makes it tall in the face (the ink's mark stands apart from it).
+    let mut tall: Vec<f64> = ml
+        .text
+        .chars()
+        .filter(|c| c.is_alphanumeric() && (!c.is_lowercase() || ASCENDERS.contains(*c)))
+        .map(|c| metrics.glyph(c).0)
+        .filter(|t| (TALL_LETTER.0 * face_xh..=TALL_LETTER.1 * face_xh).contains(t))
+        .collect();
+    tall.sort_by(f64::total_cmp);
+    // Read in the face as in the scan when the face draws the text, else by its letters' tops.
+    let face_tall = if tall.is_empty() {
+        None
+    } else {
+        metrics.face.as_ref().and_then(|f| family::face_tall(f, &ml.text)).or_else(|| tall.get(tall.len() / 2).copied())
+    };
+    let band_px = m.x_t - m.base_t;
+    let ok = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
+    // The dense band is the small letters' when the text has enough of them, else the capitals'
+    // (and the capitals' too when, read as an x-height, it would make the text much larger than
+    // its recognised box: a line of mostly capitals and digits).
     let by_box = ml.frame.height / 0.93;
-    let mut size = if top > 0.2 && ink > 0.0 { ink / top } else { by_box * 0.9 };
-    // Small letters in the text too (else the band read as the x-height is the capitals').
-    let small = |face_xh: f64| ml.text.chars().filter(|c| c.is_alphabetic()).any(|c| (0.8 * face_xh..=1.05 * face_xh).contains(&metrics.glyph(c).0));
-    if let Some(face_xh) = metrics.face.as_ref().map(family::x_height)
-        && top > TALL_TEXT * face_xh
-        && xh > 0.0
-        && ink < TALL_TEXT * xh
-        && small(face_xh)
-        // and the band no taller than an x-height of the recognised box's size (the capitals of
-        // a line of digits and capitals are a dense band too).
-        && xh / face_xh <= BOX_XH * by_box
-    {
-        size = size.max(xh / face_xh);
-    }
+    let as_xh = (face_xh > 0.2 && small * 4 >= letters.len() && small > 0).then(|| band_px / face_xh).and_then(ok);
+    let as_caps = face_tall.and_then(|ft| ok(band_px / ft));
+    let band = match (as_xh, as_caps) {
+        (Some(x), Some(c)) if x > BOX_XH * by_box && m.cap_t.is_none() => Some(c),
+        (Some(x), _) => Some(x),
+        (None, c) => c,
+    };
+    let tall_px = m.cap_t.map(|c| c - m.base_t);
+    let tall = match (tall_px, face_tall) {
+        (Some(px), Some(ft)) if small > 0 && ft > 0.2 => ok(px / ft),
+        _ => None,
+    };
+    let top = metrics.top(&ml.text);
+    let ink = m.top_t - m.base_t;
+    let top = (top > 0.2 && ink > 0.0).then(|| ink / top).and_then(ok);
+    SizeFrom { band, tall, top, caps: small == 0 && face_tall.is_some() }
+}
+
+/// The size in pixels of a measured line in a face: from its tall letters' top over the face's
+/// tall letters, the marks over them left out ([`size_from`]; on the corpus scans, whose sizes
+/// are known, the closest reading: a median error of 3%, against 4% from the top of the ink and
+/// 7% from the x-height band, which reads large on coarse scans). Without tall letters to read,
+/// from the top of the ink over the face's tallest letter; when the recognised text has tall
+/// letters the ink lacks (a misread, Cyrillic read as Latin say), its x-height over the face's.
+/// Kept within reason of the recognised box.
+fn size_px(ml: &Measured, metrics: &Metrics) -> f64 {
+    let by_box = ml.frame.height / 0.93;
+    let f = size_from(ml, metrics);
+    let size = match (f.tall, f.band) {
+        // Both read alike: the two together.
+        (Some(t), Some(b)) if (t / b).ln().abs() <= SIZE_AGREE => (t * b).sqrt(),
+        (Some(t), _) => t,
+        // Capitals and digits only: their dense band is their height.
+        (None, Some(b)) if f.caps => b,
+        (None, _) => size_by_top(ml, metrics, f.top.unwrap_or(by_box * 0.9)),
+    };
     size.clamp(by_box * 0.35, by_box * 1.4)
 }
 
-/// Letters taller than this many x-heights are tall ([`size_px`]).
+/// [`size_px`] without tall letters: `top` (the top of the ink over the face's tallest letter),
+/// or the x-height over the face's when the recognised text has tall letters as well as small
+/// ones and the ink shows one height only (its top is about its x-height).
+fn size_by_top(ml: &Measured, metrics: &Metrics, top: f64) -> f64 {
+    let tallest = metrics.top(&ml.text);
+    let ink = ml.m.top_t - ml.m.base_t;
+    let xh = ml.m.x_t - ml.m.base_t;
+    let by_box = ml.frame.height / 0.93;
+    // Small letters in the text too (else the band read as the x-height is the capitals').
+    let small = |face_xh: f64| ml.text.chars().filter(|c| c.is_alphabetic()).any(|c| (0.8 * face_xh..=1.05 * face_xh).contains(&metrics.glyph(c).0));
+    match metrics.face.as_ref().map(family::x_height) {
+        Some(face_xh)
+            if tallest > TALL_TEXT * face_xh
+                && xh > 0.0
+                && ink < TALL_TEXT * xh
+                && small(face_xh)
+                // and the band no taller than an x-height of the recognised box's size (the
+                // capitals of a line of digits and capitals are a dense band too).
+                && xh / face_xh <= BOX_XH * by_box =>
+        {
+            top.max(xh / face_xh)
+        }
+        _ => top,
+    }
+}
+
+/// Letters taller than this many x-heights are tall ([`size_by_top`]).
 const TALL_TEXT: f64 = 1.15;
-/// The most a size read from the x-height may be over the recognised box's ([`size_px`]).
-const BOX_XH: f64 = 1.1;
 
 /// User-space units per pixel along `dir` (a unit vector in pixels) at `at`.
 fn scale_along(scan: &Scan, at: [f64; 2], dir: [f64; 2]) -> f64 {
@@ -510,9 +632,10 @@ struct Style {
     italic: bool,
     weight: Weight,
     serif: bool,
-    /// Size in pixels and in points.
+    /// Size in pixels and in points, and what it was read from (pixels).
     px: f64,
     pt: f64,
+    size_from: SizeFrom,
     ink: [f64; 3],
 }
 
@@ -559,8 +682,8 @@ fn page_weight(scan: &Scan, lines: &[TextLine], ml: &Measured, name: &str, itali
                 .take(WEIGHT_LINES + 1)
                 .filter_map(|l| {
                     let m = measure_line(scan, &visual(l)).ok()?;
-                    let reg = family::face_stroke(&face, &m.text)?;
-                    let q = m.m.stroke / (m.m.x_t - m.m.base_t);
+                    let reg = face_weight(&face, &m)?;
+                    let q = stroke_xh(&m);
                     (q.is_finite() && q > 0.0 && reg > 0.0).then(|| (l.rect, q / reg))
                 })
                 .collect();
@@ -580,9 +703,10 @@ fn page_weight(scan: &Scan, lines: &[TextLine], ml: &Measured, name: &str, itali
 /// Whether a line is bold: its strokes over its x-height (`q`) against what its face gives the
 /// same text in regular and bold (`face`), both past the geometric middle (times
 /// [`BOLD_MARGIN`]) as they stand and relative to the page's own weight (`page`, a line of the
-/// page's usual weight reading as its regular; within [`PAGE_WEIGHT`]). Fitted on the corpus
-/// scans: 31 false bolds of 598 regular lines and 32 bold lines missed of 121, against 75 and
-/// 28 from the stroke over the size alone.
+/// page's usual weight reading as its regular; within [`PAGE_WEIGHT`]). The face's strokes are
+/// read the scan's way, at its resolution and through its blur ([`face_weight`]). Fitted on the
+/// corpus scans' lines with a matched face (566): 6 false bolds and 8 bold lines missed, against
+/// 51 and 13 from the old reading (whole-pixel runs, faces drawn sharp at 40 pixels).
 fn bold_by_face(q: f64, face: [f64; 2], page: Option<f64>) -> Option<bool> {
     let [reg, bold] = face;
     if !(reg > 0.0 && bold > reg && q.is_finite()) {
@@ -593,8 +717,10 @@ fn bold_by_face(q: f64, face: [f64; 2], page: Option<f64>) -> Option<bool> {
     Some(q > mid && q / rho > mid)
 }
 
-const BOLD_MARGIN: f64 = 0.9;
-const PAGE_WEIGHT: (f64, f64) = (0.6, 1.6);
+const BOLD_MARGIN: f64 = 0.97;
+/// Strokes thicker than this share of the x-height (as read) are heavy to [`look::Measure::serif`].
+const HEAVY_STROKE: f64 = 0.24;
+const PAGE_WEIGHT: (f64, f64) = (0.8, 1.25);
 
 /// `ml`'s style as measured (and as `style` overrides it). With the page's lines (`page`), its
 /// family is matched and its weight weighed against theirs; without, it only lends a paragraph
@@ -604,9 +730,10 @@ fn resolve_style(scan: &Scan, ml: &Measured, style: &BlockStyle, page: Option<&[
         return stored_style(scan, ml, look, style);
     }
     let match_family = page.is_some();
-    let serif = ml.m.serif();
+    // Heavy strokes (a bold line's) read with less contrast, serif or not.
+    let serif = ml.m.serif(stroke_xh(ml) > HEAVY_STROKE);
     let provisional = Metrics::new(None, if serif { Family::Times } else { Family::Helvetica }, false);
-    let weight = weight_of(ml.m.stroke / size_px(ml, &provisional).max(1e-6));
+    let weight = weight_of(stroke_across(ml) / size_px(ml, &provisional).max(1e-6));
     let italic0 = ml.m.italic();
     let load = |name: &str, bold: bool, italic: bool| styled_face(name, bold, italic);
     let families = if !match_family || style.family.is_some() {
@@ -631,14 +758,13 @@ fn resolve_style(scan: &Scan, ml: &Measured, style: &BlockStyle, page: Option<&[
         _ => face_name(family),
     };
     let face_stroke = matched.and_then(|(name, _)| {
-        let text = ml.text.as_str();
-        let reg = styled_face(name, false, italic0).and_then(|f| family::face_stroke(&f, text))?;
-        let bold = styled_face(name, true, italic0).and_then(|f| family::face_stroke(&f, text))?;
+        let reg = styled_face(name, false, italic0).and_then(|f| face_weight(&f, ml))?;
+        let bold = styled_face(name, true, italic0).and_then(|f| face_weight(&f, ml))?;
         Some([reg, bold])
     });
     // The weight, from the face's own strokes when a family matched.
     let mut page_ref = None;
-    let q = ml.m.stroke / (ml.m.x_t - ml.m.base_t).max(1e-6);
+    let q = stroke_xh(ml);
     let by_face = match (matched, face_stroke, page) {
         (Some((name, _)), Some(fs), Some(lines)) => {
             let pw = page_weight(scan, lines, ml, name, italic0);
@@ -660,8 +786,9 @@ fn resolve_style(scan: &Scan, ml: &Measured, style: &BlockStyle, page: Option<&[
     let metrics = Metrics::new(styled_face(face, bold, italic), family, bold);
     let px = size_px(ml, &metrics);
     let pt = px * scale_along(scan, ml.frame.o, ml.frame.ay);
+    let size_from = size_from(ml, &metrics);
     let ink = ml.m.ink.map(|v| f64::from(v / 255.0).clamp(0.0, 1.0));
-    Style { family, face, families, face_stroke, page_weight: page_ref, bold, italic, weight, serif, px, pt, ink }
+    Style { family, face, families, face_stroke, page_weight: page_ref, bold, italic, weight, serif, px, pt, size_from, ink }
 }
 
 /// The style of a line an earlier vector edit drew, from the look it stored.
@@ -695,6 +822,7 @@ fn stored_style(scan: &Scan, ml: &Measured, look: &stored::StoredLook, style: &B
         serif: look.serif,
         px,
         pt: look.size,
+        size_from: SizeFrom::default(),
         ink: look.ink,
     }
 }
@@ -720,10 +848,10 @@ pub fn scan_look(doc: &Document, page: usize, line: usize) -> Result<ScanLook, E
         ink: st.ink,
         size: st.pt,
         weight: st.weight,
-        stroke: ml.m.stroke / st.px.max(1e-6),
+        stroke: stroke_across(&ml) / st.px.max(1e-6),
         serif: st.serif,
         feet: ml.m.serif_feet,
-        contrast: ml.m.stroke_v.map(|v| v / ml.m.stroke.max(1e-9)),
+        contrast: ml.m.stroke_v.map(|v| v / ml.m.stroke_read.max(1e-9)),
         italic: ml.m.italic(),
         slant: ml.m.slant.unwrap_or(0.0).atan().to_degrees() * if mirrored { -1.0 } else { 1.0 },
         baseline: origin,
@@ -747,8 +875,13 @@ pub fn scan_look(doc: &Document, page: usize, line: usize) -> Result<ScanLook, E
                 stretch: f.stretch,
             })
             .collect(),
-        stroke_xh: ml.m.stroke / (ml.m.x_t - ml.m.base_t).max(1e-6),
+        stroke_xh: stroke_xh(&ml),
         face_stroke: st.face_stroke,
+        page_weight: st.page_weight,
+        size_from: {
+            let k = scale_along(&scan, ml.frame.o, ml.frame.ay);
+            [st.size_from.band, st.size_from.tall, st.size_from.top].map(|v| v.map(|v| v * k))
+        },
     })
 }
 
@@ -1129,8 +1262,8 @@ pub(crate) fn edit(
             let bold_line = |m: &Measured, s: &Style| {
                 face.as_ref()
                     .and_then(|(r, b)| {
-                        let fs = [family::face_stroke(r, &m.text)?, family::face_stroke(b, &m.text)?];
-                        bold_by_face(m.m.stroke / (m.m.x_t - m.m.base_t).max(1e-6), fs, st.page_weight)
+                        let fs = [face_weight(r, m)?, face_weight(b, m)?];
+                        bold_by_face(stroke_xh(m), fs, st.page_weight)
                     })
                     .unwrap_or(s.bold)
             };
@@ -1449,7 +1582,7 @@ fn finish(
         // reaching in are told apart by `erase`.
         let h = ml.frame.height;
         let below = (ml.m.base_t - 0.45 * st.px).max(-0.35 * h).min(ml.m.bottom_t - 2.0);
-        let above = (ml.m.base_t + 1.05 * st.px).min(1.35 * h).max(ml.m.top_t + 2.0);
+        let above = (ml.m.base_t + 1.05 * st.px).min(1.35 * h).max(ml.m.top_t + (0.1 * h).max(2.0));
         let t = (below, above);
         look::erase(&mut scan.raster, &ml.frame, (a.0, b.1), lim, t, &ml.m, &mut rng);
         let corners = [(lim.0, t.0), (lim.1, t.0), (lim.0, t.1), (lim.1, t.1)].map(|(s, t)| scan.to_user(ml.frame.at(s, ml.m.t_at(s, t))));
@@ -1469,7 +1602,7 @@ fn finish(
         }
         let h = ml.frame.height;
         let below = (ml.m.base_t - 0.45 * st.px).max(-0.35 * h).min(ml.m.bottom_t - 2.0);
-        let above = (ml.m.base_t + 1.05 * st.px).min(1.35 * h).max(ml.m.top_t + 2.0);
+        let above = (ml.m.base_t + 1.05 * st.px).min(1.35 * h).max(ml.m.top_t + (0.1 * h).max(2.0));
         let lim = (mv.span.0 - 0.3 * em, mv.span.1 + 0.6 * em);
         if let Some(mask) = look::ink_mask(&scan.raster, &ml.frame, mv.span, lim, (below, above), &ml.m) {
             look::move_ink(&mut scan.raster, &mask, (shift.0 as i64, shift.1 as i64), &ml.m, &mut rng);
@@ -1499,9 +1632,18 @@ fn finish(
         let tilt = (1.0 + b * b).sqrt();
         let up = [(ml0.frame.ay[0] - b * ml0.frame.ax[0]) / tilt, (ml0.frame.ay[1] - b * ml0.frame.ax[1]) / tilt];
         let xh = (ml0.m.x_t - ml0.m.base_t).max(1.0);
+        // The face's own stroke for the line's text (the letters the scan's stroke was read
+        // over), at the size and set width drawn: a few new letters' runs (an e's bar, an S's
+        // spine) say little about the face's stems.
+        let own = metrics.face.as_ref().zip(runs.first()).and_then(|(face, run)| {
+            let q = family::face_stroke(face, &ml0.text, family::STROKE_XH, 0.0)?;
+            let em = em_along(scan, ml0, st) * run.shrink;
+            Some(q * family::x_height(face) * em * run.scale)
+        });
         let look = ink::InkLook {
             blur: extra_blur(ml0.m.blur),
             stroke: Some(ml0.m.stroke),
+            own,
             origin: ml0.frame.at(s0, a + b * s0),
             up,
             band: (0.25 * xh, 0.75 * xh),

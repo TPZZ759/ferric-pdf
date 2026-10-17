@@ -1093,7 +1093,7 @@ fn face_scan(face: &Face, text: &str) -> Document {
         pen += adv;
     }
     let placed: Vec<ink::Placed> = glyphs.iter().map(|(g, m)| ink::Placed { glyph: g, to_px: *m }).collect();
-    let look = ink::InkLook { blur: 0.4, stroke: None, origin: [0.0, base], up: [0.0, -1.0], band: (0.0, 0.0) };
+    let look = ink::InkLook { blur: 0.4, stroke: None, own: None, origin: [0.0, base], up: [0.0, -1.0], band: (0.0, 0.0) };
     let grid = ink::coverage(&placed, &look, w, h).unwrap();
     let mut px = vec![PAPER; w * h];
     for gy in 0..grid.h {
@@ -1754,4 +1754,195 @@ fn a_piece_of_the_last_letter_past_the_word_s_ink_is_erased_too() {
     assert!(!has_ink(&after.data, 600, [150, 30, 290, 76]), "the broken-off piece goes with the word");
     let (_, outside) = diff(&px, &after.data, 600, [148, 20, 299, 82]);
     assert_eq!(outside, 0, "\"Hello\" and the second line keep their pixels");
+}
+
+/// How a synthetic one-line scan is drawn ([`synth_scan`]).
+struct Synth<'a> {
+    face: &'a Face,
+    text: &'a str,
+    /// Pixels to the em across the line, and pixels along it per pixel across (2 on a
+    /// 200 × 100 dpi fax).
+    em: f64,
+    aspect: f64,
+    /// The edge softness (Gaussian σ, pixels).
+    blur: f64,
+    /// Marks drawn over letters but not recognised: (index of the letter in `text`, the mark,
+    /// how far it is raised, em).
+    marks: &'a [(usize, char, f64)],
+    /// The paper and the ink, and a band of another colour behind the text (white-on-black
+    /// headings): its colour.
+    paper: u8,
+    ink: u8,
+    band: Option<u8>,
+}
+
+impl Synth<'_> {
+    fn new<'a>(face: &'a Face, text: &'a str, em: f64) -> Synth<'a> {
+        Synth { face, text, em, aspect: 1.0, blur: 0.4, marks: &[], paper: PAPER, ink: INK, band: None }
+    }
+}
+
+/// Points per pixel across the line of [`synth_scan`]'s pictures: 50 pixels to the em is 12 pt.
+const SYNTH_PT: f64 = 0.24;
+
+/// A one-line scan drawn as `s` says, with its recognised words over it (their boxes from the
+/// face's advances, as an OCR engine would find them).
+fn synth_scan(s: &Synth) -> Document {
+    let (em, k) = (s.em, s.aspect);
+    let base = 2.0 * em;
+    let x0 = 0.4 * em * k;
+    let mut glyphs = Vec::new();
+    let mut words: Vec<(String, f64, f64)> = Vec::new();
+    let mut pen = x0;
+    for (i, c) in s.text.chars().enumerate() {
+        let g = s.face.glyph(c).unwrap_or(GlyphPath { ops: Vec::new(), advance: 0.25, bbox: [0.0; 4] });
+        let adv = g.advance * em * k;
+        if c.is_whitespace() {
+            words.push((String::new(), pen + adv, pen + adv));
+        } else {
+            match words.last_mut() {
+                Some(wd) if !wd.0.is_empty() || wd.1 == wd.2 => {
+                    wd.0.push(c);
+                    wd.2 = pen + adv;
+                }
+                _ => words.push((c.to_string(), pen, pen + adv)),
+            }
+        }
+        for (_, mark, raise) in s.marks.iter().filter(|m| m.0 == i) {
+            if let Some(mg) = s.face.glyph(*mark) {
+                // Centred over the letter.
+                let dx = (adv - mg.advance * em * k) / 2.0;
+                glyphs.push((mg, Matrix([em * k / 1000.0, 0.0, 0.0, -em / 1000.0, pen + dx, base - raise * em])));
+            }
+        }
+        glyphs.push((g, Matrix([em * k / 1000.0, 0.0, 0.0, -em / 1000.0, pen, base])));
+        pen += adv;
+    }
+    let (w, h) = ((pen + x0).ceil() as usize, (3.0 * em).ceil() as usize);
+    let placed: Vec<ink::Placed> = glyphs.iter().map(|(g, m)| ink::Placed { glyph: g, to_px: *m }).collect();
+    let look = ink::InkLook { blur: s.blur, stroke: None, own: None, origin: [0.0, base], up: [0.0, -1.0], band: (0.0, 0.0) };
+    let grid = ink::coverage(&placed, &look, w, h).unwrap();
+    let mut px = vec![s.paper; w * h];
+    let (band_top, band_bottom) = ((base - 1.15 * em).max(0.0) as usize, ((base + 0.45 * em) as usize).min(h));
+    if let Some(b) = s.band {
+        for y in band_top..band_bottom {
+            px[y * w..(y + 1) * w].fill(b);
+        }
+    }
+    for gy in 0..grid.h {
+        for gx in 0..grid.w {
+            let (x, y) = (grid.x0 as usize + gx, grid.y0 as usize + gy);
+            let c = grid.v[gy * grid.w + gx];
+            let under = f32::from(px[y * w + x]);
+            px[y * w + x] = (under * (1.0 - c) + f32::from(s.ink) * c).round() as u8;
+        }
+    }
+    let (sx, sy) = (SYNTH_PT / k, SYNTH_PT);
+    let page_h = h as f64 * sy;
+    let mut layer = String::from("/OCR BMC\nBT\n3 Tr\n/PCHelv 1 Tf\n");
+    for (text, a, b) in words.iter().filter(|wd| !wd.0.is_empty()) {
+        let (top, bottom) = (base - 0.75 * em, base + 0.21 * em);
+        let (ox, oy) = (a * sx, page_h - bottom * sy);
+        let (across, up) = ((b - a) * sx, (bottom - top) * sy);
+        let em_pt = up / 0.93;
+        let width = pdfcraft_fonts::helvetica_width(text, 1.0);
+        layer.push_str(&format!(
+            "{} 0 0 {} {} {} Tm ({}) Tj\n",
+            num(across / width),
+            num(em_pt),
+            num(ox),
+            num(oy + em_pt * 0.21),
+            win_ansi_literal(text)
+        ));
+    }
+    layer.push_str("ET\nEMC\n");
+    let (pw, ph) = (w as f64 * sx, page_h);
+    scan_pdf(
+        (pw, ph),
+        &format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"),
+        &pdfcraft_filters::encode_flate(&px),
+        &format!("{pw} 0 0 {ph} 0 0 cm"),
+        &layer,
+        &[],
+    )
+}
+
+#[test]
+fn marks_over_letters_and_coarse_pixels_leave_the_size_true() {
+    // A hat over θ (raised well above the letters, as in θ̂), on a fine scan and on a coarse one
+    // (25 pixels to the em, 12 pt at 150 dpi): the size is read from the letters themselves,
+    // within 5% of the size drawn, where the top of the ink read it 20% large.
+    let Some(face) = model_face("lookalike-tinos-regular.ttf", "Tinos") else {
+        eprintln!("skipped: no Tinos in PDFCRAFT_MODELS");
+        return;
+    };
+    let text = "We study the distribution of the estimator θn obtained by minimising risk";
+    let hat = text.chars().position(|c| c == 'θ').unwrap();
+    for (em, marks) in [(50.0, &[(hat, '^', 0.45)][..]), (25.0, &[(hat, '^', 0.45)][..]), (25.0, &[][..])] {
+        let doc = synth_scan(&Synth { marks, ..Synth::new(&face, text, em) });
+        let look = scan_look(&doc, 0, 0).unwrap();
+        let want = em * SYNTH_PT;
+        assert!((look.size / want - 1.0).abs() < 0.05, "{em} px/em, marks {marks:?}: {} vs {want} ({:?})", look.size, look.size_from);
+    }
+}
+
+#[test]
+fn a_line_of_capitals_and_digits_is_sized_by_their_height() {
+    // Digits with feet and capitals with bars: their bars are the densest rows, never their
+    // height; nor is a line of mostly capitals read as small letters.
+    let Some(face) = model_face("lookalike-carlito-regular.ttf", "Carlito") else {
+        eprintln!("skipped: no Carlito in PDFCRAFT_MODELS");
+        return;
+    };
+    for text in ["12 2021 114", "Cambridge CB2 1TN", "INVOICE TOTAL"] {
+        let look = scan_look(&synth_scan(&Synth::new(&face, text, 50.0)), 0, 0).unwrap();
+        assert!((look.size / 12.0 - 1.0).abs() < 0.08, "{text}: {} ({:?})", look.size, look.size_from);
+    }
+}
+
+/// The ink (paper 0, ink 1, summed) of grey pixels `px` (`w` wide) in columns `x0..x1`.
+fn ink_in(px: &[u8], w: usize, (x0, x1): (usize, usize)) -> f64 {
+    px.chunks(w)
+        .flat_map(|row| row.get(x0..x1.min(w)).unwrap_or_default())
+        .map(|v| f64::from(PAPER.saturating_sub(*v)) / f64::from(PAPER - INK))
+        .sum()
+}
+
+#[test]
+fn thin_strokes_of_a_coarse_scan_read_regular_and_new_letters_are_as_thin() {
+    // Carlito at 14 pixels to the em (10 pt at 100 dpi), slightly soft: stems of 1.2 pixels,
+    // which a count of dark pixels reads as 2 (bold). The line reads regular, and its last word
+    // drawn into the scan, reversed, holds as much ink as it did (within 15%), not half as much
+    // again.
+    let Some(face) = model_face("lookalike-carlito-regular.ttf", "Carlito") else {
+        eprintln!("skipped: no Carlito in PDFCRAFT_MODELS");
+        return;
+    };
+    let text = "Meridian Documents";
+    let em = 14.0;
+    let mut doc = synth_scan(&Synth { blur: 0.3, ..Synth::new(&face, text, em) });
+    let look = scan_look(&doc, 0, 0).unwrap();
+    assert_ne!(look.weight, Weight::Bold, "stroke {} vs {:?}", look.stroke_xh, look.face_stroke);
+    let (before, _) = image_pixels(&doc);
+    let split = (0.4 * em + text.split(' ').next().unwrap().chars().map(|c| face.advance(c).unwrap_or(0.5)).sum::<f64>() * em) as usize;
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face.clone()));
+    edit_scanned(&mut doc, 0, 0, Some(1), "Stnemucod", &BlockStyle { scan_ink: Some(ScanInk::Raster), ..Default::default() }).unwrap();
+    let (after, _) = image_pixels(&doc);
+    let (a, b) = (ink_in(&before.data, before.w, (split, before.w)), ink_in(&after.data, after.w, (split, after.w)));
+    assert!((b / a - 1.0).abs() < 0.15, "ink {a:.1} before, {b:.1} after");
+}
+
+#[test]
+fn strokes_on_oblong_pixels_are_weighed_across_the_line() {
+    // A 200 × 100 dpi fax: a stroke is twice as many pixels along the line as across it. Regular
+    // reads regular, bold bold.
+    for (file, bold) in [("lookalike-carlito-regular.ttf", false), ("lookalike-carlito-bold.ttf", true)] {
+        let Some(face) = model_face(file, file) else {
+            eprintln!("skipped: no {file} in PDFCRAFT_MODELS");
+            return;
+        };
+        let text = "The committee reviewed the quarterly figures and found them sound";
+        let look = scan_look(&synth_scan(&Synth { aspect: 2.0, ..Synth::new(&face, text, 20.0) }), 0, 0).unwrap();
+        assert_eq!(look.weight == Weight::Bold, bold, "{file}: stroke {} vs {:?}", look.stroke_xh, look.face_stroke);
+    }
 }

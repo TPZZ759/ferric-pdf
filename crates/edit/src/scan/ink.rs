@@ -275,6 +275,9 @@ pub(crate) struct InkLook {
     /// baseline's start, the unit vector up the letters (pixels) and the x-height band (`t`
     /// from the baseline), for the new letters' own stroke.
     pub stroke: Option<f64>,
+    /// The letters' own stroke (pixels) as drawn, when known from more letters than these (else
+    /// read from them).
+    pub own: Option<f64>,
     pub origin: [f64; 2],
     pub up: [f64; 2],
     pub band: (f64, f64),
@@ -312,7 +315,7 @@ pub(crate) fn coverage(glyphs: &[Placed], look: &InkLook, w_img: usize, h_img: u
     // As heavy as the scan's letters: grown or thinned on the fine grid by half the difference
     // between the strokes on each side (at most a pixel and a half).
     if let Some(target) = look.stroke
-        && let Some(own) = median_run(&mask, (fw, fh, ss), (x0, y0), look)
+        && let Some(own) = look.own.or_else(|| median_run(&mask, (fw, fh, ss), (x0, y0), look))
     {
         let by = ((target - own) / 2.0 * ss as f64).round().clamp(-1.5 * ss as f64, 1.5 * ss as f64) as i64;
         morph(&mut mask, fw, fh, by);
@@ -388,7 +391,7 @@ mod tests {
         // column half covered.
         let g = square(1000.0);
         let m = Matrix([0.0045, 0.0, 0.0, -0.0045, 2.0, 6.5]);
-        let look = InkLook { blur: 0.0, stroke: None, origin: [0.0; 2], up: [0.0, -1.0], band: (0.0, 0.0) };
+        let look = InkLook { blur: 0.0, stroke: None, own: None, origin: [0.0; 2], up: [0.0, -1.0], band: (0.0, 0.0) };
         let grid = coverage(&[Placed { glyph: &g, to_px: m }], &look, 20, 20).unwrap();
         let at = |x: i64, y: i64| grid.v[((y - grid.y0) as usize) * grid.w + (x - grid.x0) as usize];
         assert!((at(3, 4) - 1.0).abs() < 1e-6, "{}", at(3, 4));
@@ -410,7 +413,7 @@ mod tests {
         // A vertical bar 2 px wide; asked for 4 px it gains a pixel on each side.
         let g = GlyphPath { ops: b"0 0 m 200 0 l 200 1000 l 0 1000 l h".to_vec(), advance: 1.0, bbox: [0.0, 0.0, 200.0, 1000.0] };
         let m = Matrix([0.01, 0.0, 0.0, -0.01, 5.0, 15.0]);
-        let look = InkLook { blur: 0.0, stroke: Some(4.0), origin: [0.0, 15.0], up: [0.0, -1.0], band: (2.0, 8.0) };
+        let look = InkLook { blur: 0.0, stroke: Some(4.0), own: None, origin: [0.0, 15.0], up: [0.0, -1.0], band: (2.0, 8.0) };
         let grid = coverage(&[Placed { glyph: &g, to_px: m }], &look, 30, 30).unwrap();
         let row: f32 = (0..grid.w).map(|x| grid.v[(10 - grid.y0 as usize) * grid.w + x]).sum();
         assert!((row - 4.0).abs() < 0.3, "{row}");
@@ -430,7 +433,7 @@ mod calibration {
         let bar = GlyphPath { ops: b"0 0 m 430 0 l 430 1000 l 0 1000 l h".to_vec(), advance: 1.0, bbox: [0.0, 0.0, 430.0, 1000.0] };
         let placed: Vec<Placed> =
             (0..30).map(|i| Placed { glyph: &bar, to_px: Matrix([0.01, 0.0, 0.0, -0.04, 20.0 + i as f64 * 11.7, 50.0]) }).collect();
-        let look = InkLook { blur, stroke: None, origin: [0.0, 50.0], up: [0.0, -1.0], band: (0.0, 0.0) };
+        let look = InkLook { blur, stroke: None, own: None, origin: [0.0, 50.0], up: [0.0, -1.0], band: (0.0, 0.0) };
         let g = coverage(&placed, &look, w, h).unwrap();
         let mut data = vec![230u8; w * h];
         for gy in 0..g.h {
