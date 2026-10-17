@@ -178,9 +178,12 @@ const MAX_CELLS: f64 = 4.0e6;
 pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<Measure> {
     let h = line.height;
     let (pad_t, pad_s) = (0.35 * h, 0.5 * h);
-    let (s0, s1, t0, t1) = (-pad_s, line.len + pad_s, -pad_t, h + pad_t);
-    let area = (s1 - s0) * (t1 - t0);
+    let area = (line.len + 2.0 * pad_s) * (h + 2.0 * pad_t);
     let step = (area / MAX_CELLS).sqrt().max(1.0);
+    // Along the line the patch reaches [`ALIGN_REACH`] further, a whole number of cells, to find
+    // letters the recognised boxes sit off ([`align_boxes`]); only the ink there is read.
+    let extra = (ALIGN_REACH * h / step).ceil() * step;
+    let (s0, s1, t0, t1) = (-pad_s - extra, line.len + pad_s + extra, -pad_t, h + pad_t);
     let cols = ((s1 - s0) / step).ceil() as usize;
     let rows = ((t1 - t0) / step).ceil() as usize;
     if cols == 0 || rows == 0 {
@@ -198,7 +201,8 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
     }
     // The ring: outside the box (by a tenth of its height), inside the patch.
     let margin = 0.1 * h;
-    let in_ring = |s: f64, t: f64| t > h + margin || t < -margin || s < -margin || s > line.len + margin;
+    let in_ring =
+        |s: f64, t: f64| (-pad_s..=line.len + pad_s).contains(&s) && (t > h + margin || t < -margin || s < -margin || s > line.len + margin);
     let mut ring: Vec<(f32, usize)> = Vec::new();
     for row in 0..rows {
         for c in 0..cols {
@@ -457,10 +461,12 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
     // columns of ink and gaps narrower than a letter's spacing, up to half way to the next box.
     let inked_col = |c: usize| rows_in.iter().any(|&row| ink_at(row, c) && (base_t..=x_t).contains(&tp(row, c)));
     let tol = (0.25 * (x_t - base_t)).max(step);
+    let inked_cols: Vec<bool> = (0..cols).map(inked_col).collect();
+    let words = &align_boxes(words, &inked_cols, &s_of, step, ALIGN_REACH * h);
     let mut out_words = Vec::with_capacity(words.len());
     for (wi, &(ws0, ws1)) in words.iter().enumerate() {
-        let wc: Vec<usize> = cols_in.iter().copied().filter(|&c| (ws0..=ws1).contains(&s_of(c))).collect();
-        let mut inked: Vec<usize> = wc.iter().copied().filter(|&c| inked_col(c)).collect();
+        let wc: Vec<usize> = (0..cols).filter(|&c| (ws0..=ws1).contains(&s_of(c))).collect();
+        let mut inked: Vec<usize> = wc.iter().copied().filter(|&c| inked_cols.get(c).copied().unwrap_or(false)).collect();
         // A recognised box often reaches over the last letter of the word before or the first
         // of the word after: ink at the box's ends cut off by a word space (wider than half
         // the x-height), and narrower than the rest, belongs to the neighbour.
@@ -495,7 +501,7 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
                 if s < left_lim || s > right_lim || (s - s_of(last)).abs() > tol {
                     break;
                 }
-                if inked_col(cu) {
+                if inked_cols.get(cu).copied().unwrap_or(false) {
                     last = cu;
                 }
             }
@@ -533,6 +539,60 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         s_ref,
         words: out_words,
     })
+}
+
+/// How far (in line heights) recognised boxes may sit off their letters along the line and still
+/// be found ([`align_boxes`]).
+const ALIGN_REACH: f64 = 0.7;
+/// The stretches of the boxes tried ([`align_boxes`]): a text layer set in other metrics than the
+/// scan's letters.
+const ALIGN_STRETCH: [f64; 7] = [0.94, 0.96, 0.98, 1.0, 1.02, 1.04, 1.06];
+
+/// Where the recognised words' boxes (`s` ranges along the line) match the letters best: the
+/// shift (up to `reach`) and stretch (about the first box's start, [`ALIGN_STRETCH`]) that puts
+/// the most inked columns (`inked`, cell `c` at `s_of(c)`) inside the boxes and the fewest in the
+/// gaps between them. A text layer written for another rendering of the page, or shifted, sits
+/// off the letters; erasing and redrawing where it says would cut words in two. The boxes stay as
+/// they are unless another fit is clearly better (by a tenth of the line's inked columns and at
+/// least three).
+pub(crate) fn align_boxes(words: &[(f64, f64)], inked: &[bool], s_of: &dyn Fn(usize) -> f64, step: f64, reach: f64) -> Vec<(f64, f64)> {
+    let boxes: Vec<(f64, f64)> = words.iter().copied().filter(|w| w.1 > w.0).collect();
+    let (Some(first), Some(last)) = (boxes.first().map(|b| b.0), boxes.iter().map(|b| b.1).reduce(f64::max)) else { return words.to_vec() };
+    if boxes.windows(2).any(|w| w[1].0 < w[0].0) || !(reach.is_finite() && reach > 0.0 && step > 0.0) {
+        return words.to_vec();
+    }
+    // +1 for an inked column inside a box, -1 inside a gap between boxes, 0 outside the line.
+    let weight = |s: f64| -> i64 {
+        if s < first || s > last {
+            return 0;
+        }
+        let i = boxes.partition_point(|b| b.0 <= s);
+        match i.checked_sub(1).and_then(|j| boxes.get(j)) {
+            Some(b) if s <= b.1 => 1,
+            _ => -1,
+        }
+    };
+    let ink: Vec<f64> = inked.iter().enumerate().filter(|(_, v)| **v).map(|(c, _)| s_of(c)).collect();
+    let score = |k: f64, d: f64| -> i64 { ink.iter().map(|&s| weight(first + (s - d - first) / k)).sum() };
+    let here = score(1.0, 0.0);
+    let line_ink = ink.iter().filter(|s| (first..=last).contains(*s)).count() as i64;
+    let shift = step.max(reach / 24.0);
+    let n = (reach / shift).floor() as i64;
+    let mut best = (here, 1.0, 0.0);
+    for &k in &ALIGN_STRETCH {
+        for i in -n..=n {
+            let d = i as f64 * shift;
+            let v = score(k, d);
+            if v > best.0 {
+                best = (v, k, d);
+            }
+        }
+    }
+    let (v, k, d) = best;
+    if v - here < (line_ink / 10).max(3) {
+        return words.to_vec();
+    }
+    words.iter().map(|&(a, b)| if b > a { (first + (a - first) * k + d, first + (b - first) * k + d) } else { (a, b) }).collect()
 }
 
 /// Where a line's letters were (frame pixels), for a line whose ink is no longer in the scan

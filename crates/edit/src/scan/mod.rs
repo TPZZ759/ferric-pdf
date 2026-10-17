@@ -823,11 +823,48 @@ pub fn edit_scanned(
 /// the right).
 fn visual(line: &TextLine) -> TextLine {
     let mut l = line.clone();
+    if !l.rtl {
+        l.words = l.words.iter().flat_map(|w| split_shown(w, &l.base_font)).collect();
+    }
     let Some(first) = l.words.first() else { return l };
     let along = sub(first.quad[1], first.quad[0]);
     let key = |w: &ShownWord| dot(add(w.quad[0], w.quad[1]), along);
     l.words.sort_by(|a, b| key(a).total_cmp(&key(b)));
     l
+}
+
+/// Most words one drawn word is split into ([`split_shown`]).
+const MAX_PIECES: usize = 512;
+
+/// A drawn word that holds several words (an OCR layer that writes a whole line with one `Tj`)
+/// as one piece per word: its box divided by the widths of its text in its font (standard
+/// metrics, Helvetica's for a font without them), each piece one word, all of them standing for
+/// the same operator (its position and advance, so the layer is rewritten as before). The ink
+/// found under each piece ([`look::measure`]) puts the boundaries right where the widths don't.
+fn split_shown(w: &ShownWord, font: &str) -> Vec<ShownWord> {
+    let text = w.text.as_str();
+    let pieces: Vec<(usize, &str)> = text.split_whitespace().map(|p| (p.as_ptr() as usize - text.as_ptr() as usize, p)).collect();
+    if pieces.len() < 2 || pieces.len() > MAX_PIECES {
+        return vec![w.clone()];
+    }
+    let width = |s: &str| pdfcraft_fonts::pdf::standard_text_width(font, s, 1.0);
+    let total = width(text);
+    if !(total.is_finite() && total > 0.0) {
+        return vec![w.clone()];
+    }
+    let [bl, br, tl] = w.quad;
+    let along = sub(br, bl);
+    let up = sub(tl, bl);
+    pieces
+        .into_iter()
+        .map(|(at, p)| {
+            let a = text.get(..at).map_or(0.0, width) / total;
+            let b = a + width(p) / total;
+            let start = add(bl, mul(along, a));
+            let end = add(bl, mul(along, b));
+            ShownWord { text: p.to_string(), quad: [start, end, add(start, up)], ..w.clone() }
+        })
+        .collect()
 }
 
 /// The drawn words (in page order, see [`visual`]) that make up word `word` of a scanned line, counting

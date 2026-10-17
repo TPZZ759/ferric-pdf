@@ -1343,3 +1343,80 @@ fn a_page_image_is_decoded_once_and_the_edited_one_is_kept_decoded() {
     let (_, outside) = diff(&before, &image_pixels(&a).0.data, 600, [30, 90, 165, 152]);
     assert_eq!(outside, 0);
 }
+
+/// [`flate_scan`]'s picture under another text layer (`layer` words, in image pixels).
+fn flate_scan_with(layer: &[Word]) -> (Document, Vec<u8>) {
+    let px = draw(600, 200, &two_lines(), 0);
+    let doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &ocr_layer(layer, 0.5, 100.0),
+        &[],
+    );
+    (doc, px)
+}
+
+/// Whether the picture has ink (darker than half way to the paper) in the pixel box `b`.
+fn has_ink(px: &[u8], w: usize, b: [usize; 4]) -> bool {
+    (b[1]..=b[3]).any(|y| (b[0]..=b[2]).any(|x| px.get(y * w + x).is_some_and(|v| *v < 128)))
+}
+
+#[test]
+fn a_line_drawn_by_one_operator_is_edited_word_by_word() {
+    // An OCR layer that writes each line with one `Tj`: its words are found in the picture, and
+    // a word of it is repainted alone.
+    let (mut doc, before) = flate_scan_with(&[
+        Word { text: "Hello world", px: [40.0, 34.0, 260.0, 76.0] },
+        Word { text: "Second line", px: [40.0, 104.0, 230.0, 146.0] },
+    ]);
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    let line = &crate::text_lines(&doc, 0).unwrap()[0];
+    assert_eq!(line.words.len(), 1);
+    assert_eq!(word_range(line, 1), Some(1..2));
+    crate::replace_word(&mut doc, 0, 0, 1, "earth").unwrap();
+    let (after, _) = image_pixels(&doc);
+    let (inside, outside) = diff(&before, &after.data, 600, [148, 20, 275, 82]);
+    assert!(inside > 100);
+    assert_eq!(outside, 0, "\"Hello\" keeps its pixels");
+    assert!(!has_ink(&after.data, 600, [150, 30, 270, 76]), "all of \"world\" is erased");
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned)).collect();
+    assert!(texts.contains(&("Hello", true)) && texts.contains(&("earth", false)) && texts.contains(&("Second line", true)), "{texts:?}");
+    // The same through the paragraph: one word changed is that word repainted.
+    let (mut doc, before) = flate_scan_with(&[
+        Word { text: "Hello world", px: [40.0, 34.0, 260.0, 76.0] },
+        Word { text: "Second line", px: [40.0, 104.0, 230.0, 146.0] },
+    ]);
+    crate::replace_block(&mut doc, 0, 0, "Hello earth Second line").unwrap();
+    let (_, outside) = diff(&before, &image_pixels(&doc).0.data, 600, [148, 20, 275, 82]);
+    assert_eq!(outside, 0);
+}
+
+#[test]
+fn a_text_layer_off_its_letters_is_lined_up_with_them() {
+    // Every recognised box 24 pixels (12 pt) right of its letters: the word repainted is the
+    // letters' word, wholly, and its neighbour is left alone.
+    let shifted = |w: &Word| Word { text: w.text, px: [w.px[0] + 24.0, w.px[1], w.px[2] + 24.0, w.px[3]] };
+    let (mut doc, before) = flate_scan_with(&two_lines().iter().map(shifted).collect::<Vec<_>>());
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    crate::replace_word(&mut doc, 0, 0, 1, "earth").unwrap();
+    let (after, _) = image_pixels(&doc);
+    let (_, outside) = diff(&before, &after.data, 600, [148, 20, 275, 82]);
+    assert_eq!(outside, 0, "\"Hello\" keeps its pixels");
+    assert!(!has_ink(&after.data, 600, [150, 30, 270, 76]), "all of \"world\" is erased");
+    // The line's layer is written again over the letters: "Hello" now starts where its ink does
+    // (its first stem at 52 px = 26 pt), not where the old box did (32 pt).
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let hello = lines.iter().find(|l| l.text == "Hello").unwrap();
+    assert!((hello.rect[0] - 26.0).abs() < 1.5, "{:?}", hello.rect);
+    // Boxes that sit on their letters stay where they are.
+    let boxes = [(10.0, 30.0), (40.0, 60.0)];
+    let inked: Vec<bool> = (0..80).map(|c| (12..28).contains(&c) || (41..59).contains(&c)).collect();
+    assert_eq!(look::align_boxes(&boxes, &inked, &|c| c as f64 + 0.5, 1.0, 20.0), boxes.to_vec());
+    // Shifted ones are moved back.
+    let off = [(18.0, 38.0), (48.0, 68.0)];
+    let fixed = look::align_boxes(&off, &inked, &|c| c as f64 + 0.5, 1.0, 20.0);
+    assert!(fixed.iter().zip(&boxes).all(|(a, b)| (a.0 - b.0).abs() < 2.5 && (a.1 - b.1).abs() < 2.5), "{fixed:?}");
+}
