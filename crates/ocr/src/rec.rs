@@ -492,6 +492,62 @@ pub(crate) fn split_at_gaps(line: &mut LineRead) {
     }
 }
 
+/// Parts of a line cut out for other models to read ([`crate::mixed`]) are widened to the paper
+/// between words, at most this many line heights each way: a cut through a word reads as two
+/// halves ("py" + "сский" for "русский").
+const SNAP_REACH: f32 = 2.0;
+
+/// `span` (fractions along the cut) widened, each end to the middle of the nearest gap between
+/// words ([`WORD_GAP_MIN`] of paper in [`LineRead::core`]) outside it, or to the end of the line,
+/// within [`SNAP_REACH`] line heights; an end already in such a gap, or with none in reach, stays.
+pub(crate) fn snap_to_gaps(line: &LineRead, span: (f32, f32)) -> (f32, f32) {
+    let width = line.core.len();
+    if width == 0 {
+        return span;
+    }
+    let w = width as f32;
+    let min_gap = (WORD_GAP_MIN * HEIGHT as f32).ceil() as usize;
+    // The gaps: runs of paper at least that wide, in pixels.
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for x in 0..=width {
+        let paper = line.core.get(x).is_some_and(|d| *d < PAPER);
+        match (paper, start) {
+            (true, None) => start = Some(x),
+            (false, Some(s)) => {
+                if x - s >= min_gap {
+                    gaps.push((s, x));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let reach = SNAP_REACH * HEIGHT as f32;
+    let (a, b) = ((span.0.clamp(0.0, 1.0) * w), (span.1.clamp(0.0, 1.0) * w));
+    let inside = |x: f32| gaps.iter().any(|&(s, e)| (s as f32..=e as f32).contains(&x));
+    let mid = |(s, e): (usize, usize)| (s + e) as f32 / 2.0;
+    let left = if inside(a) {
+        a
+    } else {
+        match gaps.iter().rev().find(|g| mid(**g) <= a) {
+            Some(&g) if a - mid(g) <= reach => mid(g),
+            None if a <= reach => 0.0,
+            _ => a,
+        }
+    };
+    let right = if inside(b) {
+        b
+    } else {
+        match gaps.iter().find(|g| mid(**g) >= b) {
+            Some(&g) if mid(g) - b <= reach => mid(g),
+            None if w - b <= reach => w,
+            _ => b,
+        }
+    };
+    (left / w, right / w)
+}
+
 /// Unread ink wider than this (a fraction of the line height, about a digit's width) is worth a
 /// second look.
 const UNREAD: f32 = 0.3;
@@ -1153,6 +1209,28 @@ mod tests {
         let mut empty = LineRead::default();
         split_at_gaps(&mut empty);
         assert_eq!(empty, LineRead::default());
+    }
+
+    #[test]
+    fn parts_for_other_models_widen_to_the_paper_between_words() {
+        // A 480-pixel cut (ten line heights): words over 0-100, 120-300 and 320-480.
+        let mut core = vec![0.0f32; 480];
+        for (a, b) in [(0, 100), (120, 300), (320, 480)] {
+            core[a..b].iter_mut().for_each(|d| *d = 1.0);
+        }
+        let line = LineRead { core, ..LineRead::default() };
+        let w = 480.0;
+        // A part in the middle of the second word reaches out to the gaps around it.
+        let (a, b) = snap_to_gaps(&line, (150.0 / w, 250.0 / w));
+        assert!(((a * w) - 110.0).abs() < 1.0 && ((b * w) - 310.0).abs() < 1.0, "{} {}", a * w, b * w);
+        // An end already in a gap stays; one near the start of the line goes to it.
+        assert_eq!(snap_to_gaps(&line, (105.0 / w, 250.0 / w)).0, 105.0 / w);
+        assert_eq!(snap_to_gaps(&line, (50.0 / w, 90.0 / w)).0, 0.0);
+        // No gap within reach (two line heights): the end stays.
+        let long = LineRead { core: vec![1.0; 1000], ..LineRead::default() };
+        assert_eq!(snap_to_gaps(&long, (0.5, 0.6)), (0.5, 0.6));
+        // Nothing measured: unchanged.
+        assert_eq!(snap_to_gaps(&LineRead::default(), (0.2, 0.3)), (0.2, 0.3));
     }
 
     #[test]

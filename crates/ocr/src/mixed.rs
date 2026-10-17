@@ -126,6 +126,25 @@ pub(crate) fn suspects(line: &LineRead, unread: &[(f32, f32)], model: Script, in
     join(doubtful_words(line, unread, (0.0, 1.0), if eager { UNSURE } else { 0.0 }, foreign), true)
 }
 
+/// The words of `line` read with at least [`UNSURE`] in a script `model` owns, or in none
+/// (digits, punctuation): where their glyphs are, and how far their ink may reach (a glyph is read
+/// somewhere within its character: a third of the line height either side), as fractions along
+/// the cut: `(glyphs, reach)`.
+pub(crate) fn sure_words(line: &LineRead, model: Script, installed: &[Script]) -> Vec<((f32, f32), (f32, f32))> {
+    let margin = if line.core.is_empty() { 0.0 } else { 0.3 * crate::rec::HEIGHT as f32 / line.core.len() as f32 };
+    line.glyphs
+        .split(|g| g.text.trim().is_empty())
+        .filter(|w| !w.is_empty())
+        .filter_map(|w| {
+            let (first, last) = (w.first()?, w.last()?);
+            let prob = w.iter().map(|g| g.prob).sum::<f32>() / w.len() as f32;
+            let own = writing_of(w.iter().map(|g| g.text.as_str())).is_none_or(|x| owners(x, installed).contains(&model));
+            let (lo, hi) = (first.fu0, last.fu1.max(first.fu0));
+            (prob >= UNSURE && own).then_some(((lo, hi), ((lo - margin).max(0.0), (hi + margin).min(1.0))))
+        })
+        .collect()
+}
+
 /// The parts of `span` of a line worth a closer look after the other models' words were merged
 /// into it ([`merge_span`]): ink still unread, and words still unsure, each on its own (a part
 /// holding words in several scripts reads worse with every model than each word alone).
