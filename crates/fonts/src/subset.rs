@@ -1131,6 +1131,9 @@ fn drawn_glyph(plan: &GlyphPlan, upem: u16) -> Result<Vec<Contour>, SubsetError>
         last: (0.0, 0.0),
         points: 0,
     };
+    if !crate::glyf_guard::drawable(&font, plan.gid) {
+        return Err(unsupported("an outline is damaged"));
+    }
     if let Some(glyph) = font.outline_glyphs().get(plan.gid) {
         glyph.draw(DrawSettings::unhinted(Size::unscaled(), loc), &mut pen).map_err(|_| unsupported("an outline can't be drawn"))?;
     }

@@ -381,7 +381,10 @@ pub fn program_stroke(program: &[u8]) -> Option<f64> {
         let outlines = font.outline_glyphs();
         let count = font.maxp().map(|m| u32::from(m.num_glyphs())).unwrap_or(0);
         let settings = || skrifa::outline::DrawSettings::unhinted(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
-        return stroke_of(upem, count, |gid, pen| outlines.get(skrifa::GlyphId::new(gid)).is_some_and(|g| g.draw(settings(), pen).is_ok()));
+        return stroke_of(upem, count, |gid, pen| {
+            let gid = skrifa::GlyphId::new(gid);
+            crate::glyf_guard::drawable(&font, gid) && outlines.get(gid).is_some_and(|g| g.draw(settings(), pen).is_ok())
+        });
     }
     if program.first() == Some(&1) {
         let cff = skrifa::raw::ps::cff::CffFontRef::new_cff(program, 0, None).ok()?;

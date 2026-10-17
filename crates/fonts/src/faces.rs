@@ -306,7 +306,7 @@ impl Face {
         pen.sx = sx;
         pen.dx = dx;
         pen.skew = self.skew;
-        if let Some(glyph) = font.outline_glyphs().get(gid) {
+        if let Some(glyph) = font.outline_glyphs().get(gid).filter(|_| crate::glyf_guard::drawable(&font, gid)) {
             glyph.draw(DrawSettings::unhinted(Size::unscaled(), loc), &mut pen).ok()?;
         }
         if pen.points > MAX_POINTS {
@@ -362,7 +362,8 @@ impl Face {
             any = true;
             pen.dx = (x + f64::from(pos.x_offset)) * 1000.0 / upem;
             pen.dy = f64::from(pos.y_offset) * 1000.0 / upem;
-            if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(info.glyph_id)) {
+            let gid = skrifa::GlyphId::new(info.glyph_id);
+            if let Some(glyph) = font.outline_glyphs().get(gid).filter(|_| crate::glyf_guard::drawable(&font, gid)) {
                 glyph.draw(DrawSettings::unhinted(Size::unscaled(), loc), &mut pen).ok()?;
             }
             if pen.points > MAX_POINTS {
@@ -1487,7 +1488,7 @@ impl Face {
         crate::weight::stroke_of(upem, count, |i, pen| {
             let Some(gid) = i.checked_sub(1).and_then(|k| glyphs.get(k as usize)) else { return false };
             let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::from(&location));
-            outlines.get(*gid).is_some_and(|g| g.draw(settings, pen).is_ok())
+            crate::glyf_guard::drawable(&font, *gid) && outlines.get(*gid).is_some_and(|g| g.draw(settings, pen).is_ok())
         })
     }
 
