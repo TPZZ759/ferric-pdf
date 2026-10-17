@@ -555,9 +555,9 @@ pub(crate) fn merge_span(
                 ink: line.ink.clone(),
                 core: line.core.clone(),
                 rows: line.rows.clone(),
+                holes: line.holes.clone(),
             };
-            let main =
-                LineRead { confidence: crate::rec::confidence(&inside), glyphs: inside.clone(), ink: Vec::new(), core: Vec::new(), rows: Vec::new() };
+            let main = LineRead { confidence: crate::rec::confidence(&inside), glyphs: inside.clone(), ..Default::default() };
             let (crate::rec::Settled::Script(l) | crate::rec::Settled::Main(l)) = crate::rec::settle(&pack, &main);
             glyphs = l.glyphs;
         }
@@ -808,7 +808,14 @@ fn rebuild(line: &LineRead, span: (f32, f32), words: &[Vec<Glyph>]) -> LineRead 
     while out.last().is_some_and(|g| g.text.trim().is_empty()) {
         out.pop();
     }
-    LineRead { confidence: crate::rec::confidence(&out), glyphs: out, ink: line.ink.clone(), core: line.core.clone(), rows: line.rows.clone() }
+    LineRead {
+        confidence: crate::rec::confidence(&out),
+        glyphs: out,
+        ink: line.ink.clone(),
+        core: line.core.clone(),
+        rows: line.rows.clone(),
+        holes: line.holes.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -820,7 +827,7 @@ mod tests {
     }
 
     fn read(glyphs: Vec<Glyph>) -> LineRead {
-        LineRead { confidence: crate::rec::confidence(&glyphs), glyphs, ink: vec![1.0; 100], core: Vec::new(), rows: Vec::new() }
+        LineRead { confidence: crate::rec::confidence(&glyphs), glyphs, ink: vec![1.0; 100], ..Default::default() }
     }
 
     #[test]
@@ -898,7 +905,7 @@ mod tests {
         let unsure = read(vec![g("o", 0.1, 0.5), g("k", 0.15, 0.6)]);
         assert_eq!(suspects(&unsure, &[], Script::Main, &installed, false, &[]), [(0.0, 1.0)]);
         assert_eq!(suspects(&read(Vec::new()), &[], Script::Main, &installed, false, &[]), [(0.0, 1.0)]);
-        let blank = LineRead { glyphs: Vec::new(), confidence: 0.0, ink: vec![0.0; 10], core: Vec::new(), rows: Vec::new() };
+        let blank = LineRead { ink: vec![0.0; 10], ..Default::default() };
         assert!(suspects(&blank, &[], Script::Main, &installed, false, &[]).is_empty());
     }
 
