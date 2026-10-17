@@ -192,6 +192,8 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
             crate::object_panel::section(app, ui, t);
         }
         format_section(app, ui, t);
+        crate::ocr_review_ui::show_suspects_toggle(ui, app, t);
+        ui.add_space(6.0);
     }
     let mut run = None;
     // Redact a PDF has Acrobat's footer: Clear all / Redact all.

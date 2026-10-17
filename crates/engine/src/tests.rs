@@ -4264,3 +4264,90 @@ fn edits_let_go_of_the_previous_working_file() {
     assert_eq!(doc.info.annotations.len(), 1);
     let _ = shown(&s, id, 0);
 }
+
+fn line_texts(s: &Session, id: DocId, page: usize) -> Vec<String> {
+    s.get(id).unwrap().text_lines(page).into_iter().map(|l| l.text).collect()
+}
+
+/// Edit text ▸ Find and replace: one undoable step however many pages and occurrences, with a
+/// report of what was replaced; the find API numbers occurrences the way the edit takes them.
+#[test]
+fn find_and_replace_all_is_one_undo_step_with_a_report() {
+    let (mut s, id) = session_with(3);
+    let opts = FindOptions::default();
+    let found = s.get(id).unwrap().find_text(None, "page", &opts).unwrap();
+    assert_eq!(found.occurrences.iter().map(|o| (o.page, o.index)).collect::<Vec<_>>(), vec![(0, 0), (1, 0), (2, 0)]);
+    assert_eq!(found.occurrences[1].text, "Page");
+    let edit = Edit::FindReplace { pages: None, query: "page".into(), replacement: "Sheet".into(), options: opts, only: None };
+    assert_eq!(edit.label().as_str(), "Find and replace");
+    s.apply(id, edit).unwrap();
+    for p in 0..3 {
+        assert_eq!(line_texts(&s, id, p), vec![format!("Sheet {}", p + 1)]);
+    }
+    let report = s.get(id).unwrap().find_replace_report.clone().expect("the report is kept");
+    assert_eq!((report.found, report.replaced, report.failed.len(), report.pages.clone()), (3, 3, 0, vec![0, 1, 2]));
+    // The renderer and extracted text agree with the engine.
+    assert_eq!(page_texts(&s, id), vec!["Sheet 1", "Sheet 2", "Sheet 3"]);
+    // One step back restores every page; the report goes with it.
+    assert_eq!(s.undo(id).unwrap().as_str(), "Find and replace");
+    for p in 0..3 {
+        assert_eq!(line_texts(&s, id, p), vec![format!("Page {}", p + 1)]);
+    }
+    assert!(s.get(id).unwrap().find_replace_report.is_none());
+    assert!(s.get(id).unwrap().can_undo().is_none(), "nothing else was pushed");
+    s.redo(id).unwrap();
+    assert_eq!(line_texts(&s, id, 2), vec!["Sheet 3"]);
+}
+
+#[test]
+fn replacing_one_occurrence_changes_only_it_and_other_edits_clear_the_report() {
+    let (mut s, id) = session_with(3);
+    let edit =
+        Edit::FindReplace { pages: None, query: "Page".into(), replacement: "Leaf".into(), options: FindOptions::default(), only: Some((1, 0)) };
+    assert_eq!(edit.label().as_str(), "Replace text");
+    s.apply(id, edit).unwrap();
+    assert_eq!(
+        (line_texts(&s, id, 0), line_texts(&s, id, 1), line_texts(&s, id, 2)),
+        (vec!["Page 1".into()], vec!["Leaf 2".into()], vec!["Page 3".into()])
+    );
+    assert_eq!(s.get(id).unwrap().find_replace_report.as_ref().map(|r| r.replaced), Some(1));
+    s.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+    assert!(s.get(id).unwrap().find_replace_report.is_none());
+}
+
+#[test]
+fn a_find_and_replace_that_replaces_nothing_fails_and_changes_nothing() {
+    let (mut s, id) = session_with(1);
+    let none = Edit::FindReplace { pages: None, query: "absent".into(), replacement: "x".into(), options: FindOptions::default(), only: None };
+    let err = s.apply(id, none).unwrap_err();
+    assert!(err.to_string().contains("no match"), "{err}");
+    // A match that can't be replaced says why (U+10FFFE is in no font).
+    let bad = Edit::FindReplace { pages: None, query: "Page".into(), replacement: "\u{10FFFE}".into(), options: FindOptions::default(), only: None };
+    let err = s.apply(id, bad).unwrap_err();
+    assert!(err.to_string().contains("could not be replaced") || err.to_string().contains("none could be replaced"), "{err}");
+    assert!(s.get(id).unwrap().can_undo().is_none() && !s.get(id).unwrap().dirty);
+    // An invalid pattern or page is an error too.
+    let regex = FindOptions { regex: true, ..FindOptions::default() };
+    assert!(s.apply(id, Edit::FindReplace { pages: None, query: "(".into(), replacement: String::new(), options: regex, only: None }).is_err());
+    assert!(
+        s.apply(
+            id,
+            Edit::FindReplace { pages: Some(vec![5]), query: "Page".into(), replacement: "x".into(), options: FindOptions::default(), only: None }
+        )
+        .is_err()
+    );
+    assert!(s.get(id).unwrap().find_text(None, "", &FindOptions::default()).is_err());
+}
+
+#[test]
+fn find_and_replace_respects_document_permissions() {
+    let bytes = protected("", "owner", 0b0100);
+    let mut s = Session::new();
+    let id = s.open("r.pdf", None, bytes, None).unwrap();
+    let edit = Edit::FindReplace { pages: None, query: "Page".into(), replacement: "x".into(), options: FindOptions::default(), only: None };
+    assert_eq!(s.apply(id, edit), Err(EditError::NotPermitted("changes to the document")));
+    assert!(
+        !commands::is_enabled(commands::command("edit.find_replace").unwrap(), &s, Some(id)),
+        "the command is off for a document that can't be changed"
+    );
+}

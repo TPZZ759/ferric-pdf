@@ -2379,3 +2379,37 @@ animation effects	Off	Aus
 	The objects are already in place.	Die Objekte liegen bereits richtig.
 	Text cannot be deleted with the selection; select only shapes and images.	Text lässt sich mit dieser Auswahl nicht löschen; wählen Sie nur Formen und Bilder aus.
 	Select an object to delete.	Wählen Sie ein Objekt zum Löschen aus.
+	Correct recognized text…	Erkannten Text korrigieren…
+	Accept recognized text	Erkannten Text übernehmen
+	Confidence below {pct}%	Sicherheit unter {pct} %
+	Suspects: {n}	Verdächtige Wörter: {n}
+	Checking page {done} of {total}…	Seite {done} von {total} wird geprüft…
+	No suspects below this confidence	Keine verdächtigen Wörter unter dieser Sicherheit
+	Recognized with {pct}% confidence	Mit {pct} % Sicherheit erkannt
+	Correct text	Korrigierter Text
+	Accept	Übernehmen
+	Correct	Korrigieren
+	Accept all	Alle übernehmen
+	Also repaint the scan	Scan ebenfalls neu zeichnen
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Zeichnet das korrigierte Wort auch in den Scan. Ausgeschaltet lassen, wenn das Bild bereits das richtige Wort zeigt.
+	Previous suspect	Vorheriges verdächtiges Wort
+	Next suspect	Nächstes verdächtiges Wort
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Die Eingabetaste übernimmt oder korrigiert das Wort. Mit der Tabulatortaste geht es zum nächsten verdächtigen Wort.
+	Show suspects	Verdächtige Wörter anzeigen
+	Underline recognized words that text recognition was unsure of	Erkannte Wörter unterstreichen, bei denen die Texterkennung unsicher war
+
+# Edit text ▸ Find and replace
+	Find and replace	Suchen und ersetzen
+	Find and replace…	Suchen und ersetzen…
+	Replace with	Ersetzen durch
+	Regular expression	Regulärer Ausdruck
+	Across line breaks	Über Zeilenumbrüche hinweg
+	This page only	Nur diese Seite
+	Match {c} of {n}	Treffer {c} von {n}
+	Previous match	Vorheriger Treffer
+	Next match	Nächster Treffer
+	Find next	Weitersuchen
+	Replace all	Alle ersetzen
+	Replaced {n}	{n} ersetzt
+	Replaced {n}, could not replace {failed}	{n} ersetzt, {failed} konnten nicht ersetzt werden
+	Could not replace {n}:	{n} konnten nicht ersetzt werden:

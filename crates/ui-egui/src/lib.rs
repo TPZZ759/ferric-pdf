@@ -49,6 +49,8 @@ mod export_ui;
 mod js_ui;
 mod marks_ui;
 mod measure_ui;
+mod ocr_review_ui;
+pub use ocr_review_ui::OcrReview;
 mod ocr_ui;
 mod optimize_ui;
 mod search_ui;
@@ -94,6 +96,7 @@ mod panels;
 mod pickers;
 pub mod prepare;
 mod print_ui;
+pub mod replace_ui;
 mod signature_drag;
 pub mod units;
 mod web_print;
@@ -581,6 +584,10 @@ pub struct PdfCraftApp {
     pub a11y_options: a11y_ui::A11yOptions,
     /// Scan & OCR: the Recognize Text choices, the running job, and (tests) run it inline.
     pub ocr_draft: ocr_ui::OcrDraft,
+    /// Scan & OCR ▸ Correct recognized text: the review window, while it is open.
+    pub ocr_review: Option<ocr_review_ui::OcrReview>,
+    /// Edit mode underlines the recognised words that recognition was unsure of.
+    pub show_suspects: bool,
     pub ocr_run: Option<ocr_ui::OcrRun>,
     pub ocr_batch: Option<std::sync::Arc<std::sync::Mutex<ocr_ui::BatchProgress>>>,
     /// Background jobs (OCR, actions, listing pinned folders) run inline instead (tests).
@@ -871,6 +878,8 @@ impl PdfCraftApp {
             sig_expanded: Vec::new(),
             a11y_options: a11y_ui::A11yOptions::default(),
             ocr_draft: ocr_ui::OcrDraft::default(),
+            ocr_review: None,
+            show_suspects: false,
             ocr_run: None,
             ocr_batch: None,
             run_inline: false,
@@ -2132,6 +2141,15 @@ impl PdfCraftApp {
                 }
                 v.rerun_find();
             }
+            // `--replace "old=>new"`: Find and replace open with both fields filled.
+            ("replace", Some(v)) => {
+                replace_ui::open(v);
+                if let Some(r) = v.replace.as_mut() {
+                    let (find, with) = value.split_once("=>").unwrap_or((value, ""));
+                    (r.find, r.with) = (find.to_string(), with.to_string());
+                    r.focus = false;
+                }
+            }
             ("fields", Some(v)) => v.highlight_fields = value != "off",
             ("select", Some(v)) => {
                 // The same physical page ranges as the Organize Pages selection field.
@@ -2224,6 +2242,7 @@ impl PdfCraftApp {
                     "grid-zoom",
                     "fields",
                     "find",
+                    "replace",
                     "rotate",
                     "select",
                     "notice",
@@ -2591,6 +2610,7 @@ impl eframe::App for PdfCraftApp {
         });
         self.process_pending_edits();
         palette::show(self, &ctx);
+        ocr_review_ui::show(self, &ctx);
         dialogs::show(self, &ctx);
         self.show_progress(&ctx);
         widgets::toast(self, &ctx);

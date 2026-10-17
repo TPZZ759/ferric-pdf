@@ -2342,3 +2342,37 @@ animation effects	Off	关
 	The objects are already in place.	对象已在原位。
 	Text cannot be deleted with the selection; select only shapes and images.	无法通过此选择删除文本；请只选择形状和图像。
 	Select an object to delete.	请选择要删除的对象。
+	Correct recognized text…	更正识别文本…
+	Accept recognized text	接受识别文本
+	Confidence below {pct}%	置信度低于 {pct}%
+	Suspects: {n}	可疑词：{n}
+	Checking page {done} of {total}…	正在检查第 {done} 页，共 {total} 页…
+	No suspects below this confidence	没有低于此置信度的可疑词
+	Recognized with {pct}% confidence	识别置信度 {pct}%
+	Correct text	更正后的文本
+	Accept	接受
+	Correct	更正
+	Accept all	全部接受
+	Also repaint the scan	同时重绘扫描图像
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	同时把更正后的词绘制到扫描图像中。如果图像上已经是正确的词，请保持关闭。
+	Previous suspect	上一个可疑词
+	Next suspect	下一个可疑词
+	Enter accepts or corrects the word. Tab goes to the next suspect.	按 Enter 接受或更正该词，按 Tab 跳到下一个可疑词。
+	Show suspects	显示可疑词
+	Underline recognized words that text recognition was unsure of	为文本识别没有把握的识别词加下划线
+
+# Edit text ▸ Find and replace
+	Find and replace	查找和替换
+	Find and replace…	查找和替换…
+	Replace with	替换为
+	Regular expression	正则表达式
+	Across line breaks	跨换行匹配
+	This page only	仅当前页
+	Match {c} of {n}	第 {c} 个，共 {n} 个
+	Previous match	上一个匹配项
+	Next match	下一个匹配项
+	Find next	查找下一个
+	Replace all	全部替换
+	Replaced {n}	已替换 {n} 处
+	Replaced {n}, could not replace {failed}	已替换 {n} 处，{failed} 处无法替换
+	Could not replace {n}:	有 {n} 处无法替换：

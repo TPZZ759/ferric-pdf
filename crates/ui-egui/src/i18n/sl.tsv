@@ -2383,3 +2383,37 @@ animation effects	Off	Izklopljeni
 	The objects are already in place.	Predmeti so že na svojem mestu.
 	Text cannot be deleted with the selection; select only shapes and images.	Besedila s to izbiro ni mogoče izbrisati; izberite samo like in slike.
 	Select an object to delete.	Izberite predmet za brisanje.
+	Correct recognized text…	Popravi prepoznano besedilo…
+	Accept recognized text	Potrdi prepoznano besedilo
+	Confidence below {pct}%	Zanesljivost pod {pct} %
+	Suspects: {n}	Sumljive besede: {n}
+	Checking page {done} of {total}…	Preverjanje strani {done} od {total}…
+	No suspects below this confidence	Pod to zanesljivostjo ni sumljivih besed
+	Recognized with {pct}% confidence	Prepoznano z zanesljivostjo {pct} %
+	Correct text	Popravljeno besedilo
+	Accept	Potrdi
+	Correct	Popravi
+	Accept all	Potrdi vse
+	Also repaint the scan	Preslikaj tudi sken
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Popravljeno besedo nariše tudi v sken. Pustite izklopljeno, če slika že kaže pravo besedo.
+	Previous suspect	Prejšnja sumljiva beseda
+	Next suspect	Naslednja sumljiva beseda
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Vnašalka potrdi ali popravi besedo. Tabulator preskoči na naslednjo sumljivo besedo.
+	Show suspects	Pokaži sumljive besede
+	Underline recognized words that text recognition was unsure of	Podčrtaj prepoznane besede, pri katerih prepoznavanje besedila ni bilo prepričano
+
+# Edit text ▸ Find and replace
+	Find and replace	Poišči in zamenjaj
+	Find and replace…	Poišči in zamenjaj…
+	Replace with	Zamenjaj z
+	Regular expression	Regularni izraz
+	Across line breaks	Čez prelome vrstic
+	This page only	Samo ta stran
+	Match {c} of {n}	Zadetek {c} od {n}
+	Previous match	Prejšnji zadetek
+	Next match	Naslednji zadetek
+	Find next	Poišči naslednjega
+	Replace all	Zamenjaj vse
+	Replaced {n}	Zamenjano: {n}
+	Replaced {n}, could not replace {failed}	Zamenjano: {n}; ni bilo mogoče zamenjati: {failed}
+	Could not replace {n}:	Ni bilo mogoče zamenjati ({n}):

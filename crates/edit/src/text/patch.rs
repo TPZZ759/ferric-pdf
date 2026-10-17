@@ -107,7 +107,7 @@ impl Run<'_> {
 
 /// Operators that move the text position to a new place (the operators after them don't flow on
 /// from the ones before).
-fn positions(op: &Op) -> bool {
+pub(super) fn positions(op: &Op) -> bool {
     matches!(op.op.as_slice(), b"Td" | b"TD" | b"Tm" | b"T*" | b"'" | b"\"" | b"BT" | b"ET")
 }
 
@@ -240,8 +240,9 @@ fn unit_tokens(units: &[Unit]) -> Vec<(Range<usize>, bool, String)> {
         let space = u.is_space();
         match out.last_mut() {
             // Kerning joins whatever it follows, and so do the rest of an /ActualText span's glyphs
-            // (the span reads as its first one).
-            Some(t) if u.is_kern() || u.locked && u.text.is_empty() || t.1 == space => {
+            // (the span reads as its first one) and glyphs that read as nothing (codes without a
+            // meaning): no word typed in can match them, so on their own they would go.
+            Some(t) if u.is_kern() || u.text.is_empty() && (u.locked || matches!(u.kind, Kind::Glyph(_))) || t.1 == space => {
                 t.0.end = i + 1;
                 t.2.push_str(&u.text);
             }
@@ -379,6 +380,55 @@ pub(super) fn patch_line(
     if steps.iter().all(|s| matches!(s, Step::Keep(_))) {
         return Ok(Patch::Same);
     }
+    let tokens = Tokens { units: &units, old: &old_tokens, new: &new_tokens };
+    let first = patch_steps(line, ops, shown, cx, &mut *fallback, &by_op, &tokens, &steps);
+    // Words rearranged (two swapped): the shortest edit script keeps one of them and moves the
+    // other into a run it wasn't in, which may not fit there. Set word for word in place instead,
+    // each word in the run of the one it replaces.
+    match (first, in_place(&a, &b)) {
+        (Err(e), Some(again)) if again != steps => patch_steps(line, ops, shown, cx, fallback, &by_op, &tokens, &again).map_err(|_| e),
+        (result, _) => result,
+    }
+}
+
+/// A line's units with its old words and spaces, and the new ones.
+struct Tokens<'a> {
+    units: &'a [Unit],
+    old: &'a [(Range<usize>, bool, String)],
+    new: &'a [(bool, String)],
+}
+
+/// The edit script that replaces each token by the one in its place (`None` unless both lists
+/// have their words and spaces in the same places).
+fn in_place(a: &[(bool, &str)], b: &[(bool, &str)]) -> Option<Vec<Step>> {
+    if a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.0 != y.0) {
+        return None;
+    }
+    let mut steps = Vec::new();
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if x.0 || x.1 == y.1 {
+            steps.push(Step::Keep(i));
+        } else {
+            steps.push(Step::Delete(i));
+            steps.push(Step::Insert(i));
+        }
+    }
+    Some(steps)
+}
+
+/// [`patch_line`] with the edit script `steps` from the line's tokens to the new ones.
+#[allow(clippy::too_many_arguments)]
+fn patch_steps(
+    line: &TextLine,
+    ops: &[Op],
+    shown: &[Shown],
+    cx: &Context,
+    fallback: WordFallback,
+    by_op: &HashMap<usize, &Shown>,
+    tokens: &Tokens,
+    steps: &[Step],
+) -> Result<Patch, &'static str> {
+    let (units, old_tokens, new_tokens) = (tokens.units, tokens.old, tokens.new);
     // The units the line will show, in order.
     let mut seq: Vec<Unit> = Vec::new();
     let mut deleted: Vec<Range<usize>> = Vec::new();
@@ -393,7 +443,7 @@ pub(super) fn patch_line(
     let mut in_region = false;
     // /ActualText spans deleted whole.
     let mut gone_spans: Vec<(usize, usize)> = Vec::new();
-    for step in &steps {
+    for step in steps {
         if matches!(step, Step::Keep(_)) {
             replaced = None;
             seq.append(&mut trail);
@@ -467,16 +517,29 @@ pub(super) fn patch_line(
     }
     // New text goes where the words it replaces started, else in the run it is typed after (after a
     // gap between operators, the run that starts there); at the very start, the first run. Never into
-    // an /ActualText span.
-    let mut host = units.iter().find(|u| !u.locked).map(|u| u.op).ok_or("every run of the line is an /ActualText span")?;
+    // an /ActualText span that stays (one replaced whole loses its /ActualText, see below).
+    let mut host = units.iter().find(|u| !u.locked).map(|u| u.op);
     for u in &mut seq {
         if matches!(u.kind, Kind::New) {
             if u.op == usize::MAX {
-                u.op = host;
+                u.op = host.ok_or("every run of the line is an /ActualText span")?;
             }
-            host = u.op;
+            host = Some(u.op);
         } else if !u.locked {
-            host = u.op;
+            host = Some(u.op);
+        }
+    }
+    // For each span replaced whole that held exactly the words of one edit, that edit's new text.
+    let mut span_text: HashMap<(usize, usize), String> = HashMap::new();
+    for span in &gone_spans {
+        let mine = |x: &Unit| x.span == Some(*span) && matches!(x.kind, Kind::Glyph(_));
+        let regions: Vec<usize> = units.iter().filter(|x| mine(x)).filter_map(|x| x.src.and_then(|s| deleted_region.get(&s)).copied()).collect();
+        let Some(&r) = regions.first() else { continue };
+        let exact = regions.iter().all(|x| *x == r)
+            && units.iter().filter(|x| matches!(x.kind, Kind::Glyph(_)) && x.src.and_then(|s| deleted_region.get(&s)) == Some(&r)).all(mine);
+        if exact {
+            let new: String = seq.iter().filter(|u| matches!(u.kind, Kind::New) && u.region == Some(r)).map(|u| u.text.as_str()).collect();
+            span_text.insert(*span, new.trim().to_string());
         }
     }
     // Spaces typed in: a space glyph when the line draws its spaces as glyphs, else a TJ gap the
@@ -493,7 +556,7 @@ pub(super) fn patch_line(
         .filter(|t| !t.1 && t.2.chars().any(char::is_alphabetic) && t.2.chars().all(char::is_alphanumeric))
         .map(|t| t.0.clone())
         .collect();
-    let tracking = average_tracking(&units, &deleted).or_else(|| average_tracking(&units, &word_ranges)).unwrap_or(0.0);
+    let tracking = average_tracking(units, &deleted).or_else(|| average_tracking(units, &word_ranges)).unwrap_or(0.0);
     // Line operators that don't flow on from the one before (placed with Td, Tm, ...).
     let mut placed: Vec<usize> = Vec::new();
     let mut prev_op: Option<usize> = None;
@@ -504,7 +567,17 @@ pub(super) fn patch_line(
         prev_op = Some(oi);
     }
     // Encode the new text in its run's font.
-    let by_font = used_codes(ops, shown);
+    // A character is shown with the code the line itself shows it with, else the one the page
+    // first shows it with in that font, else the font's own: a font may have two glyphs for one
+    // character (Chrome's synthetic small capitals map capital glyphs to lowercase letters).
+    let mut by_font = used_codes(ops, shown);
+    for u in units.iter().filter(|u| !u.locked) {
+        let (Kind::Glyph(bytes), Some(s)) = (&u.kind, by_op.get(&u.op)) else { continue };
+        let mut chars = u.text.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            by_font.entry(s.font.clone()).or_default().insert(c, bytes.clone());
+        }
+    }
     let used: HashMap<usize, &HashMap<char, Vec<u8>>> = line.ops.iter().filter_map(|oi| Some((*oi, by_font.get(&by_op.get(oi)?.font)?))).collect();
     // Extra adjustment between the new glyphs of an operator, to make a word fit before text placed
     // after it (another attempt, once per operator).
@@ -591,7 +664,19 @@ pub(super) fn patch_line(
                 at += len;
                 if let Some(a) = prev {
                     let kerned = || Some(-kern?(a, code) * 1000.0 + kern_tracking?);
-                    let n = cx.spacing.adjust(&key, a, code).or_else(kerned).unwrap_or(tracking) + extra;
+                    // The page's own setting of this very pair, else the font's kerning when the page
+                    // follows it and the font kerns the pair (what the page sets after the first glyph
+                    // of the pair elsewhere says nothing about a kerned pair), else what the page sets
+                    // after the first glyph, else the font's kerning, else the tracking.
+                    let kerns_pair = kern.is_some_and(|k| k(a, code).abs() * 1000.0 >= 5.0) && kern_tracking.is_some();
+                    let n = cx
+                        .spacing
+                        .pair(&key, a, code)
+                        .or_else(|| kerned().filter(|_| kerns_pair))
+                        .or_else(|| cx.spacing.after(&key, a))
+                        .or_else(kerned)
+                        .unwrap_or(tracking)
+                        + extra;
                     *new_pairs.entry(u.op).or_insert(0) += 1;
                     if n.abs() >= 0.5 {
                         push(Kind::Number(pdfcraft_content::num(n)), String::new(), run.number_advance(n));
@@ -677,12 +762,15 @@ pub(super) fn patch_line(
         }
         let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
         let mut advances: HashMap<usize, Option<f64>> = HashMap::new();
+        // Each operator's advance as the page shows it.
+        let mut olds: HashMap<usize, f64> = HashMap::new();
         let mut leads: HashMap<usize, f64> = HashMap::new();
         for &oi in line.ops.iter().filter(|oi| by_op.contains_key(oi)) {
             let now: Vec<&Unit> = per_op.remove(&oi).unwrap_or_default();
             leads.insert(oi, now.iter().take_while(|u| matches!(u.kind, Kind::Number(_))).map(|u| u.adv).sum());
             let before: Vec<&Unit> = units.iter().filter(|u| u.op == oi && !matches!(u.kind, Kind::Join)).collect();
             advances.insert(oi, (!now.is_empty()).then(|| now.iter().map(|u| u.adv).sum()));
+            olds.insert(oi, before.iter().map(|u| u.adv).sum());
             if same_units(&before, &now) {
                 continue;
             }
@@ -691,17 +779,28 @@ pub(super) fn patch_line(
         if !per_op.is_empty() {
             return Err("text went to a run outside the line");
         }
+        // A span replaced whole: when it tags its content (an /MCID the structure tree refers to,
+        // or any other property) it stays around the new text. Its /ActualText then reads the new
+        // words when the span held exactly the words they replace (a ligature or replacement
+        // span), and goes otherwise; a span that only carried /ActualText goes.
         for (open, close) in &gone_spans {
-            edits.insert(*open, Vec::new());
-            edits.insert(*close, Vec::new());
+            match ops.get(*open).and_then(|op| retagged(op, span_text.get(&(*open, *close)).map(String::as_str))) {
+                Some(kept) => {
+                    edits.insert(*open, vec![kept]);
+                }
+                None => {
+                    edits.insert(*open, Vec::new());
+                    edits.insert(*close, Vec::new());
+                }
+            }
         }
         let mut moved: HashMap<usize, f64> = HashMap::new();
         for (b_op, by) in moves {
-            if move_run(ops, &by_op, b_op, by, &mut edits).is_some() {
+            if move_run(ops, by_op, b_op, by, &mut edits).is_some() {
                 moved.insert(b_op, by);
             }
         }
-        match fits(line, ops, &by_op, &advances, &leads, &moved) {
+        match fits(line, ops, by_op, (&olds, &advances), &leads, &moved) {
             // A right-to-left line keeps its right edge: one that would end elsewhere is laid out
             // again (from the right).
             Ok(right) if line.rtl && (right - line.origin.frame.u[1]).abs() > line.size.max(1.0) * 0.05 => {
@@ -724,6 +823,31 @@ pub(super) fn patch_line(
         }
     }
     Err("a run would grow into text placed after it")
+}
+
+/// Marked-content operator `op` (`BDC`) for a span whose words were all replaced: its `/ActualText`
+/// set to `actual` (the new words, when the span held exactly the replaced ones), else removed.
+/// `None` when nothing else is left to mark (no tag reference, no other property).
+fn retagged(op: &Op, actual: Option<&str>) -> Option<Op> {
+    if !op.is("BDC") {
+        return None;
+    }
+    match op.operands.get(1) {
+        Some(Object::Dict(d)) => {
+            let mut d = d.clone();
+            d.remove(b"ActualText");
+            if d.is_empty() {
+                return None;
+            }
+            if let Some(text) = actual.filter(|t| !t.is_empty()) {
+                d.set(b"ActualText".to_vec(), Object::String(PdfString::text(text)));
+            }
+            Some(Op::new("BDC", vec![op.operands.first().cloned().unwrap_or_else(|| Object::name("Span")), Object::Dict(d)]))
+        }
+        // A named property list in the resources: kept as it is.
+        Some(Object::Name(_)) => Some(op.clone()),
+        _ => None,
+    }
 }
 
 /// The average TJ adjustment between two neighbouring glyphs inside `ranges` of `units` when most
@@ -789,19 +913,17 @@ fn used_codes(ops: &[Op], shown: &[Shown]) -> HashMap<Vec<u8>, HashMap<char, Vec
     out
 }
 
-/// The bytes that show `text` in `m`: its own encoding, else character by character the codes the
-/// page already uses for them.
+/// The bytes that show `text` in `m`, character by character: the code `used` gives (the line's
+/// own, else the page's), else the font's own encoding.
 fn encode(m: &pdfcraft_fonts::pdf::Metrics, used: Option<&&HashMap<char, Vec<u8>>>, text: &str) -> Option<Vec<u8>> {
-    own_encode(m, text).or_else(|| {
-        let mut out = Vec::new();
-        for c in text.chars() {
-            match used.and_then(|u| u.get(&c)) {
-                Some(b) => out.extend_from_slice(b),
-                None => out.extend(own_encode(m, c.encode_utf8(&mut [0u8; 4]))?),
-            }
+    let mut out = Vec::new();
+    for c in text.chars() {
+        match used.and_then(|u| u.get(&c)) {
+            Some(b) => out.extend_from_slice(b),
+            None => out.extend(own_encode(m, c.encode_utf8(&mut [0u8; 4]))?),
         }
-        Some(out)
-    })
+    }
+    Some(out)
 }
 
 fn number(u: &Unit) -> Option<f64> {
@@ -939,7 +1061,7 @@ fn fits(
     line: &TextLine,
     ops: &[Op],
     by_op: &HashMap<usize, &Shown>,
-    advances: &HashMap<usize, Option<f64>>,
+    (olds, advances): (&HashMap<usize, f64>, &HashMap<usize, Option<f64>>),
     leads: &HashMap<usize, f64>,
     moved: &HashMap<usize, f64>,
 ) -> Result<f64, (usize, f64)> {
@@ -956,7 +1078,10 @@ fn fits(
         let k = s.frame.kx;
         // The run's start and end along the line's baseline.
         let at = line.origin.frame.coords(s.frame.origin).0;
-        let (start_x, end_x) = (at + s.frame.u[0], at + s.frame.u[1]);
+        let start_x = at + s.frame.u[0];
+        // Where its advance ended (a trailing space or closing move included, as in the new
+        // advance), else where its glyphs did.
+        let end_x = olds.get(&oi).map_or(at + s.frame.u[1], |adv| start_x + adv * k);
         let flows = prev_op.is_some_and(|p| !ops.get(p + 1..oi).unwrap_or_default().iter().any(positions));
         prev_op = Some(oi);
         // A run whose placing move the patch changed starts where it now goes.

@@ -2358,3 +2358,37 @@ animation effects	Off	Wyłączone
 	The objects are already in place.	Obiekty są już na swoim miejscu.
 	Text cannot be deleted with the selection; select only shapes and images.	Tekstu nie można usunąć z tym zaznaczeniem; zaznacz tylko kształty i obrazy.
 	Select an object to delete.	Zaznacz obiekt do usunięcia.
+	Correct recognized text…	Popraw rozpoznany tekst…
+	Accept recognized text	Zaakceptuj rozpoznany tekst
+	Confidence below {pct}%	Pewność poniżej {pct}%
+	Suspects: {n}	Podejrzane słowa: {n}
+	Checking page {done} of {total}…	Sprawdzanie strony {done} z {total}…
+	No suspects below this confidence	Brak podejrzanych słów poniżej tej pewności
+	Recognized with {pct}% confidence	Rozpoznano z pewnością {pct}%
+	Correct text	Poprawiony tekst
+	Accept	Zaakceptuj
+	Correct	Popraw
+	Accept all	Zaakceptuj wszystkie
+	Also repaint the scan	Przemaluj także skan
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Rysuje poprawione słowo także w skanie. Pozostaw wyłączone, jeśli obraz już pokazuje właściwe słowo.
+	Previous suspect	Poprzednie podejrzane słowo
+	Next suspect	Następne podejrzane słowo
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter akceptuje lub poprawia słowo. Tab przechodzi do następnego podejrzanego słowa.
+	Show suspects	Pokaż podejrzane słowa
+	Underline recognized words that text recognition was unsure of	Podkreśl rozpoznane słowa, których rozpoznawanie tekstu nie było pewne
+
+# Edit text ▸ Find and replace
+	Find and replace	Znajdź i zamień
+	Find and replace…	Znajdź i zamień…
+	Replace with	Zamień na
+	Regular expression	Wyrażenie regularne
+	Across line breaks	Ponad podziałami wierszy
+	This page only	Tylko ta strona
+	Match {c} of {n}	Trafienie {c} z {n}
+	Previous match	Poprzednie trafienie
+	Next match	Następne trafienie
+	Find next	Znajdź następne
+	Replace all	Zamień wszystko
+	Replaced {n}	Zamieniono: {n}
+	Replaced {n}, could not replace {failed}	Zamieniono: {n}; nie udało się zamienić: {failed}
+	Could not replace {n}:	Nie udało się zamienić ({n}):

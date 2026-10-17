@@ -2376,3 +2376,37 @@ animation effects	Off	Өшірулі
 	The objects are already in place.	Нысандар әлдеқашан орнында.
 	Text cannot be deleted with the selection; select only shapes and images.	Таңдаумен мәтінді жою мүмкін емес; тек пішіндер мен суреттерді таңдаңыз.
 	Select an object to delete.	Жою үшін нысанды таңдаңыз.
+	Correct recognized text…	Танылған мәтінді түзету…
+	Accept recognized text	Танылған мәтінді қабылдау
+	Confidence below {pct}%	Сенімділік {pct}%-дан төмен
+	Suspects: {n}	Күмәнді сөздер: {n}
+	Checking page {done} of {total}…	Беттерді тексеру: {done} / {total}…
+	No suspects below this confidence	Бұл сенімділіктен төмен күмәнді сөздер жоқ
+	Recognized with {pct}% confidence	{pct}% сенімділікпен танылды
+	Correct text	Түзетілген мәтін
+	Accept	Қабылдау
+	Correct	Түзету
+	Accept all	Барлығын қабылдау
+	Also repaint the scan	Скандалған суретті де қайта салу
+	Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.	Түзетілген сөзді скандалған суретке де салады. Кескін дұрыс сөзді көрсетіп тұрса, өшіріп қойыңыз.
+	Previous suspect	Алдыңғы күмәнді сөз
+	Next suspect	Келесі күмәнді сөз
+	Enter accepts or corrects the word. Tab goes to the next suspect.	Enter сөзді қабылдайды немесе түзетеді. Tab келесі күмәнді сөзге өтеді.
+	Show suspects	Күмәнді сөздерді көрсету
+	Underline recognized words that text recognition was unsure of	Мәтінді тану сенімсіз болған танылған сөздердің астын сызу
+
+# Edit text ▸ Find and replace
+	Find and replace	Табу және ауыстыру
+	Find and replace…	Табу және ауыстыру…
+	Replace with	Мынаған ауыстыру
+	Regular expression	Тұрақты өрнек
+	Across line breaks	Жол үзілімдері арқылы
+	This page only	Тек осы бет
+	Match {c} of {n}	{c}-сәйкестік / {n}
+	Previous match	Алдыңғы сәйкестік
+	Next match	Келесі сәйкестік
+	Find next	Келесіні табу
+	Replace all	Барлығын ауыстыру
+	Replaced {n}	Ауыстырылды: {n}
+	Replaced {n}, could not replace {failed}	Ауыстырылды: {n}; ауыстырылмады: {failed}
+	Could not replace {n}:	Ауыстырылмады ({n}):

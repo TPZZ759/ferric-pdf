@@ -326,6 +326,9 @@ pub struct DocView {
     pub flash: Option<(usize, [f32; 4], f64)>,
     /// Compare files: differences shaded on this document's pages (page, user-space box, colour).
     pub compare_marks: Vec<(usize, [f32; 4], Color32)>,
+    /// Scan & OCR: the recognised words recognition was unsure of, per page (Correct recognized
+    /// text, and Edit mode's "Show suspects").
+    pub suspects: crate::ocr_review_ui::SuspectCache,
     pages: HashMap<usize, PageTex>,
     /// Pages the renderer could not draw, with the reason (never re-requested).
     errors: HashMap<usize, String>,
@@ -353,6 +356,9 @@ pub struct DocView {
     pub(crate) texts: HashMap<usize, Arc<PageText>>,
     pub(crate) text_failed: HashSet<usize>,
     pub find: Option<Find>,
+    /// Edit text ▸ Find and replace (Ctrl+H), and the match it last scrolled to.
+    pub replace: Option<crate::replace_ui::ReplaceUi>,
+    pub(crate) replace_seen: Option<usize>,
     selection: Option<Selection>,
     /// Clicks in the current run on the text layer: two select a word, three the line, four the page.
     clicks: u32,
@@ -601,6 +607,7 @@ impl DocView {
             single_edges: None,
             flash: None,
             compare_marks: Vec::new(),
+            suspects: Default::default(),
             pages: HashMap::new(),
             errors: HashMap::new(),
             waiting_since: HashMap::new(),
@@ -616,6 +623,8 @@ impl DocView {
             texts: HashMap::new(),
             text_failed: HashSet::new(),
             find: None,
+            replace: None,
+            replace_seen: None,
             selection: None,
             clicks: 0,
             last_press_time: 0.0,
@@ -726,6 +735,7 @@ impl DocView {
         fresh.back = std::mem::take(&mut self.back);
         fresh.forward = std::mem::take(&mut self.forward);
         fresh.find = self.find.take();
+        fresh.replace = self.replace.take();
         fresh.pages = std::mem::take(&mut self.pages);
         fresh.thumbs = std::mem::take(&mut self.thumbs);
         fresh.viewport_w = self.viewport_w;
@@ -1080,6 +1090,29 @@ impl DocView {
         };
         if fx.is_some() || fy.is_some() {
             self.goto_point = Some((page, fx, fy, rel));
+        }
+    }
+
+    /// Correct recognized text: bring a box of `page` (PDF user space) to the middle of the
+    /// window, zoomed in until the box is easy to read (never zoomed out), a little left of the
+    /// middle so the review window at the right doesn't cover it.
+    pub fn reveal_user_rect(&mut self, page: usize, rect: [f64; 4], info: &DocInfo) {
+        let Some(p) = info.pages.get(page) else { return };
+        let (a, b) = (p.user_to_view(rect[0] as f32, rect[1] as f32), p.user_to_view(rect[2] as f32, rect[3] as f32));
+        // Big enough to read the letters (about 40 screen points tall), but never past 3x.
+        let height = (a[1] - b[1]).abs().max(1.0);
+        self.go_to_page(page);
+        let page = self.current;
+        let want = (40.0 / (height * PT)).clamp(1.0, 3.0);
+        if want > self.zoom {
+            self.zoom = want;
+            self.fit = Fit::None;
+            self.zoom_anchor = None;
+        }
+        let centre = [((rect[0] + rect[2]) / 2.0) as f32, ((rect[1] + rect[3]) / 2.0) as f32];
+        let [fx, fy] = p.dest_fraction(Some(centre[0]), Some(centre[1]), self.rotation);
+        if fx.is_some() || fy.is_some() {
+            self.goto_point = Some((page, fx, fy, vec2(self.viewport_w * 0.4, self.viewport_h / 2.0)));
         }
     }
 
@@ -2076,6 +2109,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let editing_content =
         (app.left_open && app.left == crate::LeftPanel::Tool("edit")) || matches!(app.quick_tool, QuickTool::AddText | QuickTool::EditText);
     let text_style = app.text_style.clone();
+    // Correct recognized text, or Edit mode with "Show suspects": underline the doubtful words.
+    let suspect_marks = crate::ocr_review_ui::marks_for(app, editing_content);
     let view = &mut app.views[index];
     // Opened without the owner password and something is restricted.
     let secured = doc.security_summary().is_some_and(|s| !(s.owner || (s.permissions.modify() && s.permissions.assemble())));
@@ -2738,6 +2773,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             view.signature_drag.prepare(ui.ctx(), doc, preview_target, scale);
             view.signature_drag.paint(painter, &pcx, &view.comments, view.pending_edit.as_ref());
 
+            crate::replace_ui::paint_matches(painter, view, &xf, info, i);
             // Text layer: find matches, selection, I-beam and drag-to-select.
             let to_screen = |g: [f32; 4]| xf.view_rect(g);
             if let Some(text) = view.texts.get(&i).cloned() {
@@ -2974,6 +3010,9 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                     painter.rect_filled(sr, CornerRadius::same(2), mc.gamma_multiply(0.28));
                 }
             }
+            if let Some((below, selected)) = suspect_marks {
+                crate::ocr_review_ui::paint_marks(painter, &xf, doc, i, &mut view.suspects, below, selected);
+            }
             if let Some((fp, fr, t0)) = view.flash
                 && fp == i
             {
@@ -3199,6 +3238,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         });
     }
     find_bar(view, info.pages.len(), avail, ui, &t);
+    crate::replace_ui::panel(ui.ctx(), view, doc, avail, &t, can_modify);
     if tool == QuickTool::EnhanceCamera {
         crate::camera_ui::bar(ui.ctx(), view, avail, &t, can_modify);
     }

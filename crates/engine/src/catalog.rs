@@ -127,6 +127,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
                 title: "Add content",
                 items: &[
                     item("Edit text & images", "text-cursor-input", "edit.edit_text", Ready),
+                    item("Find and replace", "replace", "edit.find_replace", Ready),
                     item("Text", "type", "edit.text", Ready),
                     item("Image", "image-plus", "edit.image", Ready),
                     item("Header and footer", "heading", "edit.header_footer", Ready),
@@ -254,7 +255,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
                 item("In multiple files", "files", "ocr.recognize_batch", Ready),
                 item("Enhance scanned file", "sparkles", "ocr.enhance", Planned("M10")),
                 item("Enhance camera image", "camera", "ocr.enhance_camera", Ready),
-                item("Correct recognized text", "text-select", "ocr.correct", Planned("M10")),
+                item("Correct recognized text", "text-select", "ocr.correct", Ready),
             ],
         }],
     },

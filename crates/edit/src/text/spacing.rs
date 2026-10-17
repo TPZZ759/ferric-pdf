@@ -125,12 +125,14 @@ impl Spacing {
         sp
     }
 
-    /// How the page sets glyph `b` after `a` (in `key`), when it knows: the same pair, else any pair
-    /// after `a` when those agree (within 4 units).
-    pub(super) fn adjust(&self, key: &FontSize, a: u32, b: u32) -> Option<f64> {
-        if let Some(v) = self.pairs.get(&(key.clone(), a, b)) {
-            return median(v);
-        }
+    /// How the page sets glyph `b` after `a` (in `key`), when it shows that very pair.
+    pub(super) fn pair(&self, key: &FontSize, a: u32, b: u32) -> Option<f64> {
+        self.pairs.get(&(key.clone(), a, b)).and_then(|v| median(v))
+    }
+
+    /// How the page sets anything after glyph `a` (in `key`), when every pair after it it shows
+    /// agrees (within 4 units): rounded advances.
+    pub(super) fn after(&self, key: &FontSize, a: u32) -> Option<f64> {
         let v = self.after.get(&(key.clone(), a))?;
         let (lo, hi) = v.iter().fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
         (v.len() >= 2 && hi - lo <= 4.0).then(|| median(v)).flatten()
