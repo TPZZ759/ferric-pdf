@@ -288,7 +288,7 @@ Every asset PdfCraft includes, bundles or uses to build its published material, 
 | `hayro-cmap` 0.1.0 | `assets/cmaps.brotli` | Adobe CMap resources (predefined CJK CMaps) (non-visual data, AGENTS.md §1.1) | Adobe | BSD-3-Clause | https://github.com/adobe-type-tools/cmap-resources (via hayro-cmap) | Character-code mapping tables required to read CJK PDFs. Non-visual data, allowed by AGENTS.md §1.1 |
 | `hayro-interpret` 0.7.0 | `src/font/generated/metrics.rs` | Standard-14 font metrics and encodings (as Rust tables) (non-visual data, AGENTS.md §1.1) | Adobe (Core 14 AFM metrics, PDF specification encodings); tables by The Hayro Authors | MIT OR Apache-2.0 | ISO 32000-2 Annex D; Adobe Core14 AFM files (via vendored hayro-interpret) | Glyph widths and encodings for non-embedded standard fonts. Non-visual data, allowed by AGENTS.md §1.1 |
 
-## Downloaded at build time (138)
+## Downloaded at build time (141)
 
 Fonts are fetched by `cargo xtask demo-pdf` into `target/demo-fonts/`, OCR models by `cargo xtask models` into `assets/models/`; each is verified by SHA-256 and never committed.
 
@@ -430,6 +430,9 @@ Fonts are fetched by `cargo xtask demo-pdf` into `target/demo-fonts/`, OCR model
 | `lookalike-sanslao.ttf` | Noto Sans Lao (variable) | The Noto Project Authors | OFL-1.1 | https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosanslao | Edit text: draws Lao characters a PDF's embedded font lacks (cargo xtask models) |
 | `lookalike-sansmyanmar.ttf` | Noto Sans Myanmar (variable) | The Noto Project Authors | OFL-1.1 | https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosansmyanmar | Edit text: draws Myanmar characters a PDF's embedded font lacks (cargo xtask models) |
 | `lookalike-sansethiopic.ttf` | Noto Sans Ethiopic (variable) | The Noto Project Authors | OFL-1.1 | https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosansethiopic | Edit text: draws Ethiopic characters a PDF's embedded font lacks (cargo xtask models) |
+| `lookalike-sansmath.ttf` | Noto Sans Math | The Noto Project Authors | OFL-1.1 | https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosansmath | Edit text: draws mathematical operators, arrows, letterlike and math alphanumeric symbols a PDF's embedded font lacks (cargo xtask models) |
+| `lookalike-sanssymbols.ttf` | Noto Sans Symbols (variable) | The Noto Project Authors | OFL-1.1 | https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosanssymbols | Edit text: draws technical and other symbols a PDF's embedded font lacks (cargo xtask models) |
+| `lookalike-sanssymbols2.ttf` | Noto Sans Symbols 2 | The Noto Project Authors | OFL-1.1 | https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosanssymbols2 | Edit text: draws dingbats, geometric shapes and pictographs a PDF's embedded font lacks (cargo xtask models) |
 | `lookalike-lxgwwenkaigb-regular.ttf` | LXGW WenKai (regular) | The LXGW WenKai Project Authors | OFL-1.1 | https://github.com/lxgw/LxgwWenKai/tree/5dea838d5202323f27de77cdc5436e9d214d8fb4 | Edit text: draws Simplified Chinese characters a PDF's embedded Chinese text subset lacks, or stands in for it (cargo xtask models) |
 | `lookalike-lxgwwenkaigb-bold.ttf` | LXGW WenKai (bold) | The LXGW WenKai Project Authors | OFL-1.1 | https://github.com/lxgw/LxgwWenKai/tree/5dea838d5202323f27de77cdc5436e9d214d8fb4 | Edit text: draws Simplified Chinese characters a PDF's embedded Chinese text subset lacks, or stands in for it (cargo xtask models) |
 

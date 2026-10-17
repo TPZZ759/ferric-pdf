@@ -28,7 +28,7 @@ mod patch;
 mod regions;
 mod spacing;
 #[cfg(test)]
-mod vertical_tests;
+mod writing_tests;
 use regions::{group_blocks, rewrite_styled_block};
 
 /// One line of existing text.

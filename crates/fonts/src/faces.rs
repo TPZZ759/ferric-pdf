@@ -776,7 +776,33 @@ const ALIKES: &[Alike] = &[
     alike("lookalike-sanslao", "Noto Sans Lao", Kind::VarUpright),
     alike("lookalike-sansmyanmar", "Noto Sans Myanmar", Kind::VarUpright),
     alike("lookalike-sansethiopic", "Noto Sans Ethiopic", Kind::VarUpright),
+    alike("lookalike-sansmath", "Noto Sans Math", Kind::VarUpright),
+    alike("lookalike-sanssymbols", "Noto Sans Symbols", Kind::VarUpright),
+    alike("lookalike-sanssymbols2", "Noto Sans Symbols 2", Kind::VarUpright),
 ];
+
+/// Mathematical symbols: General Punctuation's math marks aside, Letterlike Symbols, Arrows,
+/// Mathematical Operators, Miscellaneous Technical, the Miscellaneous Mathematical Symbols, the
+/// Supplemental Arrows and Operators, and Mathematical Alphanumeric Symbols.
+fn math_char(c: char) -> bool {
+    matches!(u32::from(c), 0x2100..=0x23FF | 0x27C0..=0x27EF | 0x27F0..=0x27FF | 0x2900..=0x2AFF | 0x2B00..=0x2BFF | 0x1D400..=0x1D7FF)
+}
+
+/// Symbols and pictographs: Enclosed Alphanumerics, Box Drawing to Dingbats (geometric shapes,
+/// miscellaneous symbols), Braille, and the pictographs and emoji blocks.
+fn symbol_char(c: char) -> bool {
+    matches!(u32::from(c), 0x2400..=0x27BF | 0x2800..=0x28FF | 0x1F000..=0x1FBFF)
+}
+
+/// The faces for symbols no text face has, best first for `text`: mathematical ones first in
+/// Noto Sans Math, dingbats and pictographs first in Noto Sans Symbols 2.
+fn symbol_stems(text: &str) -> &'static [&'static str] {
+    if text.chars().any(math_char) && !text.chars().any(symbol_char) {
+        &["lookalike-sansmath", "lookalike-sanssymbols", "lookalike-sanssymbols2"]
+    } else {
+        &["lookalike-sanssymbols2", "lookalike-sanssymbols", "lookalike-sansmath"]
+    }
+}
 
 /// Which look-alike stands in for which `/BaseFont` family: (folded family, with `*` after it for a
 /// prefix or before it for a suffix, look-alike, whether it has that font's metrics). The first
@@ -1223,6 +1249,12 @@ fn plan(base_font: &str, flags: u32, text: &str) -> Vec<(&'static Alike, bool)> 
     push(generic_stem(generic_kind(base_font, flags)), false);
     for stem in ["lookalike-notosans", "lookalike-notoserif"] {
         push(stem, false);
+    }
+    // Symbols the text faces lack (∶, ⊕, dingbats, 👍): only reached when no face before has them.
+    if text.chars().any(|c| math_char(c) || symbol_char(c) || u32::from(c) >= 0x2000 && !c.is_alphanumeric() && !c.is_whitespace()) {
+        for stem in symbol_stems(text) {
+            push(stem, false);
+        }
     }
     out
 }
@@ -2338,9 +2370,32 @@ mod tests {
             "lookalike-sanslao" => "ພາສາລາວ",
             "lookalike-sansmyanmar" => "မြန်မာဘာသာ",
             "lookalike-sansethiopic" => "አማርኛ ቋንቋ",
+            "lookalike-sansmath" => "∶ ⊕ ← ‖ 𝑝 ∑",
+            "lookalike-sanssymbols" => "← •",
+            "lookalike-sanssymbols2" => "• ● ✁ ❞ 👍",
             "lookalike-notosans" | "lookalike-notoserif" | "lookalike-opensans" => "Hello, Привет, Ωmega, Zażółć, éüñ, Việt 0123",
             _ => "The quick brown fox jumps over the lazy dog, éüñ 0123456789",
         }
+    }
+
+    #[test]
+    fn symbols_no_text_face_has_come_from_the_math_and_symbol_faces() {
+        let Some(dir) = look_alike_dirs().into_iter().find(|d| d.join("lookalike-sansmath.ttf").is_file()) else {
+            eprintln!("skipped: the look-alike fonts are not fetched (cargo xtask models, or set PDFCRAFT_MODELS)");
+            return;
+        };
+        assert!(dir.join("lookalike-sanssymbols2.ttf").is_file());
+        // U+2236 RATIO and U+2295 CIRCLED PLUS: in no text look-alike, in Noto Sans Math.
+        let math = face_for_descriptor("ABCDEF+UnknownSans", 400.0, 0.0, 0, "\u{2236}\u{2295}").expect("a face for math symbols");
+        assert!(math.family == "Noto Sans Math" || math.source == Source::Installed, "{}", math.family);
+        // A dingbat and a pictograph: Noto Sans Symbols 2.
+        let dingbat = face_for_descriptor("ABCDEF+UnknownSans", 400.0, 0.0, 0, "\u{2701}\u{1F44D}").expect("a face for dingbats");
+        assert!(dingbat.family == "Noto Sans Symbols 2" || dingbat.source == Source::Installed, "{}", dingbat.family);
+        // Text the text faces show keeps them.
+        assert_ne!(face_for_descriptor("ABCDEF+UnknownSans", 400.0, 0.0, 0, "abc").map(|f| f.family), Some("Noto Sans Math".into()));
+        // A line mixing them gets one face per stretch, combined.
+        let mixed = face_for_runs("ABCDEF+UnknownSans", 400.0, 0.0, 0, "x \u{2236} 3").expect("a combined face");
+        assert!(mixed.covers("x \u{2236} 3".chars()));
     }
 
     #[test]

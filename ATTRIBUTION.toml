@@ -4801,6 +4801,45 @@ usage = "Edit text: draws Ethiopic characters a PDF's embedded font lacks (cargo
 sha256 = "0dbccc00b22d180ebd6a4bd8a733918a29e709fa6798023adc3e6cd40da65077"
 
 [[fetched]]
+file = "lookalike-sansmath.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosansmath/NotoSansMath-Regular.ttf"
+title = "Noto Sans Math"
+author = "The Noto Project Authors"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosansmath"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosansmath/OFL.txt"
+licence_sha256 = "403a95275b469061b7d4371c328e0ada3bc7d63328abe2e88aad5cd243b2fe21"
+kind = "edit-font"
+usage = "Edit text: draws mathematical operators, arrows, letterlike and math alphanumeric symbols a PDF's embedded font lacks (cargo xtask models)"
+sha256 = "3f495fe933c06786e4d5f6d86b8ee70b6753a68ee3b9d87528726de0f6e2c47d"
+
+[[fetched]]
+file = "lookalike-sanssymbols.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosanssymbols/NotoSansSymbols%5Bwght%5D.ttf"
+title = "Noto Sans Symbols (variable)"
+author = "The Noto Project Authors"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosanssymbols"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosanssymbols/OFL.txt"
+licence_sha256 = "b118dd41337806a5d4797052c77caf3bd096aed783e5eb21b4d11154351e1ac0"
+kind = "edit-font"
+usage = "Edit text: draws technical and other symbols a PDF's embedded font lacks (cargo xtask models)"
+sha256 = "f7e7e04b4a24b6c78893d50cbfd2b2f6cae49617ab047bfef668d252adb128f7"
+
+[[fetched]]
+file = "lookalike-sanssymbols2.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf"
+title = "Noto Sans Symbols 2"
+author = "The Noto Project Authors"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosanssymbols2"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/notosanssymbols2/OFL.txt"
+licence_sha256 = "b118dd41337806a5d4797052c77caf3bd096aed783e5eb21b4d11154351e1ac0"
+kind = "edit-font"
+usage = "Edit text: draws dingbats, geometric shapes and pictographs a PDF's embedded font lacks (cargo xtask models)"
+sha256 = "7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21"
+
+[[fetched]]
 file = "lookalike-lxgwwenkaigb-regular.ttf"
 url = "https://github.com/lxgw/LxgwWenKai/releases/download/v1.330/LXGWWenKai-Regular.ttf"
 title = "LXGW WenKai (regular)"
