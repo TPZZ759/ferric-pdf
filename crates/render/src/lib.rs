@@ -8,6 +8,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod image_cache;
 mod inspect;
 mod pixels;
 mod raster;
@@ -15,6 +16,11 @@ mod reading;
 mod structure;
 pub mod text;
 
+pub use hayro::hayro_interpret::ImageStore;
+pub use image_cache::{
+    DEFAULT_IMAGE_CACHE_BYTES, DEFAULT_IMAGE_CACHE_ENTRIES, IMAGE_CACHE_ENV, ImageStoreStats, clear_image_cache, image_cache_stats,
+    set_image_cache_limits, shared_image_store,
+};
 pub use inspect::{
     Annotation, Attachment, AttachmentSource, DestView, DocInfo, Field, FieldKind, FontInfo, Layer, LayerOp, Link, LinkTarget, OutlineItem, PageInfo,
     RemoteDestination, Xfa, attachment_data, check_pages, inspect, pretty_date,

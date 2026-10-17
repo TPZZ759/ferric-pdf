@@ -84,6 +84,16 @@ impl<'a> RenderCache<'a> {
             outline_cache: Rc::new(RefCell::new(HashMap::new())),
         }
     }
+
+    /// PdfCraft patch: a render cache whose decoded images live in a shared, bounded store
+    /// (`hayro_interpret::ImageStore`), so a later cache for the same document, on any thread,
+    /// finds them already decoded.
+    pub fn with_document_images(images: hayro_interpret::DecodedImageCache) -> Self {
+        Self {
+            interpreter_cache: InterpreterCache::with_document_images(images),
+            outline_cache: Rc::new(RefCell::new(HashMap::new())),
+        }
+    }
 }
 
 /// PdfCraft patch: replacement colours for the "reading colours" view setting (Acrobat's
