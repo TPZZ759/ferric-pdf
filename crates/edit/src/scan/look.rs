@@ -236,9 +236,48 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         return None;
     }
     let mut ls: Vec<f32> = ring.iter().map(|x| x.0).collect();
-    let bg_lum = median(&mut ls)?;
-    let mut dev: Vec<f32> = ring.iter().map(|x| (x.0 - bg_lum).abs()).collect();
-    let noise = (median(&mut dev)? * 1.4826).max(1.0);
+    let ring_lum = median(&mut ls)?;
+    let mut dev: Vec<f32> = ring.iter().map(|x| (x.0 - ring_lum).abs()).collect();
+    let ring_noise = (median(&mut dev)? * 1.4826).max(1.0);
+    // The line may stand on a ground of its own: a dark band behind light letters (a heading
+    // printed white on black), a shaded box. Its letters cover well under half of their box, so
+    // the box's median is that ground; when it is far from the ring's and the band runs on past
+    // the line's ends, the ground is the paper the letters are read against, erased back to and
+    // drawn on.
+    let in_box_core = |s: f64, t: f64| (0.1 * h..=0.9 * h).contains(&t) && (0.0..=line.len).contains(&s);
+    let at_ends = |s: f64, t: f64| {
+        (0.2 * h..=0.8 * h).contains(&t)
+            && ((-0.5 * h_along..=-0.1 * h_along).contains(&s) || (line.len + 0.1 * h_along..=line.len + 0.5 * h_along).contains(&s))
+    };
+    let pick = |f: &dyn Fn(f64, f64) -> bool| -> Vec<(f32, usize)> {
+        (0..rows)
+            .flat_map(|row| (0..cols).map(move |c| (row, c)))
+            .filter(|&(row, c)| f(s_of(c), t_of(row)))
+            .filter_map(|(row, c)| match cells.get(row * cols + c) {
+                Some(&(l, Some(p))) => Some((l, p)),
+                _ => None,
+            })
+            .collect()
+    };
+    let boxed = pick(&in_box_core);
+    let ground = {
+        let mut v: Vec<f32> = boxed.iter().map(|x| x.0).collect();
+        median(&mut v)
+    };
+    let far0 = (6.0 * ring_noise).max(24.0);
+    let own_ground = ground.filter(|g| (g - ring_lum).abs() > far0).filter(|g| {
+        let ends = pick(&at_ends);
+        ends.len() >= 4 && ends.iter().filter(|x| (x.0 - g).abs() <= far0 / 2.0).count() * 2 > ends.len()
+    });
+    let (bg_lum, noise, ring) = match own_ground {
+        Some(g) => {
+            // Its grain from the box's and the ring's pixels near it.
+            let near: Vec<(f32, usize)> = boxed.iter().chain(&ring).copied().filter(|x| (x.0 - g).abs() <= far0 / 2.0).collect();
+            let mut dev: Vec<f32> = near.iter().map(|x| (x.0 - g).abs()).collect();
+            (g, (median(&mut dev).unwrap_or(1.0) * 1.4826).max(1.0), near)
+        }
+        None => (ring_lum, ring_noise, ring),
+    };
     // Paper pixels of the ring: within three noise levels of the median.
     let paper: Vec<usize> = ring.iter().filter(|x| (x.0 - bg_lum).abs() <= 3.0 * noise).map(|x| x.1).collect();
     let bg_raw = typical_raw(r, &paper)?;

@@ -1946,3 +1946,42 @@ fn strokes_on_oblong_pixels_are_weighed_across_the_line() {
         assert_eq!(look.weight == Weight::Bold, bold, "{file}: stroke {} vs {:?}", look.stroke_xh, look.face_stroke);
     }
 }
+
+#[test]
+fn white_letters_on_a_dark_band_are_erased_to_the_band_and_drawn_light() {
+    // A heading printed white on a black band (the band runs past the line's ends, the page is
+    // white above and below it): the band is the paper, the letters' light colour the ink. A word
+    // erased leaves the band, never a white hole, and the new letters are light, drawn into the
+    // band or as outlines over it.
+    let Some(face) = arimo() else { return };
+    let text = "How did you hear about us";
+    for ink in [ScanInk::Raster, ScanInk::Vector] {
+        let mut doc = synth_scan(&Synth { band: Some(30), ink: 240, ..Synth::new(&face, text, 40.0) });
+        let look = scan_look(&doc, 0, 0).unwrap();
+        assert!(look.background[0] < 0.25 && look.ink[0] > 0.75, "{look:?}");
+        let (before, _) = image_pixels(&doc);
+        pdfcraft_fonts::faces::override_on_this_thread(Some(face.clone()));
+        edit_scanned(&mut doc, 0, 0, Some(3), "Raeh", &BlockStyle { scan_ink: Some(ink), ..Default::default() }).unwrap();
+        let (after, _) = image_pixels(&doc);
+        let w = before.w;
+        // The band is rows 34..98 (baseline 80, 40 pixels to the em); the white page around it
+        // keeps every pixel.
+        for (i, (a, b)) in before.data.iter().zip(&after.data).enumerate() {
+            let y = i / w;
+            if !(30..102).contains(&y) {
+                assert_eq!(a, b, "{ink:?}: the page outside the band changed at row {y}");
+            }
+        }
+        let light = |px: &[u8]| px.iter().enumerate().filter(|(i, v)| (36..96).contains(&(i / w)) && **v > 128).count();
+        let (l0, l1) = (light(&before.data), light(&after.data));
+        match ink {
+            // A word of light letters for one: about as much light as before.
+            ScanInk::Raster => assert!((l1 as f64 / l0 as f64 - 1.0).abs() < 0.2, "{ink:?}: {l0} light pixels before, {l1} after"),
+            // The word erased to the band, the new letters drawn over it in the light ink.
+            _ => {
+                assert!(l1 < l0, "{ink:?}: {l0} light pixels before, {l1} after");
+                assert!(page_content(&doc).contains(&format!("{} g", fmt(look.ink[0]))), "{}", page_content(&doc));
+            }
+        }
+    }
+}
