@@ -836,7 +836,7 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
                 let kept = if p.scanned { scan_fonts_kept } else { fonts_kept };
                 let after = m.tool("text_lines", at.clone())?.ok().map(|v| items(&v, "lines", "line"));
                 rec.fonts_kept = after.as_ref().map(|a| kept(&lines, a, p.rect));
-                let split = after.as_ref().map(|a| edited_lines(&lines, a));
+                let split = after.as_ref().map(|a| edited_lines(&lines, a, p.rect));
                 rec.edited_lines = split.as_ref().map(|s| (s.before.len(), s.after.len()));
                 match m.render(doc, page, o.dpi)? {
                     Ok(img) => {
@@ -1181,14 +1181,15 @@ fn scan_ops(ops: &[lopdf::content::Operation], names: &HashMap<Vec<u8>, String>,
 
 /// The lines an edit changed, by text: the boxes of the lines whose text is gone (before) and of
 /// those whose text is new (after), and the lines whose text stayed, as `(before, after)` indexes
-/// into the two listings (paired by text, nearest box first).
+/// into the two listings (paired by text, nearest box first). When the edit changed lines of the
+/// paragraph (box `para`), its lines that moved are its reflow and count as edited too.
 struct EditedLines {
     before: Vec<[f64; 4]>,
     after: Vec<[f64; 4]>,
     unedited: Vec<(usize, usize)>,
 }
 
-fn edited_lines(before: &[Item], after: &[Item]) -> EditedLines {
+fn edited_lines(before: &[Item], after: &[Item], para: [f64; 4]) -> EditedLines {
     let mut taken = vec![false; after.len()];
     let mut out = EditedLines { before: Vec::new(), after: Vec::new(), unedited: Vec::new() };
     let centre = |r: [f64; 4]| ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
@@ -1216,6 +1217,26 @@ fn edited_lines(before: &[Item], after: &[Item]) -> EditedLines {
         }
     }
     out.after = after.iter().zip(&taken).filter(|(_, t)| !**t).map(|(a, _)| a.rect).collect();
+    // The paragraph's reflow: its rows that moved (within the box, or the rows it grew by below).
+    if !out.before.is_empty() || !out.after.is_empty() {
+        let height = before.iter().filter(|b| overlaps(b.rect, para, 0.5)).map(|b| b.rect[3] - b.rect[1]).fold(0.0, f64::max);
+        let grown = [para[0], para[1], para[2], para[3] + height * 2.0];
+        let moved = |(i, j): &(usize, usize)| match (before.get(*i), after.get(*j)) {
+            (Some(b), Some(a)) => {
+                let d = b.rect.iter().zip(&a.rect).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+                d > 1.0 && overlaps(b.rect, para, 0.5) && overlaps(a.rect, grown, 0.5)
+            }
+            _ => false,
+        };
+        let (reflowed, kept): (Vec<_>, Vec<_>) = out.unedited.iter().partition(|p| moved(p));
+        for (i, j) in reflowed {
+            if let (Some(b), Some(a)) = (before.get(i), after.get(j)) {
+                out.before.push(b.rect);
+                out.after.push(a.rect);
+            }
+        }
+        out.unedited = kept;
+    }
     out
 }
 
@@ -1895,10 +1916,15 @@ mod tests {
             [item("One line", [0.0, 0.0, 50.0, 10.0]), item("the edited one", [0.0, 12.0, 60.0, 22.0]), item("last", [0.0, 24.0, 20.0, 34.0])];
         // The edit changed the second line and moved the third (it is still unedited text).
         let after = [item("One line", [0.0, 0.0, 50.0, 10.0]), item("the tide one", [0.0, 12.0, 55.0, 22.0]), item("last", [0.0, 30.0, 20.0, 40.0])];
-        let e = edited_lines(&before, &after);
+        // Outside the edited paragraph (its box is the second line's), the moved line is unedited.
+        let e = edited_lines(&before, &after, [0.0, 12.0, 60.0, 22.0]);
         assert_eq!(e.before, vec![[0.0, 12.0, 60.0, 22.0]]);
         assert_eq!(e.after, vec![[0.0, 12.0, 55.0, 22.0]]);
         assert_eq!(e.unedited, vec![(0, 0), (2, 2)]);
+        // Inside it (the paragraph is all three lines), it is the paragraph's reflow.
+        let e = edited_lines(&before, &after, [0.0, 0.0, 60.0, 34.0]);
+        assert_eq!(e.before, vec![[0.0, 12.0, 60.0, 22.0], [0.0, 24.0, 20.0, 34.0]]);
+        assert_eq!(e.unedited, vec![(0, 0)]);
     }
 
     #[test]
