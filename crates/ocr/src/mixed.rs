@@ -105,7 +105,8 @@ pub(crate) const MARGIN: f32 = 0.15;
 
 /// The parts of a line (fractions along its cut) worth reading again with other models: all of
 /// it when the line as a whole is unsure; otherwise ink nothing was read in (`unread`, from
-/// [`crate::rec::unread_ink`]) and words in a script `model` doesn't own, and, when
+/// [`crate::rec::unread_ink`]) and words in a script `model` doesn't own or mixing Latin, Greek
+/// and Cyrillic letters ([`look_alike_mix`]), and, when
 /// `eager` (the language is detected, not given), words read unsurely. A word's part reaches
 /// halfway to its neighbours on either side, so it holds the whole word and none of the next;
 /// parts that touch are joined.
@@ -123,7 +124,34 @@ pub(crate) fn suspects(line: &LineRead, unread: &[(f32, f32)], model: Script, in
     if line.confidence < LOST_LINE || (unsure && (eager || foreign_share >= 0.2)) {
         return vec![(0.0, 1.0)];
     }
-    join(doubtful_words(line, unread, (0.0, 1.0), if eager { UNSURE } else { 0.0 }, foreign), true)
+    join(doubtful_words(line, unread, (0.0, 1.0), if eager { UNSURE } else { 0.0 }, |t| foreign(t) || look_alike_mix(t)), true)
+}
+
+/// The words of `line` read with at least [`UNSURE`] in a script `model` owns, or in none
+/// (digits, punctuation): where their glyphs are, and how far their ink may reach (a glyph is read
+/// somewhere within its character: a third of the line height either side), as fractions along
+/// the cut: `(glyphs, reach)`.
+pub(crate) fn sure_words(line: &LineRead, model: Script, installed: &[Script]) -> Vec<((f32, f32), (f32, f32))> {
+    let margin = if line.core.is_empty() { 0.0 } else { 0.3 * crate::rec::HEIGHT as f32 / line.core.len() as f32 };
+    line.glyphs
+        .split(|g| g.text.trim().is_empty())
+        .filter(|w| !w.is_empty())
+        .filter_map(|w| {
+            let (first, last) = (w.first()?, w.last()?);
+            let prob = w.iter().map(|g| g.prob).sum::<f32>() / w.len() as f32;
+            let own = writing_of(w.iter().map(|g| g.text.as_str())).is_none_or(|x| owners(x, installed).contains(&model));
+            let (lo, hi) = (first.fu0, last.fu1.max(first.fu0));
+            (prob >= UNSURE && own).then_some(((lo, hi), ((lo - margin).max(0.0), (hi + margin).min(1.0))))
+        })
+        .collect()
+}
+
+/// Whether a word mixes Latin, Greek and Cyrillic letters ("'Ovoμα" for "Όνομα", "θ0ll" for
+/// "θ0∥"): letters of one script read as look-alikes of another's, worth reading again whoever
+/// read it.
+fn look_alike_mix(text: &str) -> bool {
+    let ws: Vec<Writing> = text.chars().filter_map(writing).collect();
+    ws.iter().all(|w| matches!(w, Writing::Latin | Writing::Greek | Writing::Cyrillic)) && ws.first().is_some_and(|f| ws.iter().any(|w| w != f))
 }
 
 /// The parts of `span` of a line worth a closer look after the other models' words were merged
@@ -284,8 +312,15 @@ pub(crate) fn merge_span(
         // The main model's digits and Latin words go into a script pack's reading, as when the
         // pack reads the page ([`crate::rec::settle`]).
         if model == Script::Main && c.model != Script::Main {
-            let pack = LineRead { confidence: crate::rec::confidence(&glyphs), glyphs: glyphs.clone(), ink: line.ink.clone() };
-            let main = LineRead { confidence: crate::rec::confidence(&inside), glyphs: inside.clone(), ink: Vec::new() };
+            let pack = LineRead {
+                confidence: crate::rec::confidence(&glyphs),
+                glyphs: glyphs.clone(),
+                ink: line.ink.clone(),
+                core: line.core.clone(),
+                rows: line.rows.clone(),
+            };
+            let main =
+                LineRead { confidence: crate::rec::confidence(&inside), glyphs: inside.clone(), ink: Vec::new(), core: Vec::new(), rows: Vec::new() };
             let (crate::rec::Settled::Script(l) | crate::rec::Settled::Main(l)) = crate::rec::settle(&pack, &main);
             glyphs = l.glyphs;
         }
@@ -467,7 +502,7 @@ fn rebuild(line: &LineRead, span: (f32, f32), words: &[Vec<Glyph>]) -> LineRead 
     while out.last().is_some_and(|g| g.text.trim().is_empty()) {
         out.pop();
     }
-    LineRead { confidence: crate::rec::confidence(&out), glyphs: out, ink: line.ink.clone() }
+    LineRead { confidence: crate::rec::confidence(&out), glyphs: out, ink: line.ink.clone(), core: line.core.clone(), rows: line.rows.clone() }
 }
 
 #[cfg(test)]
@@ -479,7 +514,7 @@ mod tests {
     }
 
     fn read(glyphs: Vec<Glyph>) -> LineRead {
-        LineRead { confidence: crate::rec::confidence(&glyphs), glyphs, ink: vec![1.0; 100] }
+        LineRead { confidence: crate::rec::confidence(&glyphs), glyphs, ink: vec![1.0; 100], core: Vec::new(), rows: Vec::new() }
     }
 
     #[test]
@@ -529,6 +564,17 @@ mod tests {
         // taking in the unread ink after it; the two touch, so they are one part.
         assert_eq!(s.len(), 1, "{s:?}");
         assert!((s[0].0 - (0.07 + 0.3) / 2.0).abs() < 1e-4 && s[0].1 == 1.0, "{s:?}");
+        // A word mixing Greek and Latin letters is one, read surely or not.
+        let mix = vec![g("o", 0.1, 0.99), g(" ", 0.2, 0.9), g("O", 0.5, 0.99), g("v", 0.52, 0.99), g("μ", 0.54, 0.99), g("α", 0.56, 0.99)];
+        let s = suspects(&read(mix), &[], Script::Main, &installed, false);
+        assert!(s.len() == 1 && s[0].0 > 0.1 && s[0].1 == 1.0, "{s:?}");
+        assert!(
+            look_alike_mix("'Ovoμα")
+                && look_alike_mix("pyсский")
+                && !look_alike_mix("Όνομα")
+                && !look_alike_mix("12")
+                && !look_alike_mix("English日本語")
+        );
         // Given the language, a word read unsurely in the model's own script is no suspect.
         let s =
             suspects(&read(vec![g("o", 0.1, 0.99), g(" ", 0.2, 0.9), g("k", 0.5, 0.7), g("x", 0.55, 0.99)]), &[], Script::Main, &installed, false);
@@ -540,7 +586,7 @@ mod tests {
         let unsure = read(vec![g("o", 0.1, 0.5), g("k", 0.15, 0.6)]);
         assert_eq!(suspects(&unsure, &[], Script::Main, &installed, false), [(0.0, 1.0)]);
         assert_eq!(suspects(&read(Vec::new()), &[], Script::Main, &installed, false), [(0.0, 1.0)]);
-        let blank = LineRead { glyphs: Vec::new(), confidence: 0.0, ink: vec![0.0; 10] };
+        let blank = LineRead { glyphs: Vec::new(), confidence: 0.0, ink: vec![0.0; 10], core: Vec::new(), rows: Vec::new() };
         assert!(suspects(&blank, &[], Script::Main, &installed, false).is_empty());
     }
 

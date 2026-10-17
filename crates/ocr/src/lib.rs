@@ -491,18 +491,21 @@ const SMALL_PRINT: f32 = 16.0;
 /// A part of a line: the line's number and the part's span (fractions along its cut).
 type Part = (usize, (f32, f32));
 
-/// Doubtful parts of lines every other model reads before the rest are read only by those that
-/// won some ([`Ocr::mix`]).
+/// Doubtful parts of lines every other model reads, a round at a time, before the rest are read
+/// only by those that won some ([`Ocr::merge_parts`]).
 const MIX_SAMPLE: usize = 4;
+/// At most this many rounds of samples ([`Ocr::merge_parts`]).
+const MIX_ROUNDS: usize = 6;
 /// Lines [`AUTO`] reads with every model to tell which script a page is in (the widest), and how
 /// much of each: its middle, this many line heights long (a few words tell a script as well as
 /// a whole line, at a fraction of the cost with eleven models).
 const AUTO_SAMPLE: usize = 6;
 const AUTO_HEIGHTS: f32 = 14.0;
 /// How sure the main model must read a line for [`AUTO`] to try only the packs of scripts
-/// whose letters pass for Latin ones ([`LATIN_LOOK_ALIKES`]) on a page it reads so.
+/// whose letters pass for Latin ones (Cyrillic and Greek) on a page it reads so.
 const AUTO_SURE: f32 = 0.9;
-const LATIN_LOOK_ALIKES: [Script; 3] = [Script::EastSlavic, Script::Cyrillic, Script::Greek];
+/// How many of the sample lines the packs of those scripts read on such a page.
+const LOOK_ALIKE_SAMPLE: usize = 3;
 /// The script packs [`AUTO`] tries, in order: on a tie the earlier wins, so Russian, Ukrainian
 /// and Belarusian come before the other Cyrillic alphabets.
 const AUTO_ORDER: [Script; 10] = [
@@ -656,6 +659,12 @@ impl Ocr {
         if options.mixed_scripts {
             self.mix(img, &crops, &mut reads, script, &main, auto && !sure)?;
         }
+        // Spaces blur, compression or low resolution closed up, where the paper between the
+        // words is still there.
+        for r in &mut reads {
+            rec::split_at_gaps(r);
+            rec::add_full_stops(r);
+        }
         let (mut rtl_lines, mut ltr_lines) = (0usize, 0usize);
         let lines: Vec<Line> = reads
             .iter()
@@ -714,6 +723,8 @@ impl Ocr {
             let unread = rec::unread_ink(l);
             parts.extend(mixed::suspects(l, &unread, model, &installed, eager).into_iter().map(|span| (i, span)));
         }
+        // Cut at the paper between words: a cut through a word reads as two halves.
+        let parts = snap_parts(lines, parts, model, &installed);
         let others: Vec<Script> = installed.iter().copied().filter(|s| *s != model).collect();
         let changed = self.merge_parts(img, crops, lines, &parts, model, &others, main, &installed)?;
         // Where another model's words went into part of a line, the rest of the part is looked at
@@ -733,8 +744,9 @@ impl Ocr {
     }
 
     /// Read `parts` of `lines` with the other installed models and merge in the readings that win
-    /// ([`mixed::merge_span`]). With many parts, every model reads a sample of the widest first and
-    /// only those whose words were used read the rest. Returns the parts that changed.
+    /// ([`mixed::merge_span`]). With many parts, in rounds: every model not yet chosen reads a
+    /// sample of the widest parts still unsettled, and those whose words were used there read the
+    /// rest; until a round chooses no new model. Returns the parts that changed.
     #[allow(clippy::too_many_arguments)]
     fn merge_parts(
         &self,
@@ -768,22 +780,52 @@ impl Ocr {
                 read_with(m, &all, &mut candidates)?;
             }
         } else {
+            // Rounds: every model not yet chosen reads a sample of the widest parts still
+            // unsettled, and the models whose words were used there read every part; until a round
+            // finds no new model (a page in several scripts needs several rounds: one sample of
+            // four parts holds a few of its scripts at most).
             let mut order = all.clone();
             order.sort_by_key(|&k| std::cmp::Reverse(cuts.get(k).map_or(0, |c| c.width)));
-            let (sample, rest) = order.split_at(MIX_SAMPLE);
-            for &m in others {
-                read_with(m, sample, &mut candidates)?;
-            }
+            let mut sampled = vec![false; cuts.len()];
             let mut winners: Vec<Script> = Vec::new();
-            for &k in sample {
-                let (Some((i, span)), Some(c)) = (parts.get(k), candidates.get(k)) else { continue };
-                let Some(line) = lines.get(*i) else { continue };
-                if let Some((_, used)) = mixed::merge_span(model, line, *span, c, installed) {
-                    winners.extend(used.into_iter().filter(|m| !winners.contains(m)).collect::<Vec<_>>());
+            for _ in 0..MIX_ROUNDS {
+                let settled = |k: usize, candidates: &Vec<Vec<mixed::Candidate>>| {
+                    let (Some((i, span)), Some(c)) = (parts.get(k), candidates.get(k)) else { return true };
+                    lines.get(*i).is_none_or(|line| mixed::merge_span(model, line, *span, c, installed).is_some())
+                };
+                let sample: Vec<usize> = order
+                    .iter()
+                    .copied()
+                    .filter(|&k| !sampled.get(k).copied().unwrap_or(true) && !settled(k, &candidates))
+                    .take(MIX_SAMPLE)
+                    .collect();
+                if sample.is_empty() {
+                    break;
                 }
-            }
-            for &m in &winners {
-                read_with(m, rest, &mut candidates)?;
+                for &k in &sample {
+                    if let Some(s) = sampled.get_mut(k) {
+                        *s = true;
+                    }
+                }
+                for &m in others.iter().filter(|m| !winners.contains(m)) {
+                    read_with(m, &sample, &mut candidates)?;
+                }
+                let mut new: Vec<Script> = Vec::new();
+                for &k in &sample {
+                    let (Some((i, span)), Some(c)) = (parts.get(k), candidates.get(k)) else { continue };
+                    let Some(line) = lines.get(*i) else { continue };
+                    if let Some((_, used)) = mixed::merge_span(model, line, *span, c, installed) {
+                        new.extend(used.into_iter().filter(|m| !winners.contains(m) && !new.contains(m)).collect::<Vec<_>>());
+                    }
+                }
+                if new.is_empty() {
+                    break;
+                }
+                let rest: Vec<usize> = order.iter().copied().filter(|&k| !sampled.get(k).copied().unwrap_or(true)).collect();
+                for &m in &new {
+                    read_with(m, &rest, &mut candidates)?;
+                }
+                winners.extend(new);
             }
         }
         let mut changed = Vec::new();
@@ -833,36 +875,81 @@ impl Ocr {
             .sum();
         let look_alikes = sure * 5 >= widths.iter().sum::<usize>() * 4;
         let mut readings: Vec<(Script, Vec<rec::LineRead>)> = vec![(Script::Main, first)];
-        for s in AUTO_ORDER.into_iter().filter(|s| installed.contains(s) && (!look_alikes || LATIN_LOOK_ALIKES.contains(s))) {
-            readings.push((s, self.recognizer(s)?.read(img, &sample).map_err(OcrError::Recognize)?));
-        }
         // Each line votes (by its width) for the model that reads it surest in a script it owns;
         // the main model wins near ties.
-        let mut votes: Vec<(Script, usize)> = readings.iter().map(|(s, _)| (*s, 0)).collect();
-        for (j, crop) in sample.iter().enumerate() {
-            let mut best: Option<(Script, f32)> = None;
-            for (s, lines) in &readings {
-                let Some(l) = lines.get(j) else { continue };
-                let text: Vec<&str> = l.glyphs.iter().map(|g| g.text.as_str()).collect();
-                let own = mixed::writing_of(text.iter().copied()).is_some_and(|w| mixed::owners(w, &installed).contains(s));
-                if !own || l.confidence < 0.5 {
-                    continue;
+        let tally = |readings: &[(Script, Vec<rec::LineRead>)], lines: usize| -> Vec<(Script, usize)> {
+            let mut votes: Vec<(Script, usize)> = readings.iter().map(|(s, _)| (*s, 0)).collect();
+            for (j, crop) in sample.iter().enumerate().take(lines) {
+                let mut best: Option<(Script, f32)> = None;
+                for (s, lines) in readings {
+                    let Some(l) = lines.get(j) else { continue };
+                    let text: Vec<&str> = l.glyphs.iter().map(|g| g.text.as_str()).collect();
+                    let own = mixed::writing_of(text.iter().copied()).is_some_and(|w| mixed::owners(w, &installed).contains(s));
+                    if !own || l.confidence < 0.5 {
+                        continue;
+                    }
+                    let margin = if best.is_some_and(|b| b.0 == Script::Main) { 0.02 } else { 0.0 };
+                    if best.is_none_or(|b| l.confidence > b.1 + margin) {
+                        best = Some((*s, l.confidence));
+                    }
                 }
-                let margin = if best.is_some_and(|b| b.0 == Script::Main) { 0.02 } else { 0.0 };
-                if best.is_none_or(|b| l.confidence > b.1 + margin) {
-                    best = Some((*s, l.confidence));
+                if let Some((s, _)) = best
+                    && let Some(v) = votes.iter_mut().find(|v| v.0 == s)
+                {
+                    v.1 += widths.get(j).copied().unwrap_or(crop.width);
                 }
             }
-            if let Some((s, _)) = best
-                && let Some(v) = votes.iter_mut().find(|v| v.0 == s)
-            {
-                v.1 += widths.get(j).copied().unwrap_or(crop.width);
+            votes
+        };
+        let votes = if look_alikes {
+            // A page the main model reads surely: the Russian and Greek packs read the widest few
+            // sample lines, and the other Cyrillic pack only when the Russian one wins one.
+            let few: Vec<rec::Crop> = sample.iter().take(LOOK_ALIKE_SAMPLE).copied().collect();
+            for s in [Script::EastSlavic, Script::Greek].into_iter().filter(|s| installed.contains(s)) {
+                readings.push((s, self.recognizer(s)?.read(img, &few).map_err(OcrError::Recognize)?));
             }
-        }
+            let votes = tally(&readings, few.len());
+            if installed.contains(&Script::Cyrillic) && votes.iter().any(|v| v.0 == Script::EastSlavic && v.1 > 0) {
+                readings.push((Script::Cyrillic, self.recognizer(Script::Cyrillic)?.read(img, &few).map_err(OcrError::Recognize)?));
+                tally(&readings, few.len())
+            } else {
+                votes
+            }
+        } else {
+            for s in AUTO_ORDER.into_iter().filter(|s| installed.contains(s)) {
+                readings.push((s, self.recognizer(s)?.read(img, &sample).map_err(OcrError::Recognize)?));
+            }
+            tally(&readings, sample.len())
+        };
         // The first with the most votes: the main model on a tie.
         let script = votes.iter().fold((Script::Main, 0usize), |best, &(s, v)| if v > best.1 { (s, v) } else { best }).0;
         Ok((script, look_alikes && script == Script::Main))
     }
+}
+
+/// `parts` of `lines` widened to the gaps between words ([`rec::snap_to_gaps`]), but never over a
+/// word the page's model read surely in a script it owns ([`mixed::sure_words`]: another model
+/// would read it worse); parts of one line that then overlap are joined.
+fn snap_parts(lines: &[rec::LineRead], parts: Vec<Part>, model: Script, installed: &[Script]) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::with_capacity(parts.len());
+    for (i, span) in parts {
+        let span = match lines.get(i) {
+            Some(l) => {
+                let (a, b) = rec::snap_to_gaps(l, span);
+                // Never over a word the page's model read surely in a script it owns (or digits).
+                let solid = mixed::sure_words(l, model, installed);
+                let lo = solid.iter().filter(|(g, _)| g.1 <= span.0).map(|(_, r)| r.1.min(span.0)).fold(a, f32::max);
+                let hi = solid.iter().filter(|(g, _)| g.0 >= span.1).map(|(_, r)| r.0.max(span.1)).fold(b, f32::min);
+                (lo.min(span.0), hi.max(span.1))
+            }
+            None => span,
+        };
+        match out.last_mut() {
+            Some((j, last)) if *j == i && span.0 <= last.1 => last.1 = last.1.max(span.1),
+            _ => out.push((i, span)),
+        }
+    }
+    out
 }
 
 /// Lines looked at to tell which way up a page is…
@@ -1433,6 +1520,36 @@ mod tests {
 
     /// #103: every release package's layout puts the models where the installed app looks.
     /// Mirrors packaging/{windows/package.ps1,macos/package.sh,linux/package.sh,freebsd/package.sh}.
+    /// A part cut out of a line for other models widens to the paper between words, but not over a
+    /// word the page's model read surely: "py" (unsure) joins the unread "сский" after it; a sure
+    /// "и" before them stays out.
+    #[test]
+    fn parts_widen_to_whole_words_but_not_over_sure_ones() {
+        let w = 480.0f32;
+        // Ink: "и" over 0-30, "русский" over 60-260 (read "py" over 60-100, nothing after),
+        // "ok" over 300-340.
+        let mut core = vec![0.0f32; 480];
+        for (a, b) in [(0usize, 30usize), (60, 260), (300, 340)] {
+            core[a..b].iter_mut().for_each(|d| *d = 1.0);
+        }
+        let g = |t: &str, x: f32, p: f32| rec::Glyph { text: t.into(), fu0: x / w, fu1: (x + 8.0) / w, prob: p };
+        let space = |x: f32| rec::Glyph { text: " ".into(), fu0: x / w, fu1: x / w, prob: 1.0 };
+        let glyphs =
+            vec![g("и", 10.0, 0.99), space(40.0), g("p", 65.0, 0.6), g("y", 85.0, 0.6), space(280.0), g("o", 305.0, 0.99), g("k", 325.0, 0.99)];
+        let line = rec::LineRead { confidence: rec::confidence(&glyphs), glyphs, ink: core.clone(), core, rows: Vec::new() };
+        let installed = [Script::Main, Script::EastSlavic];
+        // The unread ink after "py".
+        let parts = snap_parts(std::slice::from_ref(&line), vec![(0, (110.0 / w, 255.0 / w))], Script::Main, &installed);
+        let [(0, (a, b))] = parts.as_slice() else { panic!("{parts:?}") };
+        // Out to the gap before "русский" (30-60) and after it (260-300), not over "и" or "ok".
+        assert!(a * w > 30.0 && a * w < 60.0 && b * w > 260.0 && b * w < 300.0, "{} {}", a * w, b * w);
+        // When "py" was read surely (a Latin word), the part stays clear of it.
+        let mut sure = line.clone();
+        sure.glyphs.iter_mut().filter(|x| x.text == "p" || x.text == "y").for_each(|x| x.prob = 0.99);
+        let parts = snap_parts(std::slice::from_ref(&sure), vec![(0, (110.0 / w, 255.0 / w))], Script::Main, &installed);
+        assert!(parts[0].1.0 * w > 93.0, "{parts:?}");
+    }
+
     #[test]
     fn finds_the_models_in_every_release_package_layout() {
         let base = std::env::temp_dir().join(format!("pdfcraft-ocr-layouts-{}", std::process::id()));
