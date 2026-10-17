@@ -495,6 +495,85 @@ pub(crate) fn split_at_gaps(line: &mut LineRead) {
     }
 }
 
+/// Columns at least this dark are a list letter's ink (paper speckled by noise or blur is lighter)…
+const LIST_INK: f32 = 0.5;
+/// …paper at least this wide (a fraction of the cut's height) sets off the letters of a list…
+const LIST_GAP: f32 = 0.16;
+/// …each at most this wide (one letter)…
+const LIST_ITEM: f32 = 0.65;
+/// …at least this many in a row, read with at least this mean probability.
+const LIST_RUN: usize = 3;
+const LIST_READ: f32 = 0.45;
+
+/// Lists of single letters set off by paper ("ß æ œ ø å", "ą ć ę ł ń"): runs of at least
+/// [`LIST_RUN`] blobs of ink at most [`LIST_ITEM`] line heights wide, with at least [`LIST_GAP`] of
+/// paper between them. Each blob, with half the paper either side (at most 0.15 line heights), as a
+/// span of the cut. Read as a whole line, such a list loses its spaces and its odd letters (the
+/// model reads a run of letters as a word: "βææoå"); each letter reads better on its own.
+pub(crate) fn letter_list(line: &LineRead) -> Vec<(f32, f32)> {
+    use crate::mixed::{Writing, writing};
+    // Letters of alphabets only: Chinese and Japanese characters, Korean syllables, short Arabic
+    // or Hebrew words and Indic or Thai letters (whose marks stand apart) are left to the line.
+    let other = |c: char| writing(c).is_some_and(|w| !matches!(w, Writing::Latin | Writing::Greek | Writing::Cyrillic));
+    if line.glyphs.iter().any(|g| g.text.chars().any(other)) {
+        return Vec::new();
+    }
+    let prof = if line.core.is_empty() { &line.ink } else { &line.core };
+    let width = prof.len();
+    if width == 0 {
+        return Vec::new();
+    }
+    let h = HEIGHT as f32;
+    let gap = (LIST_GAP * h).ceil() as usize;
+    // Blobs: runs of ink apart by at least `gap` columns of paper.
+    let mut blobs: Vec<(usize, usize)> = Vec::new();
+    let (mut start, mut last) = (None::<usize>, 0usize);
+    for (x, d) in prof.iter().enumerate() {
+        if *d < LIST_INK {
+            continue;
+        }
+        if let Some(s) = start
+            && x - last > gap
+        {
+            blobs.push((s, last + 1));
+            start = None;
+        }
+        start.get_or_insert(x);
+        last = x;
+    }
+    if let Some(s) = start {
+        blobs.push((s, last + 1));
+    }
+    let narrow = |b: &(usize, usize)| ((b.1 - b.0) as f32) <= LIST_ITEM * h;
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    let mut i = 0;
+    while i < blobs.len() {
+        let mut j = i;
+        while blobs.get(j).is_some_and(narrow) {
+            j += 1;
+        }
+        // What was read over the run: a list is read as letters (however unsurely); a word of a
+        // script the model can't read (Hebrew read by the main model) comes out as junk far less
+        // sure, and is no list.
+        let (x0, x1) =
+            (blobs.get(i).map_or(0, |b| b.0) as f32 / width as f32, blobs.get(j.saturating_sub(1)).map_or(0, |b| b.1) as f32 / width as f32);
+        let read: Vec<f32> = line.glyphs.iter().filter(|g| !g.is_space() && (x0..=x1).contains(&g.centre())).map(|g| g.prob).collect();
+        let sure = !read.is_empty() && read.iter().sum::<f32>() / read.len() as f32 >= LIST_READ;
+        if j - i >= LIST_RUN && sure {
+            for k in i..j {
+                let Some(&(a, b)) = blobs.get(k) else { continue };
+                let before = if k == 0 { a } else { blobs.get(k - 1).map_or(a, |p| a - p.1) };
+                let after = blobs.get(k + 1).map_or(width - b, |n| n.0 - b);
+                let pad_l = (before as f32 / 2.0).min(0.15 * h);
+                let pad_r = (after as f32 / 2.0).min(0.15 * h);
+                out.push((((a as f32 - pad_l) / width as f32).clamp(0.0, 1.0), ((b as f32 + pad_r) / width as f32).clamp(0.0, 1.0)));
+            }
+        }
+        i = j.max(i + 1);
+    }
+    out
+}
+
 /// A full stop is at most this wide (a fraction of the cut's height)…
 const STOP_WIDE: f32 = 0.2;
 /// …and this tall, with its bottom this close to the line's baseline…
@@ -1279,6 +1358,38 @@ mod tests {
             })
             .collect();
         LineRead { confidence: confidence(&glyphs), glyphs, ink: core.clone(), core, rows: Vec::new() }
+    }
+
+    #[test]
+    fn lists_of_single_letters_are_found_letter_by_letter() {
+        // "ß æ œ ø å" read as one word: five narrow blobs of ink with word gaps between them.
+        let list = inked(&[("β", 20), ("æ", 60), ("æ", 100), ("o", 140), ("å", 180)]);
+        let spans = letter_list(&list);
+        assert_eq!(spans.len(), 5, "{spans:?}");
+        // Each letter's span holds its ink and none of its neighbours'.
+        for (k, (a, b)) in spans.iter().enumerate() {
+            let x = (20 + 40 * k) as f32 / 400.0;
+            assert!(*a < x && *b > x + 12.0 / 400.0 && *b < x + 40.0 / 400.0, "{k}: {a} {b}");
+        }
+        // Two letters are no list; nor are wide words.
+        assert!(letter_list(&inked(&[("a", 20), ("b", 60)])).is_empty());
+        let mut words = LineRead { core: vec![0.0; 400], ..Default::default() };
+        for x in (0..400).filter(|x| x % 80 < 60) {
+            words.core[x] = 1.0;
+        }
+        words.glyphs = vec![Glyph { text: "word".into(), fu0: 0.0, fu1: 0.1, prob: 0.99 }];
+        assert!(letter_list(&words).is_empty());
+        // Letters of scripts whose marks stand apart, and junk read over a script no model read
+        // (very unsure), are left to the line.
+        let mut thai = inked(&[("ก", 20), ("ข", 60), ("ค", 100)]);
+        assert!(letter_list(&thai).is_empty());
+        for g in &mut thai.glyphs {
+            g.text = "n".into();
+            g.prob = 0.2;
+        }
+        assert!(letter_list(&thai).is_empty());
+        // No ink, or an empty line: nothing, and no panic.
+        assert!(letter_list(&LineRead::default()).is_empty());
     }
 
     #[test]

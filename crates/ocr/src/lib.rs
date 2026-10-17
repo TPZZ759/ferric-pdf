@@ -494,6 +494,8 @@ type Part = (usize, (f32, f32));
 /// Doubtful parts of lines every other model reads, a round at a time, before the rest are read
 /// only by those that won some ([`Ocr::merge_parts`]).
 const MIX_SAMPLE: usize = 4;
+/// How much surer a list must read letter by letter to replace the line as mixed ([`Ocr::letters`]).
+const LIST_MARGIN: f32 = 0.02;
 /// At most this many rounds of samples ([`Ocr::merge_parts`]).
 const MIX_ROUNDS: usize = 6;
 /// Lines [`AUTO`] reads with every model to tell which script a page is in (the widest), and how
@@ -656,8 +658,11 @@ impl Ocr {
                 rec::Settled::Script(l) | rec::Settled::Main(l) => l,
             })
             .collect();
+        // Lists of single letters ("ß æ œ ø å"): each letter is a part of its own when other models
+        // read the line again.
+        let lists: Vec<Vec<(f32, f32)>> = reads.iter().map(rec::letter_list).collect();
         if options.mixed_scripts {
-            self.mix(img, &crops, &mut reads, script, &main, auto && !sure)?;
+            self.mix(img, &crops, &mut reads, &lists, script, &main, auto && !sure)?;
         }
         // Spaces blur, compression or low resolution closed up, where the paper between the
         // words is still there.
@@ -713,20 +718,30 @@ impl Ocr {
         img: &image::Rgb,
         crops: &[rec::Crop],
         lines: &mut [rec::LineRead],
+        lists: &[Vec<(f32, f32)>],
         model: Script,
         main: &Arc<rec::Recognizer>,
         eager: bool,
     ) -> Result<(), OcrError> {
         let installed = self.installed();
+        let page = mixed::page_writings(lines);
         let mut parts: Vec<(usize, (f32, f32))> = Vec::new();
+        let mut letters: Vec<(usize, (f32, f32))> = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             let unread = rec::unread_ink(l);
-            parts.extend(mixed::suspects(l, &unread, model, &installed, eager).into_iter().map(|span| (i, span)));
+            let suspect = mixed::suspects(l, &unread, model, &installed, eager, &page);
+            // The doubtful letters of lists of single letters ([`Ocr::letters`]).
+            let list = lists.get(i).map_or(&[][..], Vec::as_slice);
+            letters.extend(list.iter().filter(|c| suspect.iter().any(|s| s.0 < c.1 && c.0 < s.1)).map(|c| (i, *c)));
+            parts.extend(suspect.into_iter().map(|span| (i, span)));
         }
+        // The lines with such letters, as first read.
+        let first: Vec<(usize, rec::LineRead)> =
+            lines.iter().enumerate().filter(|(i, _)| letters.iter().any(|(j, _)| j == i)).map(|(i, l)| (i, l.clone())).collect();
         // Cut at the paper between words: a cut through a word reads as two halves.
         let parts = snap_parts(lines, parts, model, &installed);
         let others: Vec<Script> = installed.iter().copied().filter(|s| *s != model).collect();
-        let changed = self.merge_parts(img, crops, lines, &parts, model, &others, main, &installed)?;
+        let changed = self.merge_parts(img, crops, lines, &parts, Vec::new(), &page, model, &others, main, &installed)?;
         // Where another model's words went into part of a line, the rest of the part is looked at
         // again word by word: a part with words in several scripts reads worse, with every model,
         // than each word on its own. (A line replaced as a whole is in one script.)
@@ -739,8 +754,160 @@ impl Ocr {
         }
         // The page's own model reads those parts again too: a character it skipped in a whole
         // line it may read on its own.
-        self.merge_parts(img, crops, lines, &closer, model, &installed, main, &installed)?;
+        self.merge_parts(img, crops, lines, &closer, Vec::new(), &page, model, &installed, main, &installed)?;
+        // Latin words that are likely Cyrillic or Greek read as Latin look-alikes, now that the
+        // other models' words show which scripts the page and each line are in: read again by the
+        // models of those scripts.
+        let page = mixed::page_writings(lines);
+        if page.iter().any(|w| matches!(w, mixed::Writing::Cyrillic | mixed::Writing::Greek)) {
+            let mut looks: Vec<Part> = Vec::new();
+            let mut packs: Vec<Script> = Vec::new();
+            for (i, l) in lines.iter().enumerate() {
+                let (spans, scripts) = mixed::look_alike_parts(l, &page);
+                if spans.is_empty() {
+                    continue;
+                }
+                looks.extend(spans.into_iter().map(|s| (i, s)));
+                for w in scripts {
+                    for s in mixed::owners(w, &installed) {
+                        if s != Script::Main && !packs.contains(&s) {
+                            packs.push(s);
+                        }
+                    }
+                }
+            }
+            let looks = snap_parts(lines, looks, model, &installed);
+            if !packs.is_empty() {
+                self.merge_parts(img, crops, lines, &looks, Vec::new(), &page, model, &packs, main, &installed)?;
+            }
+        }
+        self.letters(img, crops, lines, &first, &letters, model, &others, main, &installed, &page)
+    }
+
+    /// Lists of single letters ("ü ş ı ö ç", "є ї і ґ"), read letter by letter: as a whole part of
+    /// a line the other models read a list as one word, losing its spaces and its odd letters, and
+    /// none may read all of it well (each letter's script has its own model). Each doubtful letter
+    /// (`letters`) is a part of its own, with every model's reading of the whole list cut letter by
+    /// letter as candidates ([`Ocr::list_readings`]; a letter read alone loses its case), merged
+    /// into the line as first read (`first`) with the rest of the line as mixed. Where that reads
+    /// the list surer than the line as mixed does, it replaces it.
+    #[allow(clippy::too_many_arguments)]
+    fn letters(
+        &self,
+        img: &image::Rgb,
+        crops: &[rec::Crop],
+        lines: &mut [rec::LineRead],
+        first: &[(usize, rec::LineRead)],
+        letters: &[Part],
+        model: Script,
+        others: &[Script],
+        main: &Arc<rec::Recognizer>,
+        installed: &[Script],
+        page: &[mixed::Writing],
+    ) -> Result<(), OcrError> {
+        if letters.is_empty() {
+            return Ok(());
+        }
+        // Each list: its letters' extent in the line.
+        let extent =
+            |i: usize| -> (f32, f32) { letters.iter().filter(|(j, _)| *j == i).fold((1.0f32, 0.0f32), |(a, b), (_, (x, y))| (a.min(*x), b.max(*y))) };
+        let inside = |l: &rec::LineRead, (a, b): (f32, f32)| -> Vec<rec::Glyph> {
+            l.glyphs.iter().filter(|g| (a..=b).contains(&((g.fu0 + g.fu1) / 2.0))).cloned().collect()
+        };
+        let mut alt: Vec<rec::LineRead> = lines.to_vec();
+        for (i, orig) in first {
+            let span = extent(*i);
+            if let Some(l) = alt.get_mut(*i) {
+                let mut glyphs: Vec<rec::Glyph> =
+                    l.glyphs.iter().filter(|g| !(span.0..=span.1).contains(&((g.fu0 + g.fu1) / 2.0))).cloned().collect();
+                glyphs.extend(inside(orig, span));
+                glyphs.sort_by(|x, y| x.fu0.total_cmp(&y.fu0));
+                l.confidence = rec::confidence(&glyphs);
+                l.glyphs = glyphs;
+            }
+        }
+        let seed = self.list_readings(img, crops, &alt, letters, others, main)?;
+        self.merge_parts(img, crops, &mut alt, letters, seed, page, model, others, main, installed)?;
+        // How well a list reads: the mean probability of what was read over it, times the share
+        // of its letters with something read.
+        let score = |l: &rec::LineRead, i: usize| -> f32 {
+            let shown: Vec<rec::Glyph> = inside(l, extent(i)).into_iter().filter(|g| !g.text.trim().is_empty()).collect();
+            let mine: Vec<&Part> = letters.iter().filter(|(j, _)| *j == i).collect();
+            let covered = mine.iter().filter(|(_, (a, b))| shown.iter().any(|g| (*a..=*b).contains(&((g.fu0 + g.fu1) / 2.0)))).count();
+            let prob = if shown.is_empty() { 0.0 } else { shown.iter().map(|g| g.prob).sum::<f32>() / shown.len() as f32 };
+            prob * covered as f32 / mine.len().max(1) as f32
+        };
+        for (i, _) in first {
+            let (Some(l), Some(a)) = (lines.get(*i), alt.get(*i)) else { continue };
+            if score(a, *i) > score(l, *i) + LIST_MARGIN {
+                let new = a.clone();
+                if let Some(slot) = lines.get_mut(*i) {
+                    *slot = new;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// For each letter of a list (`letters`), what every model in `others`
+    /// reads there when it reads the whole list (letters next to each other) at once: a letter
+    /// read on its own loses what the letters around it tell the model ("ą" read alone as "a"),
+    /// so each model's reading of the list, cut letter by letter, is a candidate too
+    /// ([`Ocr::merge_parts`]). Positions as fractions of each part.
+    fn list_readings(
+        &self,
+        img: &image::Rgb,
+        crops: &[rec::Crop],
+        lines: &[rec::LineRead],
+        letters: &[Part],
+        others: &[Script],
+        main: &Arc<rec::Recognizer>,
+    ) -> Result<Vec<Option<Vec<mixed::Candidate>>>, OcrError> {
+        let mut seed: Vec<Option<Vec<mixed::Candidate>>> = vec![Some(Vec::new()); letters.len()];
+        if letters.is_empty() {
+            return Ok(seed);
+        }
+        // The lists: letters of a line less than a line height apart.
+        let mut regions: Vec<Part> = Vec::new();
+        for &(i, (a, b)) in letters {
+            let near = lines.get(i).map_or(0.0, |l| if l.ink.is_empty() { 0.0 } else { rec::HEIGHT as f32 / l.ink.len() as f32 });
+            match regions.last_mut() {
+                Some((j, r)) if *j == i && a - r.1 < near && a >= r.0 => r.1 = r.1.max(b),
+                _ => regions.push((i, (a, b))),
+            }
+        }
+        let cuts: Vec<rec::Crop> = regions.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
+        for &m in others {
+            let r = if m == Script::Main { main.clone() } else { self.recognizer(m)? };
+            let reads = r.read(img, &cuts).map_err(OcrError::Recognize)?;
+            for (&(ri, (ra, rb)), read) in regions.iter().zip(reads) {
+                for (k, &(pi, (a, b))) in letters.iter().enumerate() {
+                    if pi != ri || a < ra || b > rb {
+                        continue;
+                    }
+                    let (rk, k_len) = (rb - ra, (b - a).max(1e-6));
+                    let glyphs: Vec<rec::Glyph> = read
+                        .glyphs
+                        .iter()
+                        .map(|g| rec::Glyph {
+                            text: g.text.clone(),
+                            fu0: ((ra + g.fu0 * rk) - a) / k_len,
+                            fu1: ((ra + g.fu1 * rk) - a) / k_len,
+                            prob: g.prob,
+                        })
+                        .filter(|g| (0.0..=1.0).contains(&((g.fu0 + g.fu1) / 2.0)) && !g.text.trim().is_empty())
+                        .collect();
+                    if glyphs.is_empty() {
+                        continue;
+                    }
+                    let read = rec::LineRead { confidence: rec::confidence(&glyphs), glyphs, ..Default::default() };
+                    if let Some(Some(c)) = seed.get_mut(k) {
+                        c.push(mixed::Candidate { model: m, read });
+                    }
+                }
+            }
+        }
+        Ok(seed)
     }
 
     /// Read `parts` of `lines` with the other installed models and merge in the readings that win
@@ -754,6 +921,8 @@ impl Ocr {
         crops: &[rec::Crop],
         lines: &mut [rec::LineRead],
         parts: &[Part],
+        seed: Vec<Option<Vec<mixed::Candidate>>>,
+        page: &[mixed::Writing],
         model: Script,
         others: &[Script],
         main: &Arc<rec::Recognizer>,
@@ -763,8 +932,17 @@ impl Ocr {
             return Ok(Vec::new());
         }
         let cuts: Vec<rec::Crop> = parts.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
-        let mut candidates: Vec<Vec<mixed::Candidate>> = vec![Vec::new(); cuts.len()];
+        // Letters of lists come with their readings in context ([`Ocr::list_readings`]) and are not
+        // cut out on their own (alone, a letter loses its case and its accents' context).
+        let letter: Vec<bool> = (0..cuts.len()).map(|k| seed.get(k).is_some_and(Option::is_some)).collect();
+        let mut candidates: Vec<Vec<mixed::Candidate>> = seed.into_iter().map(Option::unwrap_or_default).collect();
+        candidates.resize(cuts.len(), Vec::new());
         let read_with = |m: Script, which: &[usize], candidates: &mut Vec<Vec<mixed::Candidate>>| -> Result<(), OcrError> {
+            let which: Vec<usize> = which.iter().copied().filter(|&k| !letter.get(k).copied().unwrap_or(false)).collect();
+            if which.is_empty() {
+                return Ok(());
+            }
+            let which = which.as_slice();
             let r = if m == Script::Main { main.clone() } else { self.recognizer(m)? };
             let sub: Vec<rec::Crop> = which.iter().filter_map(|&k| cuts.get(k).copied()).collect();
             for (&k, read) in which.iter().zip(r.read(img, &sub).map_err(OcrError::Recognize)?) {
@@ -791,7 +969,7 @@ impl Ocr {
             for _ in 0..MIX_ROUNDS {
                 let settled = |k: usize, candidates: &Vec<Vec<mixed::Candidate>>| {
                     let (Some((i, span)), Some(c)) = (parts.get(k), candidates.get(k)) else { return true };
-                    lines.get(*i).is_none_or(|line| mixed::merge_span(model, line, *span, c, installed).is_some())
+                    lines.get(*i).is_none_or(|line| mixed::merge_span(model, line, *span, c, installed, page).is_some())
                 };
                 let sample: Vec<usize> = order
                     .iter()
@@ -814,7 +992,7 @@ impl Ocr {
                 for &k in &sample {
                     let (Some((i, span)), Some(c)) = (parts.get(k), candidates.get(k)) else { continue };
                     let Some(line) = lines.get(*i) else { continue };
-                    if let Some((_, used)) = mixed::merge_span(model, line, *span, c, installed) {
+                    if let Some((_, used)) = mixed::merge_span(model, line, *span, c, installed, page) {
                         new.extend(used.into_iter().filter(|m| !winners.contains(m) && !new.contains(m)).collect::<Vec<_>>());
                     }
                 }
@@ -831,7 +1009,7 @@ impl Ocr {
         let mut changed = Vec::new();
         for (k, (i, span)) in parts.iter().enumerate() {
             let (Some(c), Some(line)) = (candidates.get(k), lines.get_mut(*i)) else { continue };
-            if let Some((merged, _)) = mixed::merge_span(model, line, *span, c, installed) {
+            if let Some((merged, _)) = mixed::merge_span(model, line, *span, c, installed, page) {
                 *line = merged;
                 changed.push((*i, *span));
             }

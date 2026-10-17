@@ -110,7 +110,14 @@ pub(crate) const MARGIN: f32 = 0.15;
 /// `eager` (the language is detected, not given), words read unsurely. A word's part reaches
 /// halfway to its neighbours on either side, so it holds the whole word and none of the next;
 /// parts that touch are joined.
-pub(crate) fn suspects(line: &LineRead, unread: &[(f32, f32)], model: Script, installed: &[Script], eager: bool) -> Vec<(f32, f32)> {
+pub(crate) fn suspects(
+    line: &LineRead,
+    unread: &[(f32, f32)],
+    model: Script,
+    installed: &[Script],
+    eager: bool,
+    page: &[Writing],
+) -> Vec<(f32, f32)> {
     let shown = line.glyphs.iter().filter(|g| !g.text.trim().is_empty()).count();
     if shown == 0 {
         return if line.ink.iter().any(|d| *d > 0.5) { vec![(0.0, 1.0)] } else { Vec::new() };
@@ -124,7 +131,121 @@ pub(crate) fn suspects(line: &LineRead, unread: &[(f32, f32)], model: Script, in
     if line.confidence < LOST_LINE || (unsure && (eager || foreign_share >= 0.2)) {
         return vec![(0.0, 1.0)];
     }
-    join(doubtful_words(line, unread, (0.0, 1.0), if eager { UNSURE } else { 0.0 }, |t| foreign(t) || look_alike_mix(t)), true)
+    // The script most of the line's sure letters are in (Latin, Greek or Cyrillic).
+    let major = major_writing(line.glyphs.as_slice());
+    let implausible = |t: &str| {
+        // Latin letters that all pass for another script's, where the line is in that script, or
+        // the page has it and the word has an accent no European language writes ("pycckuǔ").
+        writing_of([t]) == Some(Writing::Latin)
+            && [Writing::Cyrillic, Writing::Greek].into_iter().any(|w| {
+                (major == Some(w) && look_alike_word(t, w, 1))
+                    || (page.contains(&w) && look_alike_word(t, w, 2) && (odd_accent(t) || t.chars().filter(|c| c.is_alphabetic()).count() >= 4))
+            })
+    };
+    join(doubtful_words(line, unread, (0.0, 1.0), if eager { UNSURE } else { 0.0 }, |t| foreign(t) || look_alike_mix(t) || implausible(t)), true)
+}
+
+/// Lowercase and capital Latin letters (and digits) that print like letters of `to` (Cyrillic or
+/// Greek): what a model reads for that script's letters when it reads them as Latin ones
+/// ("pycckuǔ" for "русский", "py6." for "руб.", "Kατ" for "Κατ").
+fn look_alike(c: char, to: Writing) -> bool {
+    match to {
+        Writing::Cyrillic => "abcehijkmnoprstuxyǔëABCEHIJKMOPSTXY0346αβγδεικλμνοπρστυφχΑΒΓΔΕΗΙΚΛΜΝΟΠΡΣΤΥΦΧ".contains(c),
+        Writing::Greek => "abeiknoptuvwxyABEHIKMNOPTXYZ0авгдеиклмнопрстуфхАВГДЕКЛМНОПРСТУФХ".contains(c),
+        Writing::Latin => "авекмнорстухіјѕгпиьбАВЕКМНОРСТХУІЈЅαβεικνορτυχγηωΑΒΕΗΙΚΜΝΟΡΤΧΥΖ".contains(c),
+        _ => false,
+    }
+}
+
+/// Whether `text` has at least `min` letters and every letter and digit in it prints like a letter
+/// of `to` ([`look_alike`]).
+pub(crate) fn look_alike_word(text: &str, to: Writing, min: usize) -> bool {
+    let letters = text.chars().filter(|c| c.is_alphabetic()).count();
+    letters >= min.max(1) && text.chars().filter(|c| c.is_alphanumeric()).all(|c| look_alike(c, to))
+}
+
+/// After the other models' words went in: the words of `line` read as Latin letters that are
+/// likely another script's (Cyrillic or Greek, as `page` has it surely somewhere): any Latin word
+/// in a line mostly in that script ([`major_writing`]: "pyá." for "руб." among Russian words), and
+/// Latin words of four or more letters that all print like that script's ([`look_alike_word`],
+/// "pycckuǔ" for "русский"), or with an accent no European language writes. With the scripts whose
+/// models should read them.
+pub(crate) fn look_alike_parts(line: &LineRead, page: &[Writing]) -> (Vec<(f32, f32)>, Vec<Writing>) {
+    let major = major_writing(&line.glyphs);
+    let mut scripts: Vec<Writing> = Vec::new();
+    let mut hit = |t: &str| {
+        if writing_of([t]) != Some(Writing::Latin) {
+            return false;
+        }
+        let mut any = false;
+        for w in [Writing::Cyrillic, Writing::Greek] {
+            let letters = t.chars().filter(|c| c.is_alphabetic()).count();
+            let likely = major == Some(w)
+                || (page.contains(&w) && look_alike_word(t, w, 2) && (odd_accent(t) || letters >= 4))
+                || (page.contains(&w) && odd_accent(t));
+            if likely {
+                any = true;
+                if !scripts.contains(&w) {
+                    scripts.push(w);
+                }
+            }
+        }
+        any
+    };
+    let spans = join(doubtful_words(line, &[], (0.0, 1.0), 0.0, &mut hit), true);
+    (spans, scripts)
+}
+
+/// A Latin letter with an accent no European language writes: the caron vowels of Pinyin
+/// (U+01CD to U+01DC), which is how a Cyrillic "й" reads as a Latin letter.
+fn odd_accent(text: &str) -> bool {
+    text.chars().any(|c| matches!(c as u32, 0x01CD..=0x01DC))
+}
+
+/// The script (of Latin, Greek and Cyrillic) of most of the letters in the words of `glyphs` read
+/// with at least [`UNSURE`]; `None` with fewer than four such letters, or no majority.
+pub(crate) fn major_writing(glyphs: &[Glyph]) -> Option<Writing> {
+    let mut counts = [0usize; 3];
+    for w in glyphs.split(|g| g.text.trim().is_empty()).filter(|w| !w.is_empty()) {
+        let prob = w.iter().map(|g| g.prob).sum::<f32>() / w.len() as f32;
+        if prob < UNSURE {
+            continue;
+        }
+        for c in w.iter().flat_map(|g| g.text.chars()) {
+            let slot = match writing(c) {
+                Some(Writing::Latin) => counts.get_mut(0),
+                Some(Writing::Greek) => counts.get_mut(1),
+                Some(Writing::Cyrillic) => counts.get_mut(2),
+                _ => None,
+            };
+            if let Some(n) = slot {
+                *n += 1;
+            }
+        }
+    }
+    let total: usize = counts.iter().sum();
+    let (i, &n) = counts.iter().enumerate().max_by_key(|(_, n)| **n)?;
+    if total < 4 || 2 * n <= total {
+        return None;
+    }
+    [Writing::Latin, Writing::Greek, Writing::Cyrillic].get(i).copied()
+}
+
+/// The scripts read surely somewhere in `lines`: a word of at least two letters of the script,
+/// read with at least [`UNSURE`].
+pub(crate) fn page_writings(lines: &[LineRead]) -> Vec<Writing> {
+    let mut out: Vec<Writing> = Vec::new();
+    for l in lines {
+        for w in l.glyphs.split(|g| g.text.trim().is_empty()).filter(|w| !w.is_empty()) {
+            let prob = w.iter().map(|g| g.prob).sum::<f32>() / w.len() as f32;
+            let text: String = w.iter().map(|g| g.text.as_str()).collect();
+            let Some(wr) = writing_of([text.as_str()]) else { continue };
+            if prob >= UNSURE && text.chars().filter(|c| writing(*c) == Some(wr)).count() >= 2 && !out.contains(&wr) {
+                out.push(wr);
+            }
+        }
+    }
+    out
 }
 
 /// The words of `line` read with at least [`UNSURE`] in a script `model` owns, or in none
@@ -146,6 +267,35 @@ pub(crate) fn sure_words(line: &LineRead, model: Script, installed: &[Script]) -
         .collect()
 }
 
+fn text_of(glyphs: &[Glyph]) -> String {
+    glyphs.iter().map(|g| g.text.as_str()).collect()
+}
+
+/// The base letter of a Latin letter with accents (`'Ü'` → `'U'`, `'ł'` → `'l'`, `'ı'` → `'i'`);
+/// ASCII letters are their own; `None` for anything else.
+pub(crate) fn latin_base(c: char) -> Option<char> {
+    const LATIN1_EXT_A: &str = "AAAAAA?CEEEEIIII?NOOOOO?OUUUUY??aaaaaa?ceeeeiiii?nooooo?ouuuuy?yAaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIi??JjKk?LlLlLlLlLlNnNnNn???OoOoOo??RrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZz?";
+    const EXT_ADDITIONAL: &str = "AaBbBbBbCcDdDdDdDdDdEeEeEeEeEeFfGgHhHhHhHhHhIiIiKkKkKkLlLlLlLlMmMmMmNnNnNnNnOoOoOoOoPpPpRrRrRrRrSsSsSsSsSsTtTtTtTtUuUuUuUuUuVvVvWwWwWwWwWwXxXxYyZzZzZzhtwy??????AaAaAaAaAaAaAaAaAaAaAaAaEeEeEeEeEeEeEeEeIiIiOoOoOoOoOoOoOoOoOoOoOoOoUuUuUuUuUuUuUuYyYyYyYy??????";
+    if c.is_ascii_alphabetic() {
+        return Some(c);
+    }
+    let table = |t: &str, i: u32| t.chars().nth(i as usize).filter(|b| *b != '?');
+    match c as u32 {
+        u @ 0xC0..=0x17F => table(LATIN1_EXT_A, u - 0xC0),
+        u @ 0x1E00..=0x1EFF => table(EXT_ADDITIONAL, u - 0x1E00),
+        _ => None,
+    }
+}
+
+/// Whether `accented` is `plain` with accents on some letters (case aside): the same number of
+/// characters, the same base letters, and at least one accent more.
+fn same_letters_but_accents(accented: &str, plain: &str) -> bool {
+    let (a, p): (Vec<char>, Vec<char>) = (accented.chars().collect(), plain.chars().collect());
+    a.len() == p.len()
+        && a.iter().zip(&p).all(|(x, y)| x == y || latin_base(*x).zip(latin_base(*y)).is_some_and(|(bx, by)| bx.eq_ignore_ascii_case(&by)))
+        && a.iter().zip(&p).any(|(x, y)| x != y && !x.is_ascii())
+}
+
 /// Whether a word mixes Latin, Greek and Cyrillic letters ("'Ovoμα" for "Όνομα", "θ0ll" for
 /// "θ0∥"): letters of one script read as look-alikes of another's, worth reading again whoever
 /// read it.
@@ -164,7 +314,7 @@ pub(crate) fn holes(line: &LineRead, unread: &[(f32, f32)], span: (f32, f32)) ->
 
 /// `unread`, and the parts of the words in `span` read with less than `unsure` or whose text is
 /// `foreign`, each reaching halfway to its neighbours.
-fn doubtful_words(line: &LineRead, unread: &[(f32, f32)], span: (f32, f32), unsure: f32, foreign: impl Fn(&str) -> bool) -> Vec<(f32, f32)> {
+fn doubtful_words(line: &LineRead, unread: &[(f32, f32)], span: (f32, f32), unsure: f32, mut foreign: impl FnMut(&str) -> bool) -> Vec<(f32, f32)> {
     let mut spans: Vec<(f32, f32)> = unread.to_vec();
     let mut i = 0;
     while i < line.glyphs.len() {
@@ -272,6 +422,7 @@ pub(crate) fn merge_span(
     span: (f32, f32),
     candidates: &[Candidate],
     installed: &[Script],
+    page: &[Writing],
 ) -> Option<(LineRead, Vec<Script>)> {
     let (a, b) = span;
     let k = b - a;
@@ -293,8 +444,33 @@ pub(crate) fn merge_span(
             r.writing.is_none_or(|w| w == Writing::Latin) && r.prob >= SURE
         }
     };
-    let others: Vec<Reading> =
-        candidates.iter().flat_map(|c| readings(c.model, &c.read.glyphs, false, |f| a + f * k)).filter(|r| eligible(r)).collect();
+    let mut raw: Vec<Reading> = candidates.iter().flat_map(|c| readings(c.model, &c.read.glyphs, false, |f| a + f * k)).collect();
+    // A pack's Latin letters, read surely where the main model read the same letters with
+    // accents (which the packs' character lists lack: "U" and "Ü"), confirm the main model's
+    // reading: it counts as sure as the pack's, and the pack's goes.
+    let tol0 = if line.ink.is_empty() { 0.0 } else { 0.3 * crate::rec::HEIGHT as f32 / line.ink.len() as f32 };
+    let confirms = |m: &Reading, p: &Reading| {
+        m.model == Script::Main
+            && p.model != Script::Main
+            && p.writing == Some(Writing::Latin)
+            && m.writing == Some(Writing::Latin)
+            && p.prob >= SURE
+            && m.prob >= 0.5
+            && m.lo < p.hi + tol0
+            && p.lo < m.hi + tol0
+            && same_letters_but_accents(&text_of(&m.glyphs), &text_of(&p.glyphs))
+    };
+    let confirmed: Vec<(usize, f32)> = (0..raw.len())
+        .filter_map(|i| raw.iter().filter(|p| raw.get(i).is_some_and(|m| confirms(m, p))).map(|p| p.prob).reduce(f32::max).map(|p| (i, p)))
+        .collect();
+    let dropped: Vec<usize> =
+        (0..raw.len()).filter(|&j| raw.get(j).is_some_and(|p| confirmed.iter().any(|&(i, _)| raw.get(i).is_some_and(|m| confirms(m, p))))).collect();
+    for &(i, p) in &confirmed {
+        if let Some(m) = raw.get_mut(i) {
+            m.prob = m.prob.max(p);
+        }
+    }
+    let others: Vec<Reading> = raw.into_iter().enumerate().filter(|(j, r)| !dropped.contains(j) && eligible(r)).map(|(_, r)| r).collect();
     // The scripts of the sure words around the part.
     let mut context: Vec<Writing> = Vec::new();
     let outside: Vec<Glyph> = line.glyphs.iter().filter(|g| !within(g)).cloned().collect();
@@ -329,12 +505,18 @@ pub(crate) fn merge_span(
     // Another reading in a different script about as sure (or surer, when the scripts are both,
     // or neither, among those around) makes a word doubtful; one in a script found around the
     // part is not made doubtful by one in a script that isn't.
+    // The script most of the sure letters around the part are in (of Latin, Greek and Cyrillic).
+    let major = major_writing(&outside);
     let doubtful = |r: &Reading| {
         let Some(rw) = r.writing else { return false };
         others.iter().any(|o| {
             // A rival covers at least half as much (a single Greek letter read over two Korean
             // syllables is no rival).
             let Some(ow) = o.writing.filter(|w| *w != rw && own(o) && overlaps(r, o) && o.hi - o.lo >= 0.5 * (r.hi - r.lo)) else { return false };
+            // Look-alikes of the line's own script are no rival to a reading in it ("e" to "є").
+            if major == Some(rw) && look_alike_word(&text_of(&o.glyphs), rw, 1) {
+                return false;
+            }
             match (context.contains(&rw), context.contains(&ow)) {
                 (true, false) => false,
                 (true, true) => o.prob > r.prob,
@@ -353,18 +535,43 @@ pub(crate) fn merge_span(
     if others.is_empty() {
         return None;
     }
+    // Latin letters that print like the letters of the script around them (or of one the page has,
+    // where another model read that script there) are as doubtful as another script's.
+    let script_read = |w: Writing, r: &Reading| others.iter().any(|o| o.writing == Some(w) && own(o) && overlaps(o, r));
     let weight = |r: &Reading| {
         let own = r.writing.is_none_or(|w| owners(w, installed).contains(&r.model));
-        let bonus = match (r.first, own) {
+        let mut bonus = match (r.first, own) {
             (true, true) => MARGIN,
             (true, false) => -0.25,
             (false, true) => 0.0,
             (false, false) => -LATIN_PENALTY,
         };
+        let text = text_of(&r.glyphs);
+        // Letters of one of Latin, Greek and Cyrillic that pass for those of the line's own script.
+        if let (Some(rw), Some(m)) = (r.writing, major)
+            && rw != m
+            && matches!(rw, Writing::Latin | Writing::Greek | Writing::Cyrillic)
+            && look_alike_word(&text, m, 1)
+            && script_read(m, r)
+        {
+            bonus = bonus.min(-0.25);
+        }
+        if r.writing == Some(Writing::Latin) {
+            for w in [Writing::Cyrillic, Writing::Greek] {
+                if major == Some(w) || !look_alike_word(&text, w, 2) {
+                    continue;
+                }
+                if odd_accent(&text) && script_read(w, r) {
+                    bonus = bonus.min(-0.25);
+                } else if page.contains(&w) && script_read(w, r) {
+                    bonus = bonus.min(0.0);
+                }
+            }
+        }
         (r.hi - r.lo).max(1e-3) * (r.prob - 0.5 + bonus).max(1e-3)
     };
     // Weighted interval scheduling: the set of words that don't overlap with the most weight.
-    let mut all: Vec<Reading> = first.into_iter().chain(others).collect();
+    let mut all: Vec<Reading> = first.into_iter().chain(others.iter().cloned()).collect();
     all.sort_by(|x, y| x.hi.total_cmp(&y.hi));
     let n = all.len();
     let mut best = vec![0f32; n + 1];
@@ -559,14 +766,14 @@ mod tests {
             g("o", 0.6, 0.6),
             g("k", 0.65, 0.6),
         ];
-        let s = suspects(&read(glyphs), &[(0.8, 0.9)], Script::Main, &installed, true);
+        let s = suspects(&read(glyphs), &[(0.8, 0.9)], Script::Main, &installed, true, &[]);
         // The Cyrillic word reaches halfway to its neighbours; "ok" runs to the end of the line,
         // taking in the unread ink after it; the two touch, so they are one part.
         assert_eq!(s.len(), 1, "{s:?}");
         assert!((s[0].0 - (0.07 + 0.3) / 2.0).abs() < 1e-4 && s[0].1 == 1.0, "{s:?}");
         // A word mixing Greek and Latin letters is one, read surely or not.
         let mix = vec![g("o", 0.1, 0.99), g(" ", 0.2, 0.9), g("O", 0.5, 0.99), g("v", 0.52, 0.99), g("μ", 0.54, 0.99), g("α", 0.56, 0.99)];
-        let s = suspects(&read(mix), &[], Script::Main, &installed, false);
+        let s = suspects(&read(mix), &[], Script::Main, &installed, false, &[]);
         assert!(s.len() == 1 && s[0].0 > 0.1 && s[0].1 == 1.0, "{s:?}");
         assert!(
             look_alike_mix("'Ovoμα")
@@ -576,18 +783,24 @@ mod tests {
                 && !look_alike_mix("English日本語")
         );
         // Given the language, a word read unsurely in the model's own script is no suspect.
-        let s =
-            suspects(&read(vec![g("o", 0.1, 0.99), g(" ", 0.2, 0.9), g("k", 0.5, 0.7), g("x", 0.55, 0.99)]), &[], Script::Main, &installed, false);
+        let s = suspects(
+            &read(vec![g("o", 0.1, 0.99), g(" ", 0.2, 0.9), g("k", 0.5, 0.7), g("x", 0.55, 0.99)]),
+            &[],
+            Script::Main,
+            &installed,
+            false,
+            &[],
+        );
         assert!(s.is_empty(), "{s:?}");
         // A sure line in the model's own script: nothing.
         let sure = read(vec![g("o", 0.1, 0.99), g("k", 0.15, 0.99)]);
-        assert!(suspects(&sure, &[], Script::Main, &installed, true).is_empty());
+        assert!(suspects(&sure, &[], Script::Main, &installed, true, &[]).is_empty());
         // An unsure line, or one where nothing was read over ink, as a whole.
         let unsure = read(vec![g("o", 0.1, 0.5), g("k", 0.15, 0.6)]);
-        assert_eq!(suspects(&unsure, &[], Script::Main, &installed, false), [(0.0, 1.0)]);
-        assert_eq!(suspects(&read(Vec::new()), &[], Script::Main, &installed, false), [(0.0, 1.0)]);
+        assert_eq!(suspects(&unsure, &[], Script::Main, &installed, false, &[]), [(0.0, 1.0)]);
+        assert_eq!(suspects(&read(Vec::new()), &[], Script::Main, &installed, false, &[]), [(0.0, 1.0)]);
         let blank = LineRead { glyphs: Vec::new(), confidence: 0.0, ink: vec![0.0; 10], core: Vec::new(), rows: Vec::new() };
-        assert!(suspects(&blank, &[], Script::Main, &installed, false).is_empty());
+        assert!(suspects(&blank, &[], Script::Main, &installed, false, &[]).is_empty());
     }
 
     fn text(l: &LineRead) -> String {
@@ -631,23 +844,88 @@ mod tests {
             cand(Script::Korean, &[("러", 0.1, 0.4), ("한국", 0.6, 0.97)]),
             cand(Script::Greek, &[("ρυ", 0.1, 0.8)]),
         ];
-        let (merged, used) = merge_span(Script::Main, &line, span, &cands, &installed).unwrap();
+        let (merged, used) = merge_span(Script::Main, &line, span, &cands, &installed, &[]).unwrap();
         assert_eq!(text(&merged), "ok ру 한국 e");
         assert!(used.len() == 2 && used.contains(&Script::EastSlavic) && used.contains(&Script::Korean), "{used:?}");
         // Unsure other readings change nothing.
         let unsure = [cand(Script::EastSlavic, &[("ру", 0.1, 0.6)])];
-        assert!(merge_span(Script::Main, &line, span, &unsure, &installed).is_none());
+        assert!(merge_span(Script::Main, &line, span, &unsure, &installed, &[]).is_none());
         // Two packs about equally sure in different scripts (Hebrew, which no model reads): neither.
         let hebrew = [cand(Script::Thai, &[("กข", 0.1, 0.82)]), cand(Script::Greek, &[("αβ", 0.1, 0.78)])];
-        assert!(merge_span(Script::Main, &line, span, &hebrew, &installed).is_none());
+        assert!(merge_span(Script::Main, &line, span, &hebrew, &installed, &[]).is_none());
         // Digits alone are nobody's script: a sure reading of them fills a gap.
         let gap = read(vec![g("a", 0.0, 0.99), g(" ", 0.1, 0.9), g("b", 0.9, 0.99)]);
         let digits = [cand(Script::Arabic, &[("12", 0.3, 0.97)])];
-        assert_eq!(text(&merge_span(Script::Main, &gap, span, &digits, &installed).unwrap().0), "a 12 b");
+        assert_eq!(text(&merge_span(Script::Main, &gap, span, &digits, &installed, &[]).unwrap().0), "a 12 b");
         // Ink between two wide characters that wasn't read is no gap: no digit goes in there.
         let cjk = read(vec![g("研", 0.25, 0.99), g("修", 0.45, 0.99)]);
         let one = [cand(Script::Arabic, &[("1", 0.4, 0.97)])];
-        assert!(merge_span(Script::Main, &cjk, (0.3, 0.42), &one, &installed).is_none());
+        assert!(merge_span(Script::Main, &cjk, (0.3, 0.42), &one, &installed, &[]).is_none());
+    }
+
+    #[test]
+    fn latin_look_alikes_of_cyrillic_and_greek_are_doubtful_where_that_script_is() {
+        let installed = [Script::Main, Script::Greek, Script::EastSlavic, Script::Cyrillic];
+        assert!(look_alike_word("pycckuǔ", Writing::Cyrillic, 2) && look_alike_word("py6.", Writing::Cyrillic, 2));
+        assert!(!look_alike_word("Windows", Writing::Cyrillic, 2) && !look_alike_word("a", Writing::Cyrillic, 2));
+        assert!(look_alike_word("ε", Writing::Cyrillic, 1) && look_alike_word("I", Writing::Cyrillic, 1));
+        assert!(odd_accent("pycckuǔ") && !odd_accent("Zażółć"));
+        assert_eq!(latin_base('Ü'), Some('U'));
+        assert_eq!(latin_base('ł'), Some('l'));
+        assert_eq!(latin_base('ı'), Some('i'));
+        assert_eq!(latin_base('ệ'), Some('e'));
+        assert_eq!(latin_base('ж'), None);
+        assert!(same_letters_but_accents("Ş", "S") && same_letters_but_accents("ąć", "ac") && !same_letters_but_accents("S", "S"));
+        // "Цена: 1 250 py6.": the main model read "руб." as Latin letters, surely; the Russian
+        // model reads it less surely. In a Russian line the Latin look-alikes lose.
+        let line = read(vec![
+            g("Ц", 0.0, 0.99),
+            g("е", 0.03, 0.99),
+            g("н", 0.06, 0.99),
+            g("а", 0.09, 0.99),
+            g(" ", 0.12, 0.9),
+            g("p", 0.82, 0.96),
+            g("y", 0.83, 0.96),
+            g("6", 0.84, 0.96),
+            g(".", 0.85, 0.96),
+        ]);
+        let span = (0.8, 1.0);
+        let cands = [cand(Script::Main, &[("py6.", 0.1, 0.98)]), cand(Script::EastSlavic, &[("руб.", 0.1, 0.83)])];
+        let (m, _) = merge_span(Script::Main, &line, span, &cands, &installed, &[Writing::Cyrillic]).unwrap();
+        assert_eq!(text(&m), "Цена руб.");
+        // The same word in an English line stays Latin.
+        let english =
+            read(vec![g("P", 0.0, 0.99), g("a", 0.03, 0.99), g("y", 0.06, 0.99), g(" ", 0.12, 0.9), g("p", 0.85, 0.96), g("y", 0.88, 0.96)]);
+        assert!(merge_span(Script::Main, &english, span, &cands, &installed, &[]).is_none());
+        // A Latin word on a page with Cyrillic, all look-alikes and with an accent no European
+        // language writes, is a doubtful part even when read surely.
+        let mixed = read(vec![
+            g("a", 0.0, 0.99),
+            g("n", 0.03, 0.99),
+            g("d", 0.06, 0.99),
+            g(" ", 0.1, 0.9),
+            g("p", 0.3, 0.95),
+            g("y", 0.33, 0.95),
+            g("ǔ", 0.36, 0.95),
+        ]);
+        assert!(suspects(&mixed, &[], Script::Main, &installed, false, &[]).is_empty());
+        let s = suspects(&mixed, &[], Script::Main, &installed, false, &[Writing::Cyrillic]);
+        assert!(s.len() == 1 && s[0].0 > 0.06 && s[0].1 == 1.0, "{s:?}");
+        let (parts, scripts) = look_alike_parts(&mixed, &[Writing::Cyrillic]);
+        assert!(parts.len() == 1 && scripts == [Writing::Cyrillic], "{parts:?} {scripts:?}");
+        assert!(look_alike_parts(&mixed, &[]).0.is_empty());
+    }
+
+    #[test]
+    fn a_packs_plain_latin_letter_confirms_the_main_models_accented_one() {
+        let installed = [Script::Main, Script::Greek, Script::Thai];
+        // A Greek page's model read junk over "Ş"; the Thai pack reads "S" surely (its list has no
+        // "Ş"), the main model reads "Ş" less surely: the main model's accent counts.
+        let line = read(vec![g("ς", 0.3, 0.59)]);
+        let span = (0.2, 0.6);
+        let cands = [cand(Script::Thai, &[("S", 0.2, 0.95)]), cand(Script::Main, &[("Ş", 0.2, 0.6)])];
+        let (m, used) = merge_span(Script::Greek, &line, span, &cands, &installed, &[]).unwrap();
+        assert_eq!((text(&m).as_str(), used), ("Ş", vec![Script::Main]));
     }
 
     #[test]
@@ -656,13 +934,13 @@ mod tests {
         let line = read(vec![g("к", 0.3, 0.7), g("о", 0.32, 0.7)]);
         let span = (0.2, 0.6);
         // Greek letters a little surer than the Russian model's own: the Russian stays.
-        assert!(merge_span(Script::EastSlavic, &line, span, &[cand(Script::Greek, &[("κο", 0.25, 0.8)])], &installed).is_none());
+        assert!(merge_span(Script::EastSlavic, &line, span, &[cand(Script::Greek, &[("κο", 0.25, 0.8)])], &installed, &[]).is_none());
         // Surer by more than the margin: replaced.
-        let (m, _) = merge_span(Script::EastSlavic, &line, span, &[cand(Script::Greek, &[("κο", 0.25, 0.95)])], &installed).unwrap();
+        let (m, _) = merge_span(Script::EastSlavic, &line, span, &[cand(Script::Greek, &[("κο", 0.25, 0.95)])], &installed, &[]).unwrap();
         assert_eq!(text(&m), "κο");
         // A Greek model reading Latin letters doesn't count; the main model reading them does.
         let line = read(vec![g("Z", 0.3, 0.95), g("a", 0.32, 0.95)]);
-        let (m, used) = merge_span(Script::Greek, &line, span, &[cand(Script::Main, &[("Żą", 0.25, 0.9)])], &installed).unwrap();
+        let (m, used) = merge_span(Script::Greek, &line, span, &[cand(Script::Main, &[("Żą", 0.25, 0.9)])], &installed, &[]).unwrap();
         assert_eq!((text(&m).as_str(), used), ("Żą", vec![Script::Main]));
     }
 }
