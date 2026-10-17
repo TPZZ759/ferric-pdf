@@ -703,6 +703,7 @@ impl Ocr {
             rec::add_full_stops(r);
             rec::join_vowel_signs(r);
             rec::check_boxes(r);
+            rec::spaced_dashes(r);
         }
         let (mut rtl_lines, mut ltr_lines) = (0usize, 0usize);
         let lines: Vec<Line> = reads

@@ -623,28 +623,60 @@ pub(crate) fn letter_list(line: &LineRead) -> Vec<(f32, f32)> {
     out
 }
 
+/// Dashes set off by spaces, as typesetting writes them: a hyphen after a number ("2013 - 2017",
+/// "2021 - present") is the en dash of a range; and a minus sign between words that are neither
+/// numbers nor formulas, on a line with no operators ("'single' - − —"), is an en dash (the model
+/// reads an en dash as a minus; their length tells them apart from a hyphen no better than it).
+pub(crate) fn spaced_dashes(line: &mut LineRead) {
+    let words = word_ranges(&line.glyphs);
+    let text = |(a, b): (usize, usize)| -> String { line.glyphs.get(a..b).unwrap_or(&[]).iter().map(|g| g.text.as_str()).collect() };
+    let formula = |t: &str| {
+        t.chars().any(|c| c.is_numeric() || "=+<>≤≥±×÷()[]{}∑√∫∂∇^/".contains(c) || crate::mixed::writing(c) == Some(crate::mixed::Writing::Greek))
+    };
+    let operators = line.glyphs.iter().any(|g| g.text.chars().any(|c| "=+<>≤≥±×÷".contains(c)));
+    let mut en: Vec<usize> = Vec::new();
+    for (k, &w) in words.iter().enumerate() {
+        let t = text(w);
+        let (before, after) = (k.checked_sub(1).and_then(|p| words.get(p)).map(|&p| text(p)), words.get(k + 1).map(|&n| text(n)));
+        let (Some(before), Some(after)) = (before, after) else { continue };
+        let range = t == "-" && before.chars().last().is_some_and(|c| c.is_ascii_digit()) && after.chars().next().is_some_and(char::is_alphanumeric);
+        let dash = t == "−" && !operators && !formula(&before) && !formula(&after);
+        if range || dash {
+            en.push(w.0);
+        }
+    }
+    for i in en {
+        if let Some(g) = line.glyphs.get_mut(i) {
+            g.text = "–".into();
+        }
+    }
+}
+
+/// The words of `glyphs` (runs between spaces), as index ranges.
+fn word_ranges(glyphs: &[Glyph]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for i in 0..=glyphs.len() {
+        let space = glyphs.get(i).is_none_or(Glyph::is_space);
+        match (start, space) {
+            (None, false) => start = Some(i),
+            (Some(s), true) => {
+                out.push((s, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Check boxes in front of their labels ("☐ Family", "☐ Other:"): a square read on its own before
 /// a word is a ballot box (U+2610), not the white square of mathematics (U+25A1, "lemma. □"); and a
 /// lone final-form Hebrew letter on a line with no other Hebrew ("ם Newspaper": the Hebrew pack
 /// reading a box nobody else read) is one too (a final form never stands alone).
 pub(crate) fn check_boxes(line: &mut LineRead) {
     use crate::mixed::{Writing, writing};
-    let words: Vec<(usize, usize)> = {
-        let mut out = Vec::new();
-        let mut start: Option<usize> = None;
-        for i in 0..=line.glyphs.len() {
-            let space = line.glyphs.get(i).is_none_or(Glyph::is_space);
-            match (start, space) {
-                (None, false) => start = Some(i),
-                (Some(s), true) => {
-                    out.push((s, i));
-                    start = None;
-                }
-                _ => {}
-            }
-        }
-        out
-    };
+    let words = word_ranges(&line.glyphs);
     let text = |(a, b): (usize, usize)| -> String { line.glyphs.get(a..b).unwrap_or(&[]).iter().map(|g| g.text.as_str()).collect() };
     let final_form = |t: &str| matches!(t, "ם" | "ן" | "ך" | "ף" | "ץ");
     // Hebrew elsewhere on the line: the letters are Hebrew after all.
@@ -1710,6 +1742,29 @@ mod tests {
         let far = vec![(0, (0.0, 0.1)), (0, (0.2, 0.3)), (1, (0.0, 0.1))];
         assert_eq!(number_groups(&far, &[read("12"), read("34"), read("5")], &[480, 480]), vec![vec![0], vec![1], vec![2]]);
         assert!(numeric(&read("1,250.75")) && !numeric(&read(".")) && !numeric(&read("12א")));
+    }
+
+    #[test]
+    fn spaced_dashes_after_numbers_and_between_words_are_en_dashes() {
+        let line = |t: &str| {
+            let glyphs: Vec<Glyph> =
+                t.chars().enumerate().map(|(i, c)| Glyph { text: c.into(), fu0: i as f32 * 0.01, fu1: i as f32 * 0.01 + 0.005, prob: 0.9 }).collect();
+            LineRead { confidence: 0.9, glyphs, ..Default::default() }
+        };
+        for (read, want) in [
+            ("2013 - 2017", "2013 – 2017"),
+            ("2021 - present", "2021 – present"),
+            ("'single' - − — x", "'single' - – — x"),
+            // Hyphens between words, minus signs in formulas and hyphens inside words stay.
+            ("word - word", "word - word"),
+            ("√n(θn − θ0) → N", "√n(θn − θ0) → N"),
+            ("a − b = c", "a − b = c"),
+            ("INV-2026-0417", "INV-2026-0417"),
+        ] {
+            let mut l = line(read);
+            spaced_dashes(&mut l);
+            assert_eq!(text(&l), want);
+        }
     }
 
     #[test]
