@@ -1,22 +1,27 @@
 //! Fitting new words into the room they have on a scanned row. A scan's letters rarely have the
 //! widths of the face the new ones are drawn in (another face, a wrong recognition, a condensed
 //! scan), and the row goes on after them: more words, the next column of a table, a rule. So the
-//! new letters are fitted to the room up to the next ink on the row (read in the picture), within
-//! the paragraph's box when they can be:
+//! new letters are set as wide as the scan's letters are against the face ([`set_width`]) and
+//! fitted to the room up to the next ink on the row (read in the picture), within the paragraph's
+//! box when they can be:
 //!
 //! 1. as they are, when they fit;
 //! 2. condensed (down to [`MIN_SCALE`]), when that makes them fit;
-//! 3. with the rest of the row moved along (it is erased and drawn after them) when they still
-//!    don't fit before the next word, and fitted again up to the ink after the row;
-//! 4. past the paragraph's box, into free paper, as they are or condensed;
+//! 3. a little smaller (down to [`MIN_SHRINK`]) where they stand;
+//! 4. with the rest of the row moved along, when there is free paper after it: its own pixels,
+//!    moved by whole pixels ([`Move`]), never redrawn from what the recognition read;
 //! 5. smaller, as a last resort, when even that would paint over ink.
 //!
-//! Words replaced one for one ([`super::Target::Words`]: a word retyped, two words swapped, across
-//! runs of a row too) are repainted where they stand, consecutive changed words as one run from
-//! the first one's start, and every other word of the paragraph is left as it is in the scan.
+//! The last words of a row may also run past the paragraph's box into free paper, as they are or
+//! condensed. Words replaced one for one ([`super::Target::Words`]: a word retyped, two words
+//! swapped, across runs of a row too, a line retyped with some of its words changed) are
+//! repainted where they stand, consecutive changed words as one run from the first one's start,
+//! and every other word of the paragraph is left as it is in the scan. Deleted words leave no
+//! gap: the rest of the row closes up, again in its own pixels.
 
 use std::ops::Range;
 
+use super::layer::LayerWord;
 use super::{Measured, Metrics, Run, Scan, Slot, Style, direction, em_along, kept_words, layer_size, look};
 use crate::EditError;
 
@@ -29,6 +34,9 @@ const OVERFLOW: f64 = 1.5;
 const MIN_SHRINK: f64 = 0.8;
 /// The word space kept before the next ink, in ems: at least, at most.
 const GAP: (f64, f64) = (0.15, 0.35);
+/// How much narrower or wider than the face new letters may be set to match the scan's
+/// ([`set_width`]).
+const SET_WIDTH: (f64, f64) = (0.8, 1.2);
 /// The farthest the next ink is looked for (pixels past where it would matter).
 const MAX_LOOK: f64 = 20_000.0;
 
@@ -147,14 +155,71 @@ pub(crate) struct Laid {
     pub runs: Vec<Run>,
     pub layer: Vec<Vec<Slot>>,
     pub metrics: Metrics,
+    pub moves: Vec<Move>,
 }
 
-/// One word of a row, measured: its measured line, its words there, its old and new text, and its
-/// ink along its line.
+/// Words of a row moved along their line ([`lay_words`]): their pixels move, they are never
+/// redrawn, so what they say stays what the scan says whatever the recognition read.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Move {
+    /// The measured line, and its word groups (ranges of its drawn words) that move.
+    pub m: usize,
+    pub words: Vec<Range<usize>>,
+    /// Their ink along the line (frame `s`, pixels), and how far it moves along it.
+    pub span: (f64, f64),
+    pub delta: f64,
+}
+
+/// Whether moving ink that ends at `end` along `ml` by `delta` (pixels) lands on free paper inside
+/// the picture: no ink up to a word space past its new end.
+fn room_after(scan: &Scan, ml: &Measured, end: f64, delta: f64, px: f64) -> bool {
+    let to = end + delta + GAP.0 * px;
+    if next_ink(scan, ml, end + (0.06 * px).max(1.5), to + 1.0).is_some() {
+        return false;
+    }
+    let m = &ml.m;
+    let (w, h) = (scan.raster.w as f64, scan.raster.h as f64);
+    [m.bottom_t, m.top_t].iter().all(|&tp| {
+        let p = ml.frame.at(to, m.t_at(to, tp));
+        p[0].is_finite() && p[1].is_finite() && (0.0..w).contains(&p[0]) && (0.0..h).contains(&p[1])
+    })
+}
+
+/// How wide a scanned line's letters are set against `metrics`' face (their ink over the face's
+/// for the same text, median over the line's words of three letters or more), within
+/// [`SET_WIDTH`]; 1 when no word could be compared. New letters are drawn as much narrower or
+/// wider: a reversed word then takes the room the old one had.
+fn set_width(ml: &Measured, metrics: &Metrics, px: f64) -> f64 {
+    let mut ratios: Vec<f64> = crate::text::word_groups(&ml.line)
+        .into_iter()
+        .filter_map(|g| {
+            let text: String = ml.line.words.get(g.clone())?.iter().map(|w| w.text.trim()).collect();
+            let last = text.chars().last()?;
+            if text.chars().count() < 3 {
+                return None;
+            }
+            let inks: Vec<(f64, f64)> = ml.m.words.get(g)?.iter().filter_map(|w| w.ink_s).collect();
+            let a = inks.iter().map(|s| s.0).reduce(f64::min)?;
+            let b = inks.iter().map(|s| s.1).reduce(f64::max)?;
+            // The face's ink: its advance less the side bearings (the last letter's right one
+            // taken to be about its left one).
+            let face = (metrics.advance(&text) - metrics.lsb(&text) - metrics.lsb(&last.to_string())) * px;
+            let r = (b - a) / face;
+            (face > 1.0 && r.is_finite() && r > 0.0).then_some(r)
+        })
+        .collect();
+    if ratios.is_empty() {
+        return 1.0;
+    }
+    ratios.sort_by(f64::total_cmp);
+    ratios.get(ratios.len() / 2).copied().unwrap_or(1.0).clamp(SET_WIDTH.0, SET_WIDTH.1)
+}
+
+/// One word of a row, measured: its measured line, its words there, its new text, and its ink
+/// along its line.
 struct Item {
     m: usize,
     words: Range<usize>,
-    old: String,
     new: Option<String>,
     ink: (f64, f64),
 }
@@ -178,10 +243,9 @@ pub(crate) fn lay_words(
                 .filter_map(|w| {
                     let m = members.iter().position(|l| *l == w.line)?;
                     let ml = measured.get(m)?;
-                    let old: String = ml.line.words.get(w.words.clone())?.iter().map(|x| x.text.trim()).collect();
                     let spans: Vec<(f64, f64)> = ml.m.words.get(w.words.clone())?.iter().map(|x| x.ink_s.unwrap_or(x.box_s)).collect();
                     let ink = (spans.iter().map(|s| s.0).reduce(f64::min)?, spans.iter().map(|s| s.1).reduce(f64::max)?);
-                    Some(Item { m, words: w.words.clone(), old, new: w.new.clone(), ink })
+                    Some(Item { m, words: w.words.clone(), new: w.new.clone(), ink })
                 })
                 .collect::<Vec<Item>>()
         })
@@ -200,17 +264,13 @@ pub(crate) fn lay_words(
             order.iter().filter_map(|&k| slots.get_mut(k).and_then(Option::take)).collect()
         })
         .collect();
-    // One face for every run: the new words and, for rows that may move along, the rest of them
-    // (else the new words alone: then the rest of a row can't move along).
-    let all: Vec<&str> = rows.iter().flatten().map(|i| i.new.as_deref().unwrap_or(&i.old)).collect();
-    let mut metrics = pick(&all.join(" "));
-    if metrics.face.is_none() {
-        let new: Vec<&str> = rows.iter().flatten().filter_map(|i| i.new.as_deref()).collect();
-        metrics = pick(&new.join(" "));
-    }
-    let drawable = |t: &str| metrics.face.as_ref().is_none_or(|f| f.covers(t.chars().filter(|c| !c.is_whitespace())));
+    // One face for every run, chosen for the new words (the words left standing are never
+    // redrawn, so what the recognition made of them doesn't matter).
+    let new: Vec<&str> = rows.iter().flatten().filter_map(|i| i.new.as_deref()).filter(|t| !t.is_empty()).collect();
+    let metrics = pick(&new.join(" "));
     let mut erase: Vec<Vec<usize>> = measured.iter().map(|_| Vec::new()).collect();
     let mut runs: Vec<Run> = Vec::new();
+    let mut moves: Vec<Move> = Vec::new();
     // Per measured line: the runs it owns, by where they start along it.
     let mut owned: Vec<Vec<(f64, usize)>> = measured.iter().map(|_| Vec::new()).collect();
     let no_direction = || EditError::Invalid("the line has no direction".into());
@@ -241,57 +301,86 @@ pub(crate) fn lay_words(
                 .iter()
                 .filter_map(|p| ml.frame.local(scan.to_px(*p)).map(|q| q.0))
                 .fold(f64::NEG_INFINITY, f64::max);
-            let text_of = |range: Range<usize>| -> String {
-                row.get(range).map_or_else(String::new, |its| its.iter().map(|it| it.new.as_deref().unwrap_or(&it.old)).collect::<Vec<_>>().join(" "))
-            };
-            let start = first.ink.0 - metrics.lsb(&text_of(i..j)) * px;
-            let mut end = j;
-            let mut text = text_of(i..j);
-            let old_end =
-                |end: usize| row.get(i..end).map_or(first.ink.1, |its| its.iter().filter_map(along).map(|s| s.1).fold(first.ink.1, f64::max));
-            let width = |t: &str| metrics.advance(t) * px;
-            let next_word = |end: usize| row.get(end).and_then(along).map(|s| s.0);
-            let mut fitted = room_fit(scan, ml, (start, old_end(end), next_word(end), bound_s), width(&text), px, j == row.len());
-            if fitted.is_none() {
-                // It doesn't fit before the next word: the rest of the row moves along when it
-                // then fits in the box; else the words are made a little smaller where they
-                // stand; else the rest of the row moves along past the box.
-                let all = text_of(i..row.len());
-                let along_fit = room_fit(scan, ml, (start, old_end(row.len()), None, bound_s), width(&all), px, false);
-                let alone = room_fit(scan, ml, (start, old_end(end), next_word(end), bound_s), width(&text), px, true);
-                match (along_fit, alone) {
-                    (Some(f), _) if drawable(&all) => (end, text, fitted) = (row.len(), all, Some(f)),
-                    (_, Some(f)) if f.1 >= MIN_SHRINK || !drawable(&all) => fitted = Some(f),
-                    _ => {
-                        fitted = room_fit(scan, ml, (start, old_end(row.len()), None, bound_s), width(&all), px, true);
-                        (end, text) = (row.len(), all);
-                    }
-                }
-            }
-            let (scale, shrink) = fitted.unwrap_or((1.0, 1.0));
-            for it in row.get(i..end).unwrap_or_default() {
+            let text: String = row
+                .get(i..j)
+                .map_or_else(Vec::new, |its| its.iter().filter_map(|it| it.new.as_deref()).filter(|t| !t.is_empty()).collect::<Vec<_>>())
+                .join(" ");
+            let old_end = row.get(i..j).map_or(first.ink.1, |its| its.iter().filter_map(along).map(|s| s.1).fold(first.ink.1, f64::max));
+            let next_word = row.get(j).and_then(along).map(|s| s.0);
+            for it in row.get(i..j).unwrap_or_default() {
                 if let Some(e) = erase.get_mut(it.m) {
                     e.extend(it.words.clone());
                 }
             }
+            // The rest of the row may move along (its own pixels, never redrawn) when its words
+            // are all unchanged, on this line, and their ink is in the picture.
+            let rest = row.get(j..).unwrap_or_default();
+            let movable = !rest.is_empty() && rest.iter().all(|it| it.new.is_none() && it.m == first.m) && ml.stored.is_none();
+            let rest_span =
+                (rest.iter().map(|it| it.ink.0).fold(f64::INFINITY, f64::min), rest.iter().map(|it| it.ink.1).fold(f64::NEG_INFINITY, f64::max));
+            let shifted = |delta: f64| Move { m: first.m, words: rest.iter().map(|it| it.words.clone()).collect(), span: rest_span, delta };
+            if text.is_empty() {
+                // Words deleted: the rest of the row closes up to where they started.
+                if movable && rest_span.0.is_finite() && rest_span.0 > first.ink.0 {
+                    moves.push(shifted(first.ink.0 - rest_span.0));
+                }
+                i = j;
+                continue;
+            }
+            // The scan's letters are set as wide as they are against the face; the new ones too.
+            let set = set_width(ml, &metrics, px);
+            let start = first.ink.0 - metrics.lsb(&text) * px * set;
+            let width = metrics.advance(&text) * px * set;
+            let mut fitted = room_fit(scan, ml, (start, old_end, next_word, bound_s), width, px, j == row.len());
+            if fitted.is_none() {
+                // It doesn't fit before the next word, even condensed: the words are made a
+                // little smaller where they stand (every other word keeps its pixels), else the
+                // rest of the row moves along when there is free paper after it, else they are
+                // made as small as they must be.
+                let gap = (rest_span.0 - old_end).clamp(GAP.0 * px, GAP.1 * px);
+                let delta = start + width + gap - rest_span.0;
+                let free = movable && delta.is_finite() && delta > 0.0 && room_after(scan, ml, rest_span.1, delta, px);
+                let alone = room_fit(scan, ml, (start, old_end, next_word, bound_s), width, px, true);
+                match alone {
+                    Some(f) if f.1 >= MIN_SHRINK || !free => fitted = Some(f),
+                    _ => {
+                        moves.push(shifted(delta));
+                        fitted = Some((1.0, 1.0));
+                    }
+                }
+            }
+            let (scale, shrink) = fitted.unwrap_or((1.0, 1.0));
             let (o, u, v) = direction(scan, ml, start).ok_or_else(no_direction)?;
             if let Some(list) = owned.get_mut(first.m) {
                 list.push((start, runs.len()));
             }
-            runs.push(Run { text, origin: o, u, v, scale, shrink, em: Some(layer_size(ml, st)) });
-            i = end;
+            runs.push(Run { text, origin: o, u, v, scale: scale * set, shrink, em: Some(layer_size(ml, st)) });
+            i = j;
         }
     }
-    // Each line's recognised words afterwards: the words left standing where they are, the runs
-    // where they start.
+    // Each line's recognised words afterwards: the words left standing where they are (or where
+    // they moved to), the runs where they start.
     let mut layer = Vec::with_capacity(measured.len());
-    for ((ml, gone), runs_here) in measured.iter().zip(&erase).zip(&owned) {
+    for (k, ((ml, gone), runs_here)) in measured.iter().zip(&erase).zip(&owned).enumerate() {
+        // How far a word group of this line moved along it, and that in user space.
+        let moved = |g: &Range<usize>| moves.iter().find(|mv| mv.m == k && mv.words.contains(g)).map(|mv| mv.delta);
+        let user_shift = |d: f64| super::sub(scan.to_user(ml.frame.at(d, 0.0)), scan.to_user(ml.frame.at(0.0, 0.0)));
         let mut slots: Vec<(f64, Slot)> = crate::text::word_groups(&ml.line)
             .into_iter()
-            .filter(|g| !g.clone().any(|k| gone.contains(&k)))
+            .filter(|g| !g.clone().any(|w| gone.contains(&w)))
             .filter_map(|g| {
-                let at = ml.m.words.get(g.start).map(|w| w.ink_s.unwrap_or(w.box_s).0)?;
-                Some(kept_words(scan, ml, std::slice::from_ref(&g), layer_size(ml, st)).into_iter().map(move |s| (at, s)))
+                let d = moved(&g).unwrap_or(0.0);
+                let at = ml.m.words.get(g.start).map(|w| w.ink_s.unwrap_or(w.box_s).0)? + d;
+                let shift = user_shift(d);
+                Some(
+                    kept_words(scan, ml, std::slice::from_ref(&g), layer_size(ml, st))
+                        .into_iter()
+                        .map(move |s| match s {
+                            Slot::Kept(w) => Slot::Kept(LayerWord { origin: super::add(w.origin, shift), ..w }),
+                            s => s,
+                        })
+                        .map(move |s| (at, s)),
+                )
             })
             .flatten()
             .collect();
@@ -299,7 +388,7 @@ pub(crate) fn lay_words(
         slots.sort_by(|a, b| a.0.total_cmp(&b.0));
         layer.push(slots.into_iter().map(|(_, s)| s).collect());
     }
-    Ok(Laid { erase, runs, layer, metrics })
+    Ok(Laid { erase, runs, layer, metrics, moves })
 }
 
 #[cfg(test)]

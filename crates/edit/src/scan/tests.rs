@@ -54,10 +54,19 @@ fn ocr_layer(words: &[Word], scale: f64, page_h: f64) -> String {
         let (across, up) = ((r - l) * scale, (b - t) * scale);
         let em = up / 0.93;
         let width = pdfcraft_fonts::helvetica_width(w.text, 1.0);
-        out.push_str(&format!("{} 0 0 {} {} {} Tm ({}) Tj\n", num(across / width), num(em), num(ox), num(oy + em * 0.21), w.text));
+        out.push_str(&format!("{} 0 0 {} {} {} Tm ({}) Tj\n", num(across / width), num(em), num(ox), num(oy + em * 0.21), win_ansi_literal(w.text)));
     }
     out.push_str("ET\nEMC\n");
     out
+}
+
+/// `text` in WinAnsiEncoding as the inside of a literal string, bytes other than printable ASCII
+/// escaped.
+fn win_ansi_literal(text: &str) -> String {
+    pdfcraft_fonts::win_ansi(text)
+        .into_iter()
+        .map(|b| if (b.is_ascii_graphic() || b == b' ') && !b"()\\".contains(&b) { char::from(b).to_string() } else { format!("\\{b:03o}") })
+        .collect()
 }
 
 /// A one-page PDF: `image` (an image XObject dictionary body and its stream bytes) drawn over
@@ -255,14 +264,30 @@ fn editing_one_word_leaves_the_rest_of_the_line() {
     assert!(crate::replace_word(&mut doc, 0, 1, 7, "x").is_err());
 }
 
+/// How far right (whole pixels, up to `max`) the picture's pixels in box `b` (`[left, top, right,
+/// bottom]`) of `before` now stand in `after`, every one of them unchanged; `None` when they don't.
+fn moved_right(before: &[u8], after: &[u8], w: usize, b: [usize; 4], max: usize) -> Option<usize> {
+    (1..=max).find(|d| (b[1]..=b[3]).all(|y| (b[0]..=b[2]).all(|x| before.get(y * w + x) == after.get(y * w + x + d))))
+}
+
 #[test]
-fn a_long_word_takes_the_rest_of_its_line_along() {
-    let (mut doc, _) = flate_scan(0);
+fn a_long_word_moves_the_rest_of_its_line_along_in_its_own_pixels() {
+    let (mut doc, before) = flate_scan(0);
     pdfcraft_fonts::faces::override_on_this_thread(None);
     crate::replace_word(&mut doc, 0, 0, 0, "Extraordinarily").unwrap();
     let lines = crate::text_lines(&doc, 0).unwrap();
     let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned)).collect();
-    assert!(texts.contains(&("Extraordinarily world", false)), "{texts:?}");
+    // "world" is not redrawn from its recognised text: it stays recognised text over its own
+    // letters, which moved along to make room.
+    assert!(texts.contains(&("Extraordinarily", false)) && texts.contains(&("world", true)), "{texts:?}");
+    let (after, _) = image_pixels(&doc);
+    let d = moved_right(&before, &after.data, 600, [156, 30, 264, 80], 300).expect("\"world\" moved along, every pixel kept");
+    assert!(d > 20, "{d}");
+    let world = lines.iter().find(|l| l.text == "world").unwrap();
+    assert!((world.rect[0] - (82.0 + d as f64 / 2.0)).abs() < 6.0, "its recognised text moved along too: {:?} by {d}", world.rect);
+    // The second line is untouched.
+    let (_, outside) = diff(&before, &after.data, 600, [0, 0, 599, 90]);
+    assert_eq!(outside, 0);
 }
 
 #[test]
@@ -1442,14 +1467,32 @@ fn a_redrawn_line_never_runs_into_the_ink_after_it() {
         &[],
     );
     pdfcraft_fonts::faces::override_on_this_thread(None);
-    crate::replace_line(&mut doc, 0, 0, "Hello wonderful world").unwrap();
+    crate::replace_line(&mut doc, 0, 0, "Hello wonderfully").unwrap();
     let (after, _) = image_pixels(&doc);
     assert!(has_ink(&after.data, 600, [300, 40, 305, 70]), "the rule stays");
     let lines = crate::text_lines(&doc, 0).unwrap();
-    let new = lines.iter().find(|l| l.text == "Hello wonderful world").expect("the new line");
-    // The rule starts at 150 pt; the new letters end before it.
+    let new = lines.iter().find(|l| l.text == "wonderfully").expect("the new word");
+    // The rule starts at 150 pt; the new letters end before it, after "Hello" (kept).
     assert!(new.rect[2] < 150.0, "{:?}", new.rect);
-    assert!(new.rect[0] > 18.0, "{:?}", new.rect);
+    assert!(new.rect[0] > 72.0, "{:?}", new.rect);
+    assert!(lines.iter().any(|l| l.text == "Hello" && l.scanned));
+    // A word inserted before a word the rest can't make room for: the two are drawn smaller where
+    // the first one stood, "world" keeps its pixels.
+    let mut doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &ocr_layer(&words, 0.5, 100.0),
+        &[],
+    );
+    crate::replace_line(&mut doc, 0, 0, "Hello wonderful world").unwrap();
+    let (after, _) = image_pixels(&doc);
+    let (_, outside) = diff(&px, &after.data, 600, [30, 20, 155, 82]);
+    assert_eq!(outside, 0, "\"world\" and the rule keep their pixels");
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let new = lines.iter().find(|l| l.text == "Hello wonderful").expect("the new words");
+    assert!(new.rect[2] < 82.0, "{:?}", new.rect);
 }
 
 /// [`flate_scan`]'s picture under a layer whose first row is two runs (text objects): "Hello"
@@ -1559,6 +1602,71 @@ fn new_words_on_a_scan_with_oblong_pixels_are_measured_along_the_line() {
     crate::replace_word(&mut doc, 0, 0, 0, "Helloooo").unwrap();
     let lines = crate::text_lines(&reopen(&doc), 0).unwrap();
     assert!(lines.iter().any(|l| l.text == "Helloooo world"), "{:?}", lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+}
+
+/// One line of six words on an 800 × 100 scan (400 × 50 pt, 144 dpi), its recognised text
+/// `texts` (what the recognition read, misreads included).
+fn six_word_scan(texts: [&'static str; 6]) -> (Document, Vec<u8>) {
+    let words: Vec<Word> =
+        texts.iter().enumerate().map(|(i, t)| Word { text: t, px: [20.0 + 125.0 * i as f64, 30.0, 125.0 + 125.0 * i as f64, 72.0] }).collect();
+    let px = draw(800, 100, &words, 0);
+    let doc = scan_pdf(
+        (400.0, 50.0),
+        "/Type /XObject /Subtype /Image /Width 800 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "400 0 0 50 0 0 cm",
+        &ocr_layer(&words, 0.5, 50.0),
+        &[],
+    );
+    (doc, px)
+}
+
+#[test]
+fn a_line_retyped_with_one_word_changed_keeps_every_other_word_and_its_misreads() {
+    // "θ̂ₙ" recognised as "ên": retyping the line with only "study" changed repaints "study"
+    // alone; "ên" keeps its pixels (what the scan shows) and is never redrawn as "ên".
+    let texts = ["We", "study", "the", "estimator", "ên", "obtained"];
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    let study = [140, 20, 255, 80];
+    for retype in [
+        |d: &mut Document| crate::replace_line(d, 0, 0, "We Yduts the estimator ên obtained").map(|_| ()),
+        |d: &mut Document| crate::replace_block(d, 0, 0, "We Yduts the estimator ên obtained").map(|_| ()),
+    ] {
+        let (mut doc, before) = six_word_scan(texts);
+        retype(&mut doc).unwrap();
+        let (after, _) = image_pixels(&doc);
+        let (inside, outside) = diff(&before, &after.data, 800, study);
+        assert!(inside > 100, "\"study\" is erased");
+        assert_eq!(outside, 0, "every other word keeps its pixels");
+        let lines = crate::text_lines(&doc, 0).unwrap();
+        let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned)).collect();
+        assert!(texts.contains(&("Yduts", false)), "{texts:?}");
+        // The untouched words, the misread included, are still the recognised text over the scan.
+        let kept: Vec<&str> = lines.iter().filter(|l| l.scanned).flat_map(|l| l.text.split_whitespace()).collect();
+        assert_eq!(kept, ["We", "the", "estimator", "ên", "obtained"], "{texts:?}");
+    }
+    // A word inserted: only the word it joins is redrawn (with it), the rest keep their pixels.
+    let (mut doc, before) = six_word_scan(texts);
+    crate::replace_line(&mut doc, 0, 0, "We study the estimator ên newly obtained").unwrap();
+    let (after, _) = image_pixels(&doc);
+    let (_, outside) = diff(&before, &after.data, 800, [510, 20, 630, 80]);
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let got: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned)).collect();
+    assert!(got.contains(&("ên newly", false)), "{got:?}");
+    // "obtained" moved along (its own pixels) or stayed; nothing else changed.
+    let moved = moved_right(&before, &after.data, 800, [636, 20, 760, 80], 150);
+    assert!(outside == 0 || moved.is_some(), "{got:?}");
+    assert!(has_ink(&after.data, 800, [20, 30, 120, 72]) && !lines.iter().any(|l| l.text.contains("study") && !l.scanned));
+    // Words deleted: the rest of the line closes up, in its own pixels.
+    let (mut doc, before) = six_word_scan(texts);
+    crate::replace_line(&mut doc, 0, 0, "We the estimator ên obtained").unwrap();
+    let (after, _) = image_pixels(&doc);
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let kept: Vec<&str> = lines.iter().filter(|l| l.scanned).flat_map(|l| l.text.split_whitespace()).collect();
+    assert_eq!(kept, ["We", "the", "estimator", "ên", "obtained"]);
+    // "the" (ink from x 274) now starts where "study" did (x 149).
+    let shifted = (30..=72).all(|y| (270..=780).all(|x| before.get(y * 800 + x) == after.data.get(y * 800 + x - 125)));
+    assert!(shifted, "the words after the deleted one moved back 125 px, pixel for pixel");
 }
 
 #[test]

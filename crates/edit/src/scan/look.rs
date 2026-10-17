@@ -1027,16 +1027,35 @@ const MAX_ERASE: usize = 40_000_000;
 /// band belong to the lines above and below, and stay. The letters and the pixels next to them
 /// are repainted from the paper around them.
 pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, f64), t: (f64, f64), m: &Measure, rng: &mut Rng) -> Erased {
+    match ink_mask(r, frame, word, lim, t, m) {
+        Some(mask) => fill(r, &mask, m, rng),
+        None => Erased::default(),
+    }
+}
+
+/// The pixels a word's letters cover (see [`erase`]): a box of the picture (inclusive corner
+/// `x0`, `y0`, `bw × bh` pixels) and which of its pixels are the letters, their fringe and a
+/// little paper around them.
+pub(crate) struct InkMask {
+    pub x0: usize,
+    pub y0: usize,
+    pub bw: usize,
+    pub bh: usize,
+    pub mask: Vec<bool>,
+}
+
+/// The letters [`erase`] takes off: their mask, or `None` when there are none.
+pub(crate) fn ink_mask(r: &Raster, frame: &Frame, word: (f64, f64), lim: (f64, f64), t: (f64, f64), m: &Measure) -> Option<InkMask> {
     let s = lim;
     let corners = [(s.0, t.0), (s.1, t.0), (s.0, t.1), (s.1, t.1)].map(|(a, b)| frame.at(a, m.t_at(a, b)));
     let lo = |k: usize| corners.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
     let hi = |k: usize| corners.iter().map(|c| c[k]).fold(f64::NEG_INFINITY, f64::max);
     let clamp = |v: f64, max: usize| (v.floor().max(0.0) as usize).min(max.saturating_sub(1));
     if !(lo(0).is_finite() && hi(0).is_finite() && lo(1).is_finite() && hi(1).is_finite()) || r.w == 0 || r.h == 0 {
-        return Erased::default();
+        return None;
     }
     if hi(0) < 0.0 || hi(1) < 0.0 || lo(0) >= r.w as f64 || lo(1) >= r.h as f64 {
-        return Erased::default();
+        return None;
     }
     // The pixel box, with room for the dilation and the fill's neighbourhood.
     let grow = (m.stroke * 0.6).round().clamp(2.0, 6.0) as usize;
@@ -1045,7 +1064,7 @@ pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, 
     let (x1, y1) = ((clamp(hi(0), r.w) + pad).min(r.w - 1), (clamp(hi(1), r.h) + pad).min(r.h - 1));
     let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
     if bw.saturating_mul(bh) > MAX_ERASE {
-        return Erased::default();
+        return None;
     }
     // Indexes below are built from x0..=x1 and y0..=y1, so they are always inside the box.
     let idx = |x: usize, y: usize| (y - y0) * bw + (x - x0);
@@ -1154,10 +1173,19 @@ pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, 
             }
         }
     }
-    let total = mask.iter().filter(|v| **v).count();
-    if total == 0 {
+    mask.iter().any(|v| *v).then_some(InkMask { x0, y0, bw, bh, mask })
+}
+
+/// Repaint the pixels of `mask` from the paper around them (with its grain).
+pub(crate) fn fill(r: &mut Raster, mask: &InkMask, m: &Measure, rng: &mut Rng) -> Erased {
+    let InkMask { x0, y0, bw, bh, .. } = *mask;
+    let mask = &mask.mask;
+    if bw == 0 || bh == 0 || mask.len() != bw * bh || x0 + bw > r.w || y0 + bh > r.h {
         return Erased::default();
     }
+    let (x1, y1) = (x0 + bw - 1, y0 + bh - 1);
+    let idx = |x: usize, y: usize| (y - y0) * bw + (x - x0);
+    let weak_dev = (3.0 * m.noise).max(3.0);
     // Known pixels a fill may draw on: not masked and paper (ink next to the region, such as a
     // neighbouring word or its fringe, must not bleed in).
     let mut known: Vec<bool> = (0..bw * bh).map(|i| !mask[i]).collect();
@@ -1266,6 +1294,42 @@ pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, 
         }
     }
     Erased { bbox: (painted > 0).then_some(bbox), pixels: painted }
+}
+
+/// Move the letters of `mask` by `shift` (whole pixels across and down, so every pixel keeps its
+/// value): copied, repainted from the paper where they were ([`fill`]), and pasted at the new
+/// place, the little paper around them included.
+pub(crate) fn move_ink(r: &mut Raster, mask: &InkMask, shift: (i64, i64), m: &Measure, rng: &mut Rng) -> Erased {
+    let n = r.n;
+    let bw = mask.bw.max(1);
+    let copy: Vec<(usize, usize, Vec<u8>)> = mask
+        .mask
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v)
+        .filter_map(|(i, _)| {
+            let (x, y) = (mask.x0 + i % bw, mask.y0 + i / bw);
+            let p = (y * r.w + x) * n;
+            Some((x, y, r.data.get(p..p + n)?.to_vec()))
+        })
+        .collect();
+    let mut erased = fill(r, mask, m, rng);
+    let mut bbox = erased.bbox.unwrap_or([usize::MAX, usize::MAX, 0, 0]);
+    for (x, y, v) in copy {
+        let (nx, ny) = (x as i64 + shift.0, y as i64 + shift.1);
+        if nx < 0 || ny < 0 || nx >= r.w as i64 || ny >= r.h as i64 {
+            continue;
+        }
+        let (nx, ny) = (nx as usize, ny as usize);
+        let p = (ny * r.w + nx) * n;
+        if let Some(dst) = r.data.get_mut(p..p + n) {
+            dst.copy_from_slice(&v);
+            erased.pixels += 1;
+            bbox = [bbox[0].min(nx), bbox[1].min(ny), bbox[2].max(nx), bbox[3].max(ny)];
+        }
+    }
+    erased.bbox = (erased.pixels > 0).then_some(bbox);
+    erased
 }
 
 #[cfg(test)]
