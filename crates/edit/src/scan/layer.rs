@@ -153,6 +153,133 @@ pub(crate) fn rewrite(old: &[&ShownWord], ops: &[Op], lines: &[Vec<LayerWord>]) 
     Some(Layer { replace, fonts })
 }
 
+/// The resource name of the recognised layer's font for words WinAnsiEncoding can encode
+/// ([`invisible_win_ansi_font`]); the layer Scan & OCR writes names it `/PCHelv`, renamed when
+/// it is stamped ([`rename_font`]).
+pub(crate) const OCR_WIN_ANSI: &str = "PCOcrHelv";
+
+/// The characters WinAnsiEncoding gives codes 0x80–0x9F (ISO 32000-2 Annex D).
+const WIN_ANSI_HIGH: &str = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
+
+/// An invisible stand-in for standard Helvetica in WinAnsiEncoding, for recognised text (drawn in
+/// rendering mode 3): a Type 3 font whose glyphs draw nothing (one shared empty procedure,
+/// `empty`) and are as wide as Helvetica's, so words keep the places Scan & OCR fitted them to,
+/// with a ToUnicode map so search and copy read them. It is wholly inside the file: no font
+/// program is left for a reader to find (PDF/A requires every font embedded, invisible text's
+/// too in PDF/A-1), and no other face can be substituted for it.
+pub(crate) fn invisible_win_ansi_font(doc: &mut pdfcraft_cos::Document, empty: pdfcraft_cos::ObjRef) -> pdfcraft_cos::ObjRef {
+    use pdfcraft_cos::{Dict, Stream};
+    let char_of = |code: u8| -> Option<char> {
+        match code {
+            0x20..=0x7e | 0xa0..=0xff => Some(char::from(code)),
+            _ => WIN_ANSI_HIGH.chars().find(|c| pdfcraft_fonts::win_ansi_byte(*c) == Some(code)),
+        }
+    };
+    let mut differences = vec![Object::Int(32)];
+    let mut widths = Vec::new();
+    let mut charprocs = Dict::new();
+    let mut to_unicode = Vec::new();
+    for code in 32u8..=255 {
+        let c = char_of(code);
+        // A name per code (all drawn by the one empty procedure), as text extractors expect.
+        let glyph = format!("g{code:02X}");
+        charprocs.set(glyph.clone().into_bytes(), Object::Ref(empty));
+        differences.push(Object::name(&glyph));
+        let w = c.map_or(0.0, |c| pdfcraft_fonts::helvetica_width(&c.to_string(), 1000.0));
+        widths.push(num(w));
+        if let Some(c) = c {
+            let hex: String = c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("{u:04X}")).collect();
+            to_unicode.push(format!("<{code:02X}> <{hex}>\n"));
+        }
+    }
+    let mut cmap = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+    );
+    // A CMap block holds at most 100 entries.
+    for block in to_unicode.chunks(100) {
+        cmap.push_str(&format!("{} beginbfchar\n{}endbfchar\n", block.len(), block.concat()));
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    let cmap = doc.add(Object::Stream(Stream::flate(Dict::new(), cmap.as_bytes())));
+    let mut encoding = Dict::new();
+    encoding.set(b"Type".to_vec(), Object::name("Encoding"));
+    encoding.set(b"Differences".to_vec(), Object::Array(differences));
+    let mut font = Dict::new();
+    font.set(b"Type".to_vec(), Object::name("Font"));
+    font.set(b"Subtype".to_vec(), Object::name("Type3"));
+    font.set(b"Name".to_vec(), Object::name(OCR_WIN_ANSI));
+    // Helvetica's descent and ascent, so the words' boxes (highlights, selections, the scan
+    // edits' frames) are what they were in standard Helvetica.
+    font.set(b"FontBBox".to_vec(), Object::Array([-166, -207, 1000, 718].map(Object::Int).to_vec()));
+    font.set(
+        b"FontMatrix".to_vec(),
+        Object::Array(vec![Object::Real(0.001), Object::Int(0), Object::Int(0), Object::Real(0.001), Object::Int(0), Object::Int(0)]),
+    );
+    font.set(b"FirstChar".to_vec(), Object::Int(32));
+    font.set(b"LastChar".to_vec(), Object::Int(255));
+    font.set(b"Widths".to_vec(), Object::Array(widths));
+    font.set(b"Encoding".to_vec(), Object::Dict(encoding));
+    font.set(b"CharProcs".to_vec(), Object::Dict(charprocs));
+    font.set(b"Resources".to_vec(), Object::Dict(Dict::new()));
+    font.set(b"ToUnicode".to_vec(), Object::Ref(cmap));
+    doc.add(Object::Dict(font))
+}
+
+/// `content` with every use of the font resource `from` naming `to` instead: name tokens only,
+/// never the inside of strings or comments.
+pub(crate) fn rename_font(content: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let delimiter = |b: u8| b.is_ascii_whitespace() || b"()<>[]{}/%".contains(&b);
+    let mut out = Vec::with_capacity(content.len() + 64);
+    let mut i = 0usize;
+    while let Some(&b) = content.get(i) {
+        match b {
+            b'(' => {
+                // A literal string: balanced parentheses, backslash escapes.
+                let start = i;
+                let mut depth = 0usize;
+                while let Some(&c) = content.get(i) {
+                    i += 1;
+                    match c {
+                        b'\\' => i += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out.extend_from_slice(content.get(start..i.min(content.len())).unwrap_or_default());
+            }
+            b'%' => {
+                let start = i;
+                while content.get(i).is_some_and(|c| *c != b'\n' && *c != b'\r') {
+                    i += 1;
+                }
+                out.extend_from_slice(content.get(start..i).unwrap_or_default());
+            }
+            b'/' => {
+                let start = i + 1;
+                let mut end = start;
+                while content.get(end).is_some_and(|c| !delimiter(*c)) {
+                    end += 1;
+                }
+                let name = content.get(start..end).unwrap_or_default();
+                out.push(b'/');
+                out.extend_from_slice(if name == from.as_bytes() { to.as_bytes() } else { name });
+                i = end;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Tag of the marked content around the letters a vector-mode scan edit draws.
 pub(crate) const INK_TAG: &str = "PCScanInk";
 

@@ -1703,3 +1703,27 @@ fn a_word_whose_recognised_box_stops_short_is_erased_whole_on_oblong_pixels() {
     let (_, outside) = diff(&px, &after.data, 600, [148, 0, 299, 99]);
     assert_eq!(outside, 0, "\"Mill\" keeps its pixels");
 }
+
+#[test]
+fn the_recognised_layer_draws_in_a_font_inside_the_file() {
+    // Scan & OCR's layer names standard Helvetica (`/PCHelv`) for words WinAnsiEncoding can
+    // encode; stamped, it draws them in an invisible Type 3 stand-in with Helvetica's widths, so
+    // no font of the page is left unembedded (PDF/A), and the words read and stand as before.
+    let (doc, _) = flate_scan(0);
+    let doc = reopen(&doc);
+    let p = crate::text::page_dict(&doc, 0).unwrap();
+    let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap();
+    let fonts = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap();
+    let ocr = fonts.get(layer::OCR_WIN_ANSI.as_bytes()).map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).expect("the layer's font");
+    assert_eq!(ocr.name(b"Subtype"), Some(&b"Type3"[..]));
+    let content = page_content(&doc);
+    assert!(content.contains("/PCOcrHelv 1 Tf") && !content.contains("/PCHelv"), "{content}");
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let hello = lines.iter().find(|l| l.text == "Hello world").expect("the words read back");
+    assert!(hello.scanned && hello.invisible);
+    // Placed as Scan & OCR fitted them: "Hello world" spans its boxes (20–130 pt).
+    assert!((hello.rect[0] - 20.0).abs() < 0.5 && (hello.rect[2] - 130.0).abs() < 0.5, "{:?}", hello.rect);
+    // Only names are renamed, never strings or comments.
+    let renamed = layer::rename_font(b"/PCHelv 1 Tf (/PCHelv) Tj % /PCHelv\n/PCHelvX 2 Tf [/PCHelv]", "PCHelv", "PCOcrHelv");
+    assert_eq!(renamed, b"/PCOcrHelv 1 Tf (/PCHelv) Tj % /PCHelv\n/PCHelvX 2 Tf [/PCOcrHelv]".to_vec());
+}

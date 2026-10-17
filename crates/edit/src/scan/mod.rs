@@ -31,7 +31,7 @@ mod cache;
 mod family;
 mod fit;
 mod ink;
-mod layer;
+pub(crate) mod layer;
 mod look;
 mod placed;
 mod raster;
