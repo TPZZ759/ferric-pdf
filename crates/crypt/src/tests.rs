@@ -305,3 +305,49 @@ fn pdfdoc_encoding_round_trips() {
     assert_eq!(legacy_candidates("Çok"), [vec![0xC7, b'o', b'k']]);
     assert_eq!(legacy_candidates("şifre"), [b"ifre".to_vec(), "şifre".as_bytes().to_vec()]);
 }
+
+/// A `/V 4 /R 4 /Length 40` RC4 handler (Adobe PDF Library 8, pdf.js issue 19484): the 5-byte
+/// key authenticates the password, then is zero-padded to 16 bytes for the object keys.
+#[test]
+fn v4_short_keys_are_zero_padded_for_object_keys() {
+    let mut d = EncryptDict {
+        filter: b"Standard".to_vec(),
+        v: 4,
+        r: 4,
+        length_bits: 40,
+        p: -4,
+        encrypt_metadata: true,
+        crypt_filters: vec![(b"StdCF".to_vec(), Method::Rc4)],
+        stm_f: b"StdCF".to_vec(),
+        str_f: b"StdCF".to_vec(),
+        ..Default::default()
+    };
+    let rk = owner_rc4_key(&d, b"owner");
+    let mut o = rc4(&rk, &pad(b""));
+    for i in 1..=19u8 {
+        let k: Vec<u8> = rk.iter().map(|b| b ^ i).collect();
+        o = rc4(&k, &o);
+    }
+    d.o = o;
+    let short = file_key_r4(&d, ID, b"");
+    assert_eq!(short.len(), 5);
+    d.u = u_value_r4(&d, ID, &short);
+
+    let h = SecurityHandler::open(d.clone(), ID, None).unwrap();
+    let mut padded = short.clone();
+    padded.resize(16, 0);
+    assert_eq!(h.file_key(), padded.as_slice());
+    // What Acrobat wrote: RC4 with MD5(padded key, object number, generation), all 16 bytes.
+    let mut m = Md5::new();
+    m.update(&padded);
+    m.update([7, 0, 0, 0, 0]);
+    let object_key = m.finalize();
+    let secret = rc4(&object_key, b"1 0 obj << /Type /Pages >>");
+    assert_eq!(h.decrypt_string(7, 0, &secret), b"1 0 obj << /Type /Pages >>");
+    assert_eq!(h.decrypt_stream(7, 0, &secret, StreamKind::Normal), b"1 0 obj << /Type /Pages >>");
+    // Both passwords still unlock the same (padded) key.
+    let owner = SecurityHandler::open(d, ID, Some("owner")).unwrap();
+    assert_eq!(owner.auth(), Auth::Owner);
+    assert_eq!(owner.file_key(), padded.as_slice());
+    assert!(h.authenticate_owner(ID, "owner").is_ok());
+}

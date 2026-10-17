@@ -624,7 +624,11 @@ impl XRef {
 
                 let stream = self.get_with::<Stream<'_>>(obj_stream_id, &ctx)?;
                 let data = repr.data.get_with(obj_stream_id, &ctx)?;
-                let object_stream = ObjectStream::new(stream, data, &ctx)?;
+                // PdfCraft patch: the stream's index is parsed once (see `Data::objstm_index`).
+                let offsets = repr
+                    .data
+                    .objstm_index(obj_stream_id, || ObjectStream::index(&stream, data))?;
+                let object_stream = ObjectStream::with_index(data, &ctx, offsets);
                 object_stream.get(index)
             }
         }
@@ -1070,11 +1074,17 @@ fn get_decryptor(trailer_dict: &Dict<'_>, password: &[u8]) -> Result<Decryptor, 
 struct ObjectStream<'a> {
     data: &'a [u8],
     ctx: ReaderContext<'a>,
-    offsets: Vec<(u32, usize)>,
+    offsets: Arc<Vec<(u32, usize)>>,
 }
 
 impl<'a> ObjectStream<'a> {
     fn new(inner: Stream<'_>, data: &'a [u8], ctx: &ReaderContext<'a>) -> Option<Self> {
+        let offsets = Arc::new(Self::index(&inner, data)?);
+        Some(Self::with_index(data, ctx, offsets))
+    }
+
+    /// The (object number, offset) pairs at the start of the stream's decoded `data`.
+    fn index(inner: &Stream<'_>, data: &[u8]) -> Option<Vec<(u32, usize)>> {
         let num_objects = inner.dict().get::<usize>(N)?;
         let first_offset = inner.dict().get::<usize>(FIRST)?;
 
@@ -1088,13 +1098,17 @@ impl<'a> ObjectStream<'a> {
             let obj_num = r.read_without_context::<u32>()?;
             r.skip_white_spaces_and_comments();
             let relative_offset = r.read_without_context::<usize>()?;
-            offsets.push((obj_num, first_offset + relative_offset));
+            offsets.push((obj_num, first_offset.checked_add(relative_offset)?));
         }
 
+        Some(offsets)
+    }
+
+    fn with_index(data: &'a [u8], ctx: &ReaderContext<'a>, offsets: Arc<Vec<(u32, usize)>>) -> Self {
         let mut ctx = ctx.clone();
         ctx.set_in_object_stream(true);
 
-        Some(Self { data, ctx, offsets })
+        Self { data, ctx, offsets }
     }
 
     fn get<T>(&self, index: u32) -> Option<T>

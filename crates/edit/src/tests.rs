@@ -844,6 +844,22 @@ fn japanese_line_uses_an_embedded_subset_of_the_bundled_face() {
     }
 }
 
+/// pdf.js issue 19971 (Word list bullets): a paragraph with a zero-width space that no font has
+/// a code for was refused with "the source font cannot show the replacement text" (the character
+/// went to a WinAnsi standard font). Invisible format characters need no glyph and are left out;
+/// a visible character no font can show is refused naming it.
+#[test]
+fn invisible_format_characters_need_no_glyph() {
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Original) Tj ET");
+    text::replace_block(&mut doc, 0, 0, "Bullet\u{200b} one\nsecond row").unwrap();
+    let reopened = reopen(&doc);
+    let shown: Vec<String> = text::text_lines(&reopened, 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert_eq!(shown, ["Bullet one", "second row"]);
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Original) Tj ET");
+    let err = text::replace_block(&mut doc, 0, 0, "Meetei \u{ABE5}\nsecond row").unwrap_err().to_string();
+    assert!(err.contains("U+ABE5"), "{err}");
+}
+
 fn styled_text_page(base: &str) -> Document {
     let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Original) Tj ET");
     let r = pdfcraft_cos::ObjRef::new(5, 0);

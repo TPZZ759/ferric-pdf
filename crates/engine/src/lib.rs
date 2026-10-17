@@ -444,7 +444,12 @@ impl Document {
             270 => (-b, a),
             _ => (a, b),
         };
-        let offset = [u * (x1 - x0), -v * (y1 - y0)];
+        // A degenerate crop box (`/MediaBox [0 0 0 0]`, or a crop box outside the media box) is
+        // displayed at the viewer's default size: one displayed point is then one unit.
+        let quarter = matches!(p.rotation, 90 | 270);
+        let span = |lo: f64, hi: f64, shown: f32| if (hi - lo).abs() > 1e-6 { hi - lo } else { f64::from(shown) };
+        let (w, h) = if quarter { (p.height, p.width) } else { (p.width, p.height) };
+        let offset = [u * span(x0, x1, w), -v * span(y0, y1, h)];
         if !offset.iter().all(|v| v.is_finite()) {
             return Err("the move must be finite and non-zero".into());
         }

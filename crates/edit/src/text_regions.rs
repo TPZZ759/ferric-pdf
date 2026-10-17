@@ -758,6 +758,12 @@ fn styled_rewrite(
                 continue;
             }
             let s = ch.to_string();
+            // An invisible format character (a zero-width space after a list bullet, as Word
+            // writes) that the source font has no code for needs no glyph: it is left out rather
+            // than sent to a standard font that can't encode it either.
+            if invisible_format(ch) && !metrics.get(&source.font).is_some_and(|m| source_encodes(m, &s)) {
+                continue;
+            }
             let name = if let Some(resource) = overrides.get(&index).and_then(|r| r.resource.as_ref()).or(style.resource.as_ref()) {
                 if !metrics.get(resource).is_some_and(|m| source_encodes(m, &s)) {
                     return Err(EditError::Invalid(format!("the selected font resource {resource} cannot show U+{:04X}", u32::from(ch))));
@@ -813,6 +819,10 @@ fn styled_rewrite(
                     fallback_names.insert(key, name.clone());
                     name
                 } else {
+                    // A standard font shows WinAnsi only; refuse plainly what it would turn into '?'.
+                    if pdfcraft_fonts::win_ansi_byte(ch).is_none() {
+                        return Err(EditError::Invalid(format!("no available font can show U+{:04X} ({ch})", u32::from(ch))));
+                    }
                     let base = family.base_font(source.bold, source.italic);
                     let name = format!("PCEd{}", base.replace('-', ""));
                     let mut f = Dict::new();
@@ -1393,4 +1403,9 @@ fn retarget(index: usize, members: &[usize], kept: &std::collections::HashSet<us
     let candidates = |i: &&usize| !kept.contains(*i) && lines.get(**i).map(|l| l.scope) == scope;
     let at = members.iter().position(|m| *m == index).unwrap_or(0);
     members.iter().skip(at).find(candidates).or_else(|| members.iter().take(at).rev().find(candidates)).copied().unwrap_or(index)
+}
+
+/// Zero-width format characters: they shape or break text but draw nothing.
+fn invisible_format(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
 }

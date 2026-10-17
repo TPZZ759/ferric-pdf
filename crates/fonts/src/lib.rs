@@ -10,6 +10,7 @@ pub mod embedding;
 mod encodings;
 pub mod faces;
 mod forms;
+mod glyf_guard;
 pub mod kerning;
 pub mod pdf;
 mod script;

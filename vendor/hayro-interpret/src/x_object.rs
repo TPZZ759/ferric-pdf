@@ -577,6 +577,10 @@ fn decode_mask(
     let ctx = decode_context(obj, target_dimension)?;
     let mut height = ctx.height;
 
+    if let Some(reduced) = reduced_bit_mask(obj, &ctx, target_dimension) {
+        return Some(DecodedMask { luma: reduced });
+    }
+
     let data = decode_mask_bytes(
         ctx.decoded.data,
         ctx.width,
@@ -601,6 +605,86 @@ fn decode_mask(
             interpolate: obj.interpolate,
             scale_factors: ctx.scale_factors,
         },
+    })
+}
+
+/// PdfCraft patch: a 1-bit mask far larger than the device area it covers (`target_dimension`,
+/// the renderer's hint) is reduced while its bits are unpacked: each output pixel is the share of
+/// its block's bits that are visible (box filter, so thin lines fade instead of vanishing). The
+/// result is twice the hint in each direction and small enough for the decoded-image cache.
+/// pdf.js issue 16263 draws one 34862×4332 soft mask 40 times on a page; unpacking it through
+/// floats each time took over 50 s. Masks with a `/Matte` keep full resolution (the image is
+/// un-premultiplied pixel by pixel against them).
+fn reduced_bit_mask(
+    obj: &ImageXObject<'_>,
+    ctx: &DecodeContext<'_>,
+    target_dimension: Option<(u32, u32)>,
+) -> Option<LumaData> {
+    const MIN_PIXELS: u64 = 4_000_000;
+    let (tw, th) = target_dimension?;
+    let (width, height) = (ctx.width, ctx.height);
+    if ctx.bits_per_component != 1
+        || ctx.color_space.num_components() != 1
+        || obj.stream.dict().contains_key(MATTE)
+        || u64::from(width) * u64::from(height) < MIN_PIXELS
+    {
+        return None;
+    }
+    let default = ctx.color_space.default_decode_arr(1.0);
+    let inverted = ctx.color_space.inverted_default_decode_arr(1.0);
+    let flip = if ctx.decode_arr == default {
+        false
+    } else if ctx.decode_arr == inverted {
+        true
+    } else {
+        return None;
+    };
+    let nw = tw.max(1).saturating_mul(2).min(width);
+    let nh = th.max(1).saturating_mul(2).min(height);
+    if nw.saturating_mul(2) > width && nh.saturating_mul(2) > height {
+        return None;
+    }
+    // A visible pixel: a set bit, unless the decode array or the stencil convention flips it.
+    let on_when_set = !(flip ^ obj.is_stencil_mask);
+    let data: &[u8] = ctx.decoded.data.as_ref();
+    let stride = (width as usize).div_ceil(8);
+    let (nw_us, w_us) = (nw as usize, width as usize);
+    // Output column of each source column, computed once.
+    let col_of: Vec<u32> = (0..width).map(|x| (u64::from(x) * u64::from(nw) / u64::from(width)) as u32).collect();
+    let mut out = Vec::new();
+    out.try_reserve_exact(nw_us.checked_mul(nh as usize)?).ok()?;
+    let mut sums = vec![0u32; nw_us];
+    let mut counts = vec![0u32; nw_us];
+    let mut y = 0u32;
+    for j in 0..nh {
+        let y_end = ((u64::from(j) + 1) * u64::from(height) / u64::from(nh)) as u32;
+        sums.iter_mut().for_each(|s| *s = 0);
+        counts.iter_mut().for_each(|c| *c = 0);
+        while y < y_end.min(height) {
+            let row = data.get(y as usize * stride..).unwrap_or(&[]);
+            for (x, col) in col_of.iter().enumerate().take(w_us) {
+                let set = row.get(x / 8).is_some_and(|b| b & (0x80 >> (x % 8)) != 0);
+                let c = *col as usize;
+                if let (Some(s), Some(n)) = (sums.get_mut(c), counts.get_mut(c)) {
+                    *s += u32::from(set == on_when_set);
+                    *n += 1;
+                }
+            }
+            y += 1;
+        }
+        out.extend(sums.iter().zip(&counts).map(|(s, n)| {
+            if *n == 0 { 0 } else { ((u64::from(*s) * 255 + u64::from(*n) / 2) / u64::from(*n)) as u8 }
+        }));
+    }
+    Some(LumaData {
+        data: out,
+        width: nw,
+        height: nh,
+        interpolate: obj.interpolate,
+        scale_factors: (
+            ctx.scale_factors.0 * width as f32 / nw as f32,
+            ctx.scale_factors.1 * height as f32 / nh as f32,
+        ),
     })
 }
 

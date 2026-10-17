@@ -32,3 +32,28 @@ Later rendering errors, device loss, and non-winit renderer construction are unc
 Temporary: hayro is the bootstrap renderer and lopdf the bootstrap inspector (ADR-0004); M2.6 replaces them with our own devices and `cos`/`model`.
 
 Text extraction: hayro-interpret exposes `OutlineGlyph::is_vertical` from a Type0 font’s CMap writing mode. PdfCraft follows negative glyph-space y for WMode 1 so upright vertical columns can be searched (#126).
+
+Large 1-bit masks (pdf.js issue 16263: a 2×2 image with a 34862×4332 soft mask drawn 40 times took
+55 s per page): hayro-interpret `reduced_bit_mask` reduces a 1-bit mask of at least 4 Mpx to twice
+the renderer's decode hint while unpacking it (box filter; masks with `/Matte` keep full size);
+hayro's decode hint is the image's device size along each axis (upstream mapped corner points,
+translation included, so one image drawn at 40 places got 40 hints and cache entries, and an image
+near the top edge got a hint below its size); `draw_image_with_alpha_mask` minifies a mask larger
+than its device area before staging the RGB copy. Test: pdfcraft-render
+`raster::tests::huge_bit_masks_drawn_many_times_render_quickly` (26.7 s before, 0.14 s after).
+
+Object stream index (pdf.js bug 1978317: 65,542 objects in one object stream; every object read
+parsed the whole index again, so extracting the page's text took 44 s and rendering it 65 s):
+hayro-syntax `Data::objstm_index` keeps each object stream's parsed (number, offset) index, and the
+offset sum is checked. Test: pdfcraft-render
+`raster::tests::objects_of_one_huge_object_stream_are_read_in_linear_time` (27 s before, 0.05 s after).
+
+Brute-force page search (poppler-395 fuzzed: a lost page tree and three comments read as four
+pages, so the viewer and the editor disagreed on the page count and every edit failed): hayro-syntax
+`Page::new` in brute-force mode takes only `/Type /Page` dictionaries (annotations have `/Contents`
+too). Test: pdfcraft-render `raster::tests::a_lost_page_tree_is_rebuilt_from_page_objects_only`.
+
+Decode hint rounding (pdf.js issue 19517: a 12608 × 16806 px JPEG 2000 at 18 dpi peaked at 2.8 GB):
+hayro `decode_hint` rounds the device size down, so a pixel's fraction no longer costs the JPEG 2000
+decoder a resolution level (0.7 GB). Test: `cargo test -p hayro`
+`decode_hint_tests::hints_are_device_sizes_rounded_down_and_ignore_the_position`.

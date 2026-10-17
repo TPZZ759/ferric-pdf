@@ -164,6 +164,20 @@ fn a_rewrapped_paragraph_draws_soft_hyphens_only_where_it_breaks_and_reads_them_
     assert!(!shown.contains(&0xAD) && shown.contains(&b'-'), "{c}");
 }
 
+/// pdf.js issue 7855: soft hyphens that can't be hyphenation points (ending a word, or next to a
+/// no-break space) made a line that wrapped after them end in a drawn hyphen, which the line's
+/// fonts could not always show ("\"-\" can't be shown"). They are dropped before wrapping.
+#[test]
+fn soft_hyphens_ending_a_word_draw_no_hyphen() {
+    let mut doc = super::fidelity_tests::helvetica_page("BT /F1 12 Tf 14 TL 72 700 Td (aaaa bbbb cccc) Tj T* (dddd eeee) Tj ET");
+    replace_block(&mut doc, 0, 0, "aaaa bbbb\u{ad} cccccccccc \u{ad}\u{a0}dddd").unwrap();
+    let doc = reopen(&doc);
+    let lines = text_lines(&doc, 0).unwrap();
+    assert!(lines.len() >= 2 && lines.iter().all(|l| !l.text.contains('-')), "{lines:?}");
+    assert!(!content(&doc).contains("-)"), "no hyphen is drawn");
+    assert_eq!(super::inner_soft_hyphens("\u{ad}un\u{ad}be\u{ad}\u{ad}x\u{ad}"), "un\u{ad}be\u{ad}x");
+}
+
 // ---- words moved between runs -----------------------------------------------------------------
 
 /// A page with two subset fonts: `/F1` has glyphs (600 units wide) only for `f1`'s characters and

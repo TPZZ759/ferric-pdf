@@ -4053,6 +4053,122 @@ trailer << /Root 1 0 R >>
         assert_eq!(&page.rgba[((38 * 40 + 1) * 4)..][..4], &[255, 0, 0, 255], "the square after the old cap draws");
     }
 
+    /// poppler-395 (fuzzed): the catalog's page tree is missing, so the reader searches the file for
+    /// pages. It took every dictionary with `/Contents`, comments (whose `/Contents` is their text)
+    /// included, and showed four pages where the file has one.
+    #[test]
+    fn a_lost_page_tree_is_rebuilt_from_page_objects_only() {
+        let pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 9 0 R >> endobj\n\
+            2 0 obj << /Type /Page /MediaBox [0 0 100 100] /Contents 3 0 R >> endobj\n\
+            3 0 obj << /Length 0 >> stream\n\nendstream endobj\n\
+            4 0 obj << /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Contents (a comment) >> endobj\n\
+            5 0 obj << /Subtype /FreeText /Rect [0 0 10 10] /Contents (another) >> endobj\n\
+            trailer << /Root 1 0 R >>\n%%EOF\n"
+            .to_vec();
+        let parsed = hayro_syntax::Pdf::new(pdf).unwrap();
+        assert_eq!(parsed.pages().len(), 1);
+    }
+
+    /// pdf.js bug 1978317 packs 65,542 objects in one object stream. Every object read parsed the
+    /// stream's whole index again (quadratic: extracting the page's text took 44 s, rendering it
+    /// 65 s); the index is now parsed once per stream.
+    #[test]
+    fn objects_of_one_huge_object_stream_are_read_in_linear_time() {
+        use hayro_syntax::object::{Dict, ObjectIdentifier};
+        let n = 40_000u32;
+        let first_obj = 10u32;
+        let bodies: Vec<String> = (0..n).map(|k| format!("<< /K {k} >>")).collect();
+        let mut index = String::new();
+        let mut at = 0usize;
+        for (k, b) in bodies.iter().enumerate() {
+            index.push_str(&format!("{} {at} ", first_obj + k as u32));
+            at += b.len() + 1;
+        }
+        let objstm = format!("{index}\n{}", bodies.iter().map(|b| format!("{b} ")).collect::<String>());
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for body in [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] >>".to_owned(),
+            format!("<< /Type /ObjStm /N {n} /First {} /Length {} >>\nstream\n{objstm}\nendstream", index.len() + 1, objstm.len()),
+        ] {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", offsets.len()).as_bytes());
+        }
+        // A cross-reference stream: objects 1–4 in the file, `first_obj..` in object stream 4.
+        let size = first_obj + n;
+        let mut rows = Vec::new();
+        for num in 0..size {
+            let (t, f2, f3) = match num {
+                1..=4 => (1u8, offsets[num as usize - 1] as u32, 0u16),
+                n if n >= first_obj => (2, 4, (n - first_obj) as u16),
+                _ => (0, 0, 0),
+            };
+            rows.push(t);
+            rows.extend_from_slice(&f2.to_be_bytes());
+            rows.extend_from_slice(&f3.to_be_bytes());
+        }
+        let xref_at = pdf.len();
+        pdf.extend_from_slice(format!("5 0 obj\n<< /Type /XRef /Size {size} /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n", rows.len()).as_bytes());
+        pdf.extend_from_slice(&rows);
+        pdf.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes());
+        let parsed = hayro_syntax::Pdf::new(pdf).unwrap();
+        let started = std::time::Instant::now();
+        for k in 0..n {
+            let d = parsed.xref().get::<Dict<'_>>(ObjectIdentifier::new((first_obj + k) as i32, 0)).unwrap();
+            assert_eq!(d.get::<u32>(b"K".as_slice()), Some(k));
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{n} reads took {took:?}");
+    }
+
+    /// pdf.js issue 16263: a 2×2 image whose 1-bit soft mask is far larger than the page area it
+    /// covers, drawn many times. Each draw unpacked the whole mask through floats, staged an RGB
+    /// copy of the mask's size and resampled it (55 s for the original page); now the mask is
+    /// reduced to its device size while it is unpacked, once, and the band it shows still draws.
+    #[test]
+    fn huge_bit_masks_drawn_many_times_render_quickly() {
+        let (w, h, draws) = (24_000usize, 3_000usize, 30usize);
+        let stride = w.div_ceil(8);
+        let mut bits = vec![0u8; stride * h];
+        bits[stride * (h / 3)..stride * (2 * h / 3)].fill(0xff); // the middle third is visible
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut z, &bits).unwrap();
+        let mask = z.finish().unwrap();
+        let content: String = (0..draws).map(|i| format!("q 150 0 0 6 25 {} cm /Im0 Do Q\n", 10 + 9 * i)).collect();
+        let mut pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >> endobj\n"
+            .to_vec();
+        pdf.extend_from_slice(format!("4 0 obj << /Length {} >> stream\n{content}endstream endobj\n", content.len()).as_bytes());
+        pdf.extend_from_slice(
+            b"5 0 obj << /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /SMask 6 0 R /Length 4 >> stream\n\0\0\0\0\nendstream endobj\n",
+        );
+        pdf.extend_from_slice(
+            format!(
+                "6 0 obj << /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode /Length {} >> stream\n",
+                mask.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&mask);
+        pdf.extend_from_slice(b"\nendstream endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n");
+        let started = std::time::Instant::now();
+        let mut r = PageRenderer::new(Arc::new(pdf), RenderConfig::default());
+        let page = r.render(RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 2.0, tag: 0, preview: false });
+        let took = started.elapsed();
+        assert!(page.error.is_none(), "{:?}", page.error);
+        assert!(took < std::time::Duration::from_secs(10), "{draws} draws of a {w}×{h} mask took {took:?}");
+        assert_eq!((page.width, page.height), (400, 600));
+        let px = |x: usize, y: usize| page.rgba[(y * 400 + x) * 4];
+        // The first image covers y = 284..290 pt from the top (rows 568..580 at 2×): its middle
+        // third is black, its top and bottom rows white.
+        let column: Vec<u8> = (566..582).map(|y| px(200, y)).collect();
+        assert!(px(200, 574) < 64, "the visible band draws: {column:?}");
+        assert!(px(200, 568) > 192 && px(200, 579) > 192, "the masked rows stay white: {column:?}");
+        assert!(px(10, 574) > 250, "nothing draws beside the image");
+    }
+
     /// The content stream is interpreted a window at a time. An inline image with more data than
     /// a window is read whole, and what follows it is still drawn.
     #[test]

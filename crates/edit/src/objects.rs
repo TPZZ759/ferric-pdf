@@ -50,6 +50,9 @@ pub struct EditableObject {
     pub text: Option<String>,
 }
 
+/// The extent given to an object that has none in one direction, in points.
+const MIN_EXTENT: f64 = 0.01;
+
 fn valid_rect(rect: [f64; 4]) -> bool {
     rect.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORDINATE) && rect[2] > rect[0] && rect[3] > rect[1]
 }
@@ -103,9 +106,19 @@ pub fn editable_objects(doc: &Document, page: usize) -> Result<Vec<EditableObjec
     if objects.len() > MAX_PAGE_OBJECTS {
         return Err(EditError::Invalid("this page has too many objects to select together".into()));
     }
-    if objects.iter().any(|o| !valid_rect(o.rect)) {
-        return Err(EditError::Invalid("an object has invalid geometry".into()));
+    // A glyph or path with no extent in one direction (a zero-width glyph, a vertical hairline)
+    // gets a sliver so it can still be selected and moved; an object whose geometry is not finite
+    // or is out of range is left out of the selection instead of refusing the whole page.
+    for o in &mut objects {
+        let [x0, y0, x1, y1] = o.rect;
+        if x1 == x0 {
+            o.rect[2] = x0 + MIN_EXTENT;
+        }
+        if y1 == y0 {
+            o.rect[3] = y0 + MIN_EXTENT;
+        }
     }
+    objects.retain(|o| valid_rect(o.rect));
     Ok(objects)
 }
 

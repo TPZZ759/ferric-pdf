@@ -68,6 +68,10 @@ pub(crate) struct Data {
     decoded: SegmentList<Option<Vec<u8>>, 32>,
     map: Mutex<HashMap<ObjectIdentifier, usize>>,
     loading: LoadGate,
+    /// PdfCraft patch: the parsed index (object number, offset) of each object stream, so that
+    /// fetching one object doesn't re-read the whole index (O(N) per object, O(N²) per stream:
+    /// pdf.js bug 1978317 packs 65,542 objects in one stream; extracting its text took 44 s).
+    objstm_index: Mutex<HashMap<ObjectIdentifier, Arc<Vec<(u32, usize)>>>>,
 }
 
 impl Debug for Data {
@@ -84,7 +88,23 @@ impl Data {
             decoded: SegmentList::new(),
             map: Mutex::new(HashMap::new()),
             loading: LoadGate::default(),
+            objstm_index: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// PdfCraft patch: the cached index of object stream `id`, or `make`'s result (cached when
+    /// it succeeds).
+    pub(crate) fn objstm_index(
+        &self,
+        id: ObjectIdentifier,
+        make: impl FnOnce() -> Option<Vec<(u32, usize)>>,
+    ) -> Option<Arc<Vec<(u32, usize)>>> {
+        if let Some(index) = self.objstm_index.get().get(&id) {
+            return Some(index.clone());
+        }
+        let index = Arc::new(make()?);
+        self.objstm_index.get().insert(id, index.clone());
+        Some(index)
     }
 
     /// Get access to the original data of the PDF.
