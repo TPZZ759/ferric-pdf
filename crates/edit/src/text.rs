@@ -2812,6 +2812,12 @@ fn edit_block(
         return Ok(LineEdit { substituted: None });
     }
     if b.scanned {
+        // Words replaced one for one (swapped across runs too): each repainted where it stands.
+        if *style == BlockStyle::default()
+            && let Some(target) = text.filter(|t| !t.contains('\n')).and_then(|t| crate::scan::word_changes(&lines, &b, &words(t)))
+        {
+            return crate::scan::edit(doc, page, &lines, target, "", style);
+        }
         // Words changed on one line only: only those are repainted (the word, else its line), and
         // the paragraph's other lines and words stay as they are in the scan.
         if *style == BlockStyle::default()

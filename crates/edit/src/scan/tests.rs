@@ -1420,3 +1420,84 @@ fn a_text_layer_off_its_letters_is_lined_up_with_them() {
     let fixed = look::align_boxes(&off, &inked, &|c| c as f64 + 0.5, 1.0, 20.0);
     assert!(fixed.iter().zip(&boxes).all(|(a, b)| (a.0 - b.0).abs() < 2.5 && (a.1 - b.1).abs() < 2.5), "{fixed:?}");
 }
+
+#[test]
+fn a_redrawn_line_never_runs_into_the_ink_after_it() {
+    // A rule on the row (ink with no recognised word) 40 px after the line: the line retyped
+    // longer is condensed, then made smaller, to stop a word space before it.
+    let words = two_lines();
+    let mut px = draw(600, 200, &words, 0);
+    for y in 34..76 {
+        for x in 300..306 {
+            px[y * 600 + x] = INK;
+        }
+    }
+    let mut doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &ocr_layer(&words, 0.5, 100.0),
+        &[],
+    );
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    crate::replace_line(&mut doc, 0, 0, "Hello wonderful world").unwrap();
+    let (after, _) = image_pixels(&doc);
+    assert!(has_ink(&after.data, 600, [300, 40, 305, 70]), "the rule stays");
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let new = lines.iter().find(|l| l.text == "Hello wonderful world").expect("the new line");
+    // The rule starts at 150 pt; the new letters end before it.
+    assert!(new.rect[2] < 150.0, "{:?}", new.rect);
+    assert!(new.rect[0] > 18.0, "{:?}", new.rect);
+}
+
+/// [`flate_scan`]'s picture under a layer whose first row is two runs (text objects): "Hello"
+/// and "world".
+fn two_run_scan() -> (Document, Vec<u8>) {
+    let words = two_lines();
+    let px = draw(600, 200, &words, 0);
+    let layer = ocr_layer(&words, 0.5, 100.0);
+    // Each word its own text object.
+    let layer = layer.replace(") Tj\n", ") Tj\nET\nBT\n3 Tr\n/PCHelv 1 Tf\n");
+    let doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &layer,
+        &[],
+    );
+    (doc, px)
+}
+
+#[test]
+fn words_swapped_across_runs_are_repainted_in_place_not_rewrapped() {
+    let (mut doc, before) = two_run_scan();
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let blocks = crate::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, "Hello world Second line");
+    assert!(blocks[0].rows[0].len() == 2, "the first row is two runs: {:?} {:?}", blocks[0].rows, lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+    crate::replace_block(&mut doc, 0, 0, "world Hello Second line").unwrap();
+    // Only the first row is repainted; the second row stays in the scan and the layer.
+    let (after, _) = image_pixels(&doc);
+    let (inside, outside) = diff(&before, &after.data, 600, [30, 20, 275, 82]);
+    assert!(inside > 100);
+    assert_eq!(outside, 0);
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned)).collect();
+    assert_eq!(texts, [("Second", true), ("line", true), ("world Hello", false)]);
+    // A word retyped in the second run alone leaves the first run's pixels as they are.
+    let (mut doc, before) = two_run_scan();
+    crate::replace_block(&mut doc, 0, 0, "Hello dlrow Second line").unwrap();
+    let (_, outside) = diff(&before, &image_pixels(&doc).0.data, 600, [148, 20, 275, 82]);
+    assert_eq!(outside, 0);
+    // Drawn in a face, the new words are recognised text again: the paragraph reads the swap,
+    // still one paragraph of two rows.
+    let Some(face) = arimo() else { return };
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    let (mut doc, _) = two_run_scan();
+    crate::replace_block(&mut doc, 0, 0, "world Hello Second line").unwrap();
+    let blocks = crate::text_blocks(&reopen(&doc), 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["world Hello Second line"]);
+}
