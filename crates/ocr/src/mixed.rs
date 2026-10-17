@@ -405,6 +405,10 @@ struct Reading {
     first: bool,
     /// Confirmed by another model's plain letters ([`merge_span`]): `prob` is the surer one's.
     confirmed: bool,
+    /// Where its letters lie (its whole extent when it has none): a model reading a word of
+    /// another script beside its own may read a stroke of it as punctuation ("-ไทย": the top line
+    /// of "हिन्दी" read by the Thai model as a hyphen).
+    letters: (f32, f32),
 }
 
 /// The words (runs between spaces) of `glyphs`, mapped by `at` from the part to the line.
@@ -416,7 +420,13 @@ fn readings(model: Script, glyphs: &[Glyph], first: bool, at: impl Fn(f32) -> f3
         let (lo, hi) = (head.fu0, tail.fu1.max(head.fu0));
         let prob = glyphs.iter().map(|g| g.prob).sum::<f32>() / glyphs.len() as f32;
         let writing = writing_of(glyphs.iter().map(|g| g.text.as_str()));
-        out.push(Reading { model, glyphs, lo, hi, prob, writing, first, confirmed: false });
+        let mut inked = glyphs.iter().filter(|g| g.text.chars().any(|c| crate::mixed::writing(c).is_some()));
+        let letters = match (inked.next(), inked.next_back()) {
+            (Some(a), Some(b)) => (a.fu0, b.fu1.max(a.fu0)),
+            (Some(a), None) => (a.fu0, a.fu1.max(a.fu0)),
+            _ => (lo, hi),
+        };
+        out.push(Reading { model, glyphs, lo, hi, prob, writing, first, confirmed: false, letters });
     }
     out
 }
@@ -554,7 +564,12 @@ pub(crate) fn merge_span(
         others.iter().any(|o| {
             // A rival covers at least half as much (a single Greek letter read over two Korean
             // syllables is no rival).
-            let Some(ow) = o.writing.filter(|w| *w != rw && own(o) && overlaps(r, o) && o.hi - o.lo >= 0.5 * (r.hi - r.lo)) else { return false };
+            // Their letters overlap by at least half the shorter's: two words side by side whose
+            // edges models place a little differently are no rivals ("हिन्दी" and "ไทย").
+            let shared = r.letters.1.min(o.letters.1) - r.letters.0.max(o.letters.0);
+            let shorter = (r.letters.1 - r.letters.0).min(o.letters.1 - o.letters.0);
+            let rivals = overlaps(r, o) && shared >= 0.5 * shorter;
+            let Some(ow) = o.writing.filter(|w| *w != rw && own(o) && rivals && o.hi - o.lo >= 0.5 * (r.hi - r.lo)) else { return false };
             // Look-alikes of the line's own script are no rival to a reading in it ("e" to "є").
             if major == Some(rw) && look_alike_word(&text_of(&o.glyphs), rw, 1) {
                 return false;
@@ -974,6 +989,30 @@ mod tests {
         let again = [cand(Script::Greek, &[("py6.", 0.1, 0.98)])];
         assert!(merge_span(Script::Greek, &merged, (0.55, 1.0), &again, &installed, &[]).is_none());
         assert!(stands(Writing::Cyrillic, Script::Greek, &installed) && !stands(Writing::Latin, Script::Greek, &installed));
+    }
+
+    #[test]
+    fn words_side_by_side_in_two_scripts_are_no_rivals() {
+        let installed = [Script::Main, Script::Arabic, Script::Devanagari, Script::Thai];
+        // "العربية हिन्दी ไทย", read by the main model as junk; the Thai model reads the top line of
+        // "हिन्दी" as a hyphen in front of "ไทย", so its word reaches into the Hindi one.
+        let line = LineRead {
+            ink: vec![1.0; 1000],
+            ..read(vec![g("x", 0.0, 0.99), g(" ", 0.05, 1.0), g("n", 0.4, 0.3), g(" ", 0.9, 1.0), g("y", 0.95, 0.99)])
+        };
+        let thai = read(vec![g("-", 0.6, 0.8), g("ไ", 0.8, 0.85), g("ท", 0.84, 0.85), g("ย", 0.88, 0.85)]);
+        let cands = [
+            cand(Script::Arabic, &[("ةيبرعلا", 0.0, 0.87)]),
+            cand(Script::Devanagari, &[("हिन्दी", 0.45, 0.89)]),
+            Candidate { model: Script::Thai, read: thai },
+        ];
+        // Each is the only reading of its script there: the Hindi word is not dropped as a rival of
+        // the Thai one (before, both were, and only the Arabic word went in; the Thai word goes in
+        // when the rest of the part is read again).
+        let (merged, used) = merge_span(Script::Main, &line, (0.1, 0.9), &cands, &installed, &[]).unwrap();
+        let t = text(&merged);
+        assert!(t.contains("ةيبرعلا") && (t.contains("हिन्दी") || t.contains("ไทย")), "{t}");
+        assert!(used.len() >= 2, "{used:?}");
     }
 
     #[test]
