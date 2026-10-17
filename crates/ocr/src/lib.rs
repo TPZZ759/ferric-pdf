@@ -502,9 +502,10 @@ const MIX_ROUNDS: usize = 6;
 const AUTO_SAMPLE: usize = 6;
 const AUTO_HEIGHTS: f32 = 14.0;
 /// How sure the main model must read a line for [`AUTO`] to try only the packs of scripts
-/// whose letters pass for Latin ones ([`LATIN_LOOK_ALIKES`]) on a page it reads so.
+/// whose letters pass for Latin ones (Cyrillic and Greek) on a page it reads so.
 const AUTO_SURE: f32 = 0.9;
-const LATIN_LOOK_ALIKES: [Script; 3] = [Script::EastSlavic, Script::Cyrillic, Script::Greek];
+/// How many of the sample lines the packs of those scripts read on such a page.
+const LOOK_ALIKE_SAMPLE: usize = 3;
 /// The script packs [`AUTO`] tries, in order: on a tie the earlier wins, so Russian, Ukrainian
 /// and Belarusian come before the other Cyrillic alphabets.
 const AUTO_ORDER: [Script; 10] = [
@@ -874,32 +875,52 @@ impl Ocr {
             .sum();
         let look_alikes = sure * 5 >= widths.iter().sum::<usize>() * 4;
         let mut readings: Vec<(Script, Vec<rec::LineRead>)> = vec![(Script::Main, first)];
-        for s in AUTO_ORDER.into_iter().filter(|s| installed.contains(s) && (!look_alikes || LATIN_LOOK_ALIKES.contains(s))) {
-            readings.push((s, self.recognizer(s)?.read(img, &sample).map_err(OcrError::Recognize)?));
-        }
         // Each line votes (by its width) for the model that reads it surest in a script it owns;
         // the main model wins near ties.
-        let mut votes: Vec<(Script, usize)> = readings.iter().map(|(s, _)| (*s, 0)).collect();
-        for (j, crop) in sample.iter().enumerate() {
-            let mut best: Option<(Script, f32)> = None;
-            for (s, lines) in &readings {
-                let Some(l) = lines.get(j) else { continue };
-                let text: Vec<&str> = l.glyphs.iter().map(|g| g.text.as_str()).collect();
-                let own = mixed::writing_of(text.iter().copied()).is_some_and(|w| mixed::owners(w, &installed).contains(s));
-                if !own || l.confidence < 0.5 {
-                    continue;
+        let tally = |readings: &[(Script, Vec<rec::LineRead>)], lines: usize| -> Vec<(Script, usize)> {
+            let mut votes: Vec<(Script, usize)> = readings.iter().map(|(s, _)| (*s, 0)).collect();
+            for (j, crop) in sample.iter().enumerate().take(lines) {
+                let mut best: Option<(Script, f32)> = None;
+                for (s, lines) in readings {
+                    let Some(l) = lines.get(j) else { continue };
+                    let text: Vec<&str> = l.glyphs.iter().map(|g| g.text.as_str()).collect();
+                    let own = mixed::writing_of(text.iter().copied()).is_some_and(|w| mixed::owners(w, &installed).contains(s));
+                    if !own || l.confidence < 0.5 {
+                        continue;
+                    }
+                    let margin = if best.is_some_and(|b| b.0 == Script::Main) { 0.02 } else { 0.0 };
+                    if best.is_none_or(|b| l.confidence > b.1 + margin) {
+                        best = Some((*s, l.confidence));
+                    }
                 }
-                let margin = if best.is_some_and(|b| b.0 == Script::Main) { 0.02 } else { 0.0 };
-                if best.is_none_or(|b| l.confidence > b.1 + margin) {
-                    best = Some((*s, l.confidence));
+                if let Some((s, _)) = best
+                    && let Some(v) = votes.iter_mut().find(|v| v.0 == s)
+                {
+                    v.1 += widths.get(j).copied().unwrap_or(crop.width);
                 }
             }
-            if let Some((s, _)) = best
-                && let Some(v) = votes.iter_mut().find(|v| v.0 == s)
-            {
-                v.1 += widths.get(j).copied().unwrap_or(crop.width);
+            votes
+        };
+        let votes = if look_alikes {
+            // A page the main model reads surely: the Russian and Greek packs read the widest few
+            // sample lines, and the other Cyrillic pack only when the Russian one wins one.
+            let few: Vec<rec::Crop> = sample.iter().take(LOOK_ALIKE_SAMPLE).copied().collect();
+            for s in [Script::EastSlavic, Script::Greek].into_iter().filter(|s| installed.contains(s)) {
+                readings.push((s, self.recognizer(s)?.read(img, &few).map_err(OcrError::Recognize)?));
             }
-        }
+            let votes = tally(&readings, few.len());
+            if installed.contains(&Script::Cyrillic) && votes.iter().any(|v| v.0 == Script::EastSlavic && v.1 > 0) {
+                readings.push((Script::Cyrillic, self.recognizer(Script::Cyrillic)?.read(img, &few).map_err(OcrError::Recognize)?));
+                tally(&readings, few.len())
+            } else {
+                votes
+            }
+        } else {
+            for s in AUTO_ORDER.into_iter().filter(|s| installed.contains(s)) {
+                readings.push((s, self.recognizer(s)?.read(img, &sample).map_err(OcrError::Recognize)?));
+            }
+            tally(&readings, sample.len())
+        };
         // The first with the most votes: the main model on a tie.
         let script = votes.iter().fold((Script::Main, 0usize), |best, &(s, v)| if v > best.1 { (s, v) } else { best }).0;
         Ok((script, look_alikes && script == Script::Main))
