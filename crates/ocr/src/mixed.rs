@@ -130,7 +130,8 @@ pub(crate) const MARGIN: f32 = 0.15;
 /// The parts of a line (fractions along its cut) worth reading again with other models: all of
 /// it when the line as a whole is unsure; otherwise ink nothing was read in (`unread`, from
 /// [`crate::rec::unread_ink`]) and words in a script `model` doesn't own or mixing Latin, Greek
-/// and Cyrillic letters ([`look_alike_mix`]), and, when
+/// and Cyrillic letters ([`look_alike_mix`]) or the letters of another script with any
+/// ([`script_mix`]), and, when
 /// `eager` (the language is detected, not given), words read unsurely. A word's part reaches
 /// halfway to its neighbours on either side, so it holds the whole word and none of the next;
 /// parts that touch are joined.
@@ -166,7 +167,12 @@ pub(crate) fn suspects(
                     || (page.contains(&w) && look_alike_word(t, w, 2) && (odd_accent(t) || t.chars().filter(|c| c.is_alphabetic()).count() >= 4))
             })
     };
-    join(doubtful_words(line, unread, (0.0, 1.0), if eager { UNSURE } else { 0.0 }, |t, _| foreign(t) || look_alike_mix(t) || implausible(t)), true)
+    join(
+        doubtful_words(line, unread, (0.0, 1.0), if eager { UNSURE } else { 0.0 }, |t, _| {
+            foreign(t) || look_alike_mix(t) || script_mix(t) || implausible(t)
+        }),
+        true,
+    )
 }
 
 /// Lowercase and capital Latin letters (and digits) that print like letters of `to` (Cyrillic or
@@ -324,6 +330,17 @@ fn same_letters_but_accents(accented: &str, plain: &str) -> bool {
 /// Whether a word mixes Latin, Greek and Cyrillic letters ("'Ovoμα" for "Όνομα", "θ0ll" for
 /// "θ0∥"): letters of one script read as look-alikes of another's, worth reading again whoever
 /// read it.
+/// Whether a word has letters of two writing systems other than Latin, Greek, Cyrillic, Chinese,
+/// Japanese and Korean (which run together with Latin words in one word: "PDF文件") — or of one of
+/// those and a script of letters such as Tamil ("f-சி", "T60" read by a Tamil model over a word of
+/// another script).
+fn script_mix(text: &str) -> bool {
+    let mut ws: Vec<Writing> = text.chars().filter_map(writing).collect();
+    ws.dedup();
+    let other = |w: &Writing| !matches!(w, Writing::Latin | Writing::Greek | Writing::Cyrillic | Writing::Cjk | Writing::Hangul);
+    ws.iter().any(other) && ws.iter().any(|w| ws.first() != Some(w))
+}
+
 fn look_alike_mix(text: &str) -> bool {
     let ws: Vec<Writing> = text.chars().filter_map(writing).collect();
     ws.iter().all(|w| matches!(w, Writing::Latin | Writing::Greek | Writing::Cyrillic)) && ws.first().is_some_and(|f| ws.iter().any(|w| w != f))
@@ -611,7 +628,37 @@ pub(crate) fn merge_span(
         let number = text_of(&r.glyphs).chars().filter(char::is_ascii_digit).count() >= 2;
         r.writing.is_some() || !near(r) || (!under.is_empty() && number && under.iter().all(|f| junk(f)))
     };
-    let others: Vec<Reading> = others.iter().filter(|r| !doubtful(r) && fills(r)).cloned().collect();
+    // A single letter in a script read nowhere else on the page or around the part, run into a
+    // letter read next to it (less paper between them than between words) of a script that writes
+    // parts of a syllable apart: a part of that syllable which another model read as a letter of
+    // its own ("ด" for the left part of the Tamil "மொ").
+    let h = crate::rec::HEIGHT as f32;
+    let fragment = |r: &Reading| {
+        let Some(w) = r.writing else { return false };
+        let letters = r.glyphs.iter().filter(|g| g.text.chars().any(|c| writing(c).is_some())).count();
+        if page.contains(&w) || context.contains(&w) || letters != 1 || line.ink.is_empty() {
+            return false;
+        }
+        let reach = h / line.ink.len() as f32;
+        // Letters of scripts that write parts of a syllable apart from its consonant (the Tamil
+        // "ெ" left of it, the Devanagari "ि").
+        let parted =
+            |g: &Glyph| g.text.chars().any(|c| matches!(writing(c), Some(Writing::Devanagari | Writing::Tamil | Writing::Telugu | Writing::Thai)));
+        let centres: Vec<f32> = line.glyphs.iter().filter(|g| parted(g)).map(|g| (g.fu0 + g.fu1) / 2.0).collect();
+        let left = centres
+            .iter()
+            .copied()
+            .filter(|c| *c < r.letters.0 && r.letters.0 - c < reach)
+            .fold(None, |m: Option<f32>, c| Some(m.map_or(c, |m| m.max(c))));
+        let right = centres
+            .iter()
+            .copied()
+            .filter(|c| *c > r.letters.1 && c - r.letters.1 < reach)
+            .fold(None, |m: Option<f32>, c| Some(m.map_or(c, |m| m.min(c))));
+        let glued = |a: f32, b: f32| (crate::rec::paper_run(line, a, b) as f32) < crate::rec::WORD_GAP_MIN * h;
+        left.is_some_and(|c| glued(c, r.letters.0)) || right.is_some_and(|c| glued(r.letters.1, c))
+    };
+    let others: Vec<Reading> = others.iter().filter(|r| !doubtful(r) && fills(r) && !fragment(r)).cloned().collect();
     if others.is_empty() {
         return None;
     }
@@ -887,6 +934,11 @@ mod tests {
                 && !look_alike_mix("Όνομα")
                 && !look_alike_mix("12")
                 && !look_alike_mix("English日本語")
+                && script_mix("f-சி")
+                && script_mix("clربى")
+                && !script_mix("தமிழ்")
+                && !script_mix("PDF文件")
+                && !script_mix("12")
         );
         // Given the language, a word read unsurely in the model's own script is no suspect.
         let s = suspects(
@@ -1032,6 +1084,27 @@ mod tests {
         let t = text(&merged);
         assert!(t.contains("ةيبرعلا") && (t.contains("हिन्दी") || t.contains("ไทย")), "{t}");
         assert!(used.len() >= 2, "{used:?}");
+    }
+
+    #[test]
+    fn a_letter_of_a_script_found_nowhere_run_into_an_indic_syllable_is_a_part_of_it() {
+        let installed = [Script::Main, Script::Tamil, Script::Thai];
+        // "மாழி" read by the Tamil model at 0.27-0.38; the left part of "மொ" before it (0.235-0.245)
+        // was left unread, and the Thai model reads it as "ด".
+        let line = |ink: &[(usize, usize)]| {
+            let mut core = vec![0.0f32; 1000];
+            for &(a, b) in ink {
+                core[a..b].iter_mut().for_each(|d| *d = 1.0);
+            }
+            LineRead { ink: core.clone(), core, ..read(vec![g("ம", 0.27, 0.98), g("ா", 0.30, 0.98), g("ழ", 0.33, 0.98), g("ி", 0.36, 0.98)]) }
+        };
+        let cands = [cand(Script::Thai, &[("ด", 0.6, 0.97)])];
+        let page = [Writing::Tamil];
+        // Run into the syllable: no letter of its own.
+        assert!(merge_span(Script::Tamil, &line(&[(235, 450)]), (0.2, 0.265), &cands, &installed, &page).is_none());
+        // Set off by a gap between words, or where the page has Thai, it is a word.
+        assert!(merge_span(Script::Tamil, &line(&[(235, 245), (265, 450)]), (0.2, 0.265), &cands, &installed, &page).is_some());
+        assert!(merge_span(Script::Tamil, &line(&[(235, 450)]), (0.2, 0.265), &cands, &installed, &[Writing::Tamil, Writing::Thai]).is_some());
     }
 
     #[test]

@@ -436,9 +436,23 @@ impl LineRead {
         out
     }
 }
+/// The widest run of paper ([`LineRead::paper_columns`]) between `a` and `b` (fractions along the
+/// cut), in pixels of the cut.
+pub(crate) fn paper_run(line: &LineRead, a: f32, b: f32) -> usize {
+    let paper = line.paper_columns();
+    let w = paper.len() as f32;
+    let (x0, x1) = (((a.min(b) * w).max(0.0) as usize).min(paper.len()), ((a.max(b) * w).max(0.0) as usize).min(paper.len()));
+    let (mut best, mut run) = (0usize, 0usize);
+    for p in paper.get(x0..x1).unwrap_or(&[]) {
+        run = if *p { run + 1 } else { 0 };
+        best = best.max(run);
+    }
+    best
+}
+
 /// Paper between two characters is a gap between words when at least this wide (a fraction of the
 /// cut's height)…
-const WORD_GAP_MIN: f32 = 0.2;
+pub(crate) const WORD_GAP_MIN: f32 = 0.2;
 /// …and as wide as this share of the line's typical space (the median paper at the spaces the
 /// model read)…
 const WORD_GAP_SPACE: f32 = 0.7;
@@ -700,6 +714,69 @@ pub(crate) fn thai_digits(line: &mut LineRead) {
             g.text = digit.into();
         }
     }
+}
+
+/// Tamil digits and the letters (with their vowel signs) that print like them.
+const TAMIL_DIGITS: [(&str, &str); 9] =
+    [("க", "௧"), ("உ", "௨"), ("ங", "௩"), ("ச", "௪"), ("ரு", "௫"), ("சு", "௬"), ("எ", "௭"), ("அ", "௮"), ("கூ", "௯")];
+
+/// Tamil numbers read as the letters that print like their digits ("கஉஙசரு" for "௧௨௩௪௫": க for
+/// ௧, உ for ௨, ரு for ௫): a word made only of such letters is a number when it cannot be a word —
+/// it has a vowel letter (உ, எ, அ) after its first letter, which Tamil writes only at the start of
+/// a word — or when Tamil digits were read in it. Punctuation after it stays.
+pub(crate) fn tamil_digits(line: &mut LineRead) {
+    let tamil_digit = |c: char| ('௦'..='௯').contains(&c);
+    let vowel_sign = |c: char| ('\u{0BBE}'..='\u{0BCD}').contains(&c) || c == '\u{0BD7}';
+    if !line.glyphs.iter().any(|g| g.text.chars().any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c))) {
+        return;
+    }
+    let mut changes: Vec<(usize, Option<&str>)> = Vec::new();
+    for (a, b) in word_ranges(&line.glyphs) {
+        // The word's units: a glyph and the vowel signs after it, as glyph ranges.
+        let mut units: Vec<(usize, usize, String)> = Vec::new();
+        for i in a..b {
+            let Some(g) = line.glyphs.get(i) else { continue };
+            match units.last_mut() {
+                Some(u) if g.text.chars().all(vowel_sign) && !g.text.is_empty() => {
+                    u.1 = i + 1;
+                    u.2.push_str(&g.text);
+                }
+                _ => units.push((i, i + 1, g.text.clone())),
+            }
+        }
+        // Punctuation at the end ("௧௨௩௪௫.") is no part of the number.
+        while units.last().is_some_and(|u| u.2.chars().all(|c| c.is_ascii_punctuation())) {
+            units.pop();
+        }
+        let digit = |t: &str| TAMIL_DIGITS.iter().find(|(l, _)| *l == t).map(|(_, d)| *d);
+        if units.len() < 2 || !units.iter().all(|u| digit(&u.2).is_some() || u.2.chars().all(tamil_digit)) {
+            continue;
+        }
+        let late_vowel = units.iter().skip(1).any(|u| matches!(u.2.as_str(), "உ" | "எ" | "அ"));
+        let digits_read = units.iter().any(|u| u.2.chars().all(tamil_digit));
+        if !late_vowel && !digits_read {
+            continue;
+        }
+        for (s, e, t) in &units {
+            if let Some(d) = digit(t) {
+                changes.push((*s, Some(d)));
+                changes.extend((s + 1..*e).map(|k| (k, None)));
+            }
+        }
+    }
+    if changes.is_empty() {
+        return;
+    }
+    let old = std::mem::take(&mut line.glyphs);
+    for (i, mut g) in old.into_iter().enumerate() {
+        match changes.iter().find(|c| c.0 == i) {
+            Some((_, None)) => continue,
+            Some((_, Some(d))) => g.text = (*d).to_string(),
+            None => {}
+        }
+        line.glyphs.push(g);
+    }
+    line.confidence = confidence(&line.glyphs);
 }
 
 /// Check boxes in front of their labels ("☐ Family", "☐ Other:"): a square read on its own before
@@ -1169,7 +1246,16 @@ pub(crate) fn settle(primary: &LineRead, second: &LineRead) -> Settled {
         // As a word of its own: spaces either side.
         let edge = |fu: f32| Glyph { text: " ".into(), fu0: fu, fu1: fu, prob: 1.0 };
         add.push(edge(m.fu0 - 1e-4));
-        add.extend(second.glyphs.get(m.range.clone()).unwrap_or(&[]).iter().cloned());
+        let mut word: Vec<Glyph> = second.glyphs.get(m.range.clone()).unwrap_or(&[]).to_vec();
+        // A danda the script's model read at the end of the word, which the main model (whose list
+        // lacks it) read as a look-alike ("12345।" read "123451"), stays.
+        let danda = overlapping.iter().filter_map(|(p, _)| p.text.chars().last()).find(|c| matches!(c, '।' | '॥'));
+        if let (Some(d), Some(last)) = (danda, word.last_mut())
+            && matches!(last.text.as_str(), "1" | "l" | "I" | "|" | "!")
+        {
+            last.text = d.to_string();
+        }
+        add.extend(word);
         add.push(edge(m.fu1 + 1e-4));
     }
     let mut glyphs: Vec<Glyph> = primary.glyphs.iter().zip(&drop).filter(|(_, d)| !**d).map(|(g, _)| g.clone()).chain(add).collect();
@@ -1738,6 +1824,14 @@ mod tests {
         let digits = join_parts(&[((0.0, 40.0 / w), read(line(&[("2", 0.0, 0.99), ("1", 16.0, 0.99)], 40.0), Vec::new()))]);
         let Settled::Script(merged) = settle(&primary, &digits) else { panic!() };
         assert_eq!(text(&merged), "21");
+        // A danda at the end of a number keeps its place where the main model read it as a "1"
+        // ("12345।", not "123451"); a "1" the script's model read too stays a "1".
+        let number = |end: &str| read(line(&[("1", 0.0, 0.99), ("2", 16.0, 0.99), (end, 32.0, 0.92)], w), vec![0.0; 600]);
+        let main = join_parts(&[((0.0, 50.0 / w), read(line(&[("1", 0.0, 0.99), ("2", 16.0, 0.99), ("1", 32.0, 0.99)], 50.0), Vec::new()))]);
+        let Settled::Script(merged) = settle(&number("।"), &main) else { panic!() };
+        assert_eq!(text(&merged), "12।");
+        let Settled::Script(merged) = settle(&number("1"), &main) else { panic!() };
+        assert_eq!(text(&merged), "121");
 
         // An unsure reading of the main model's, or one in another script, changes nothing.
         let primary = read(line(&[("ب", 0.0, 0.99), ("ا", 40.0, 0.99)], w), vec![1.0; 600]);
@@ -1940,6 +2034,27 @@ mod tests {
         for (read, want) in [("๑๒ต๔๕", "๑๒๓๔๕"), ("ตัว ๑ต", "ตัว ๑ต"), ("ตต", "ตต")] {
             let mut l = line(read);
             thai_digits(&mut l);
+            assert_eq!(text(&l), want);
+        }
+    }
+
+    #[test]
+    fn tamil_letters_that_cannot_be_a_word_are_the_digits_that_print_like_them() {
+        let line = |t: &str| {
+            let glyphs: Vec<Glyph> = t.chars().map(|c| Glyph { text: c.into(), fu0: 0.0, fu1: 0.0, prob: 0.9 }).collect();
+            LineRead { confidence: 0.9, glyphs, ..Default::default() }
+        };
+        for (read, want) in [
+            // A vowel letter inside a word: a number (ரு is one digit, the full stop stays).
+            ("எண்கள் கஉஙசரு.", "எண்கள் ௧௨௩௪௫."),
+            // Next to Tamil digits.
+            ("௧௨ங", "௧௨௩"),
+            // Words that can be words, or with other letters, stay.
+            ("அக சக கடல் உஙகள்", "அக சக கடல் உஙகள்"),
+            ("க", "க"),
+        ] {
+            let mut l = line(read);
+            tamil_digits(&mut l);
             assert_eq!(text(&l), want);
         }
     }

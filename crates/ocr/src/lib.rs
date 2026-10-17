@@ -694,7 +694,8 @@ impl Ocr {
         // read the line again.
         let lists: Vec<Vec<(f32, f32)>> = reads.iter().map(rec::letter_list).collect();
         if options.mixed_scripts {
-            self.mix(img, &crops, &mut reads, &lists, script, &main, auto && !sure)?;
+            let eager = auto && !sure && matches!(script, Script::Main | Script::Greek | Script::Cyrillic | Script::EastSlavic);
+            self.mix(img, &crops, &mut reads, &lists, script, &main, eager)?;
         }
         // Spaces blur, compression or low resolution closed up, where the paper between the
         // words is still there.
@@ -704,6 +705,7 @@ impl Ocr {
             rec::join_vowel_signs(r);
             rec::check_boxes(r);
             rec::thai_digits(r);
+            rec::tamil_digits(r);
             rec::spaced_dashes(r);
         }
         let (mut rtl_lines, mut ltr_lines) = (0usize, 0usize);
@@ -1170,8 +1172,19 @@ fn snap_parts(lines: &[rec::LineRead], parts: Vec<Part>, model: Script, installe
         let span = match lines.get(i) {
             Some(l) => {
                 let (a, b) = rec::snap_to_gaps(l, span);
-                // Never over a word the page's model read surely in a script it owns (or digits).
-                let solid = mixed::sure_words(l, model, installed);
+                // Never over a word the page's model read surely in a script it owns (or digits),
+                // but digits run into the part (less paper between than between words) may be a
+                // piece of its word ("3" for the left of "औ" in "और").
+                let gap = rec::WORD_GAP_MIN * rec::HEIGHT as f32;
+                let digits = |g: &(f32, f32)| {
+                    let text: String = l.glyphs.iter().filter(|x| (g.0..=g.1).contains(&((x.fu0 + x.fu1) / 2.0))).map(|x| x.text.as_str()).collect();
+                    !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
+                };
+                let glued = |g: &(f32, f32)| {
+                    let (a, b) = if g.1 <= span.0 { (g.1, span.0) } else { (span.1, g.0) };
+                    digits(g) && (rec::paper_run(l, a, b) as f32) < gap
+                };
+                let solid: Vec<((f32, f32), (f32, f32))> = mixed::sure_words(l, model, installed).into_iter().filter(|(g, _)| !glued(g)).collect();
                 let lo = solid.iter().filter(|(g, _)| g.1 <= span.0).map(|(_, r)| r.1.min(span.0)).fold(a, f32::max);
                 let hi = solid.iter().filter(|(g, _)| g.0 >= span.1).map(|(_, r)| r.0.max(span.1)).fold(b, f32::min);
                 (lo.min(span.0), hi.max(span.1))
@@ -1782,6 +1795,22 @@ mod tests {
         sure.glyphs.iter_mut().filter(|x| x.text == "p" || x.text == "y").for_each(|x| x.prob = 0.99);
         let parts = snap_parts(std::slice::from_ref(&sure), vec![(0, (110.0 / w, 255.0 / w))], Script::Main, &installed);
         assert!(parts[0].1.0 * w > 93.0, "{parts:?}");
+
+        // A sure "3" run into the doubtful word right of it (no paper between: a piece of that
+        // word, "3" for the left of "औ") is cut out with it; one set off by a gap between words
+        // stays clear of the part.
+        let digit = |gap: usize| {
+            let mut core = vec![0.0f32; 480];
+            core[100..130].iter_mut().for_each(|d| *d = 1.0);
+            core[130 + gap..300].iter_mut().for_each(|d| *d = 1.0);
+            let glyphs = vec![g("3", 110.0, 0.99), space(129.0 + gap as f32 / 2.0), g("औ", 150.0 + gap as f32, 0.6), g("र", 250.0, 0.6)];
+            rec::LineRead { confidence: rec::confidence(&glyphs), glyphs, ink: core.clone(), core, ..Default::default() }
+        };
+        let installed = [Script::Tamil, Script::Devanagari];
+        let parts = snap_parts(&[digit(2)], vec![(0, (140.0 / w, 300.0 / w))], Script::Tamil, &installed);
+        assert!(parts[0].1.0 * w < 100.0, "{parts:?}");
+        let parts = snap_parts(&[digit(30)], vec![(0, (170.0 / w, 300.0 / w))], Script::Tamil, &installed);
+        assert!(parts[0].1.0 * w > 118.0, "{parts:?}");
     }
 
     #[test]
