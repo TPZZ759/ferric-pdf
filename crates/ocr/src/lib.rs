@@ -662,6 +662,7 @@ impl Ocr {
         // words is still there.
         for r in &mut reads {
             rec::split_at_gaps(r);
+            rec::add_full_stops(r);
         }
         let (mut rtl_lines, mut ltr_lines) = (0usize, 0usize);
         let lines: Vec<Line> = reads
@@ -1514,7 +1515,7 @@ mod tests {
         let space = |x: f32| rec::Glyph { text: " ".into(), fu0: x / w, fu1: x / w, prob: 1.0 };
         let glyphs =
             vec![g("и", 10.0, 0.99), space(40.0), g("p", 65.0, 0.6), g("y", 85.0, 0.6), space(280.0), g("o", 305.0, 0.99), g("k", 325.0, 0.99)];
-        let line = rec::LineRead { confidence: rec::confidence(&glyphs), glyphs, ink: core.clone(), core };
+        let line = rec::LineRead { confidence: rec::confidence(&glyphs), glyphs, ink: core.clone(), core, rows: Vec::new() };
         let installed = [Script::Main, Script::EastSlavic];
         // The unread ink after "py".
         let parts = snap_parts(std::slice::from_ref(&line), vec![(0, (110.0 / w, 255.0 / w))], Script::Main, &installed);

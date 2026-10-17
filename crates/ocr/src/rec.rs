@@ -178,9 +178,9 @@ pub(crate) fn ctc_decode(probs: &[f32], steps: usize, classes: usize, dict: &[St
 }
 
 /// Characters a right-to-left line keeps in reading order among themselves when it is turned
-/// around: Latin letters, digits and the punctuation that goes with numbers.
+/// around: Latin letters, digits and the punctuation that goes with numbers ("1,250.75").
 fn keeps_order(c: char) -> bool {
-    c.is_ascii_alphanumeric() || " :*./%+-".contains(c)
+    c.is_ascii_alphanumeric() || " :*./%+-,".contains(c)
 }
 
 /// A right-to-left word read left to right on the page, in reading order: runs of
@@ -364,6 +364,9 @@ pub(crate) struct LineRead {
     /// The same over the middle of the cut's height only, where the gaps between words are
     /// clear of the lines above and below (empty when not measured).
     pub core: Vec<f32>,
+    /// The topmost and bottommost rows of the cut ([`HEIGHT`] high) where each column has ink
+    /// (`(u8::MAX, 0)` for none; empty when not measured).
+    pub rows: Vec<(u8, u8)>,
 }
 
 /// Darkness across a cut, column by column: how far below the paper each column's darkest pixel
@@ -488,6 +491,92 @@ pub(crate) fn split_at_gaps(line: &mut LineRead) {
         line.glyphs.push(g);
         if let Some(&(_, mid)) = after.iter().find(|p| p.0 == i) {
             line.glyphs.push(Glyph { text: " ".into(), fu0: mid, fu1: mid, prob: 1.0 });
+        }
+    }
+}
+
+/// A full stop is at most this wide (a fraction of the cut's height)…
+const STOP_WIDE: f32 = 0.2;
+/// …and this tall, with its bottom this close to the line's baseline…
+const STOP_TALL: f32 = 0.25;
+const STOP_BASELINE: f32 = 0.1;
+/// …and this close to the word it ends.
+const STOP_NEAR: f32 = 0.8;
+
+/// Put back the full stops a model left unread: a small dot of ink on the line's baseline, clear of
+/// every character read and close to a word (Arabic models give a full stop too little
+/// probability to read it: "بالعالم." read "بالعالم"). Only after Arabic and Hebrew words: the
+/// other models read full stops, and on a speckled page a speck by a word would pass for one.
+pub(crate) fn add_full_stops(line: &mut LineRead) {
+    let width = line.rows.len();
+    if width == 0 || !line.glyphs.iter().any(|g| !g.is_space()) {
+        return;
+    }
+    let (h, w) = (HEIGHT as f32, width as f32);
+    let inked = |r: &(u8, u8)| r.0 != u8::MAX;
+    let mut bottoms: Vec<u8> = line.rows.iter().filter(|r| inked(r)).map(|r| r.1).collect();
+    if bottoms.is_empty() {
+        return;
+    }
+    bottoms.sort_unstable();
+    // Most columns of ink end on the baseline.
+    let base = f32::from(bottoms.get(bottoms.len() / 2).copied().unwrap_or(0));
+    // Blobs: runs of columns with ink, apart by at least two columns of paper.
+    let mut blobs: Vec<(usize, usize, u8, u8)> = Vec::new();
+    let mut x = 0;
+    while x < width {
+        if !line.rows.get(x).is_some_and(inked) {
+            x += 1;
+            continue;
+        }
+        let (start, mut end, mut top, mut bottom) = (x, x, u8::MAX, 0u8);
+        let mut gap = 0;
+        while x < width && gap < 2 {
+            match line.rows.get(x) {
+                Some(r) if inked(r) => {
+                    (end, top, bottom, gap) = (x, top.min(r.0), bottom.max(r.1), 0);
+                }
+                _ => gap += 1,
+            }
+            x += 1;
+        }
+        blobs.push((start, end + 1, top, bottom));
+    }
+    let shown: Vec<(usize, f32)> = line.glyphs.iter().enumerate().filter(|(_, g)| !g.is_space()).map(|(i, g)| (i, g.centre() * w)).collect();
+    let mut stops: Vec<(usize, bool, f32)> = Vec::new();
+    for (x0, x1, top, bottom) in blobs {
+        let (bw, bh) = ((x1 - x0) as f32, f32::from(bottom.saturating_sub(top)) + 1.0);
+        let centre = (x0 + x1) as f32 / 2.0;
+        if bw > STOP_WIDE * h || bh > STOP_TALL * h || (f32::from(bottom) - base).abs() > STOP_BASELINE * h {
+            continue;
+        }
+        // Read already (a glyph is read within a quarter of a line height of where it is).
+        if shown.iter().any(|(_, c)| (c - centre).abs() < 0.25 * h + bw / 2.0) {
+            continue;
+        }
+        let Some(&(j, c)) = shown.iter().min_by(|a, b| (a.1 - centre).abs().total_cmp(&(b.1 - centre).abs())) else { continue };
+        if (c - centre).abs() > STOP_NEAR * h {
+            continue;
+        }
+        let Some(word) = line.glyphs.get(j) else { continue };
+        let ends_sentence =
+            word.text.chars().all(|ch| matches!(crate::mixed::writing(ch), Some(crate::mixed::Writing::Arabic | crate::mixed::Writing::Hebrew)));
+        if ends_sentence {
+            stops.push((j, centre > c, centre / w));
+        }
+    }
+    if stops.is_empty() {
+        return;
+    }
+    let old = std::mem::take(&mut line.glyphs);
+    for (i, g) in old.into_iter().enumerate() {
+        let stop = |fu: f32| Glyph { text: ".".into(), fu0: fu, fu1: fu, prob: 0.9 };
+        for &(_, _, fu) in stops.iter().filter(|s| s.0 == i && !s.1) {
+            line.glyphs.push(stop(fu));
+        }
+        line.glyphs.push(g);
+        for &(_, _, fu) in stops.iter().filter(|s| s.0 == i && s.1) {
+            line.glyphs.push(stop(fu));
         }
     }
 }
@@ -643,7 +732,7 @@ pub(crate) fn join_parts(parts: &[Part]) -> LineRead {
         glyphs.extend(read.glyphs.iter().map(|g| Glyph { text: g.text.clone(), fu0: a + g.fu0 * k, fu1: a + g.fu1 * k, prob: g.prob }));
         glyphs.push(edge(*b));
     }
-    LineRead { confidence: confidence(&glyphs), glyphs, ink: Vec::new(), core: Vec::new() }
+    LineRead { confidence: confidence(&glyphs), glyphs, ink: Vec::new(), core: Vec::new(), rows: Vec::new() }
 }
 
 /// Characters a script's model and the main model both read, in which a second opinion is
@@ -771,7 +860,7 @@ pub(crate) fn settle(primary: &LineRead, second: &LineRead) -> Settled {
     let mut glyphs: Vec<Glyph> = primary.glyphs.iter().zip(&drop).filter(|(_, d)| !**d).map(|(g, _)| g.clone()).chain(add).collect();
     glyphs.sort_by(|a, b| a.fu0.total_cmp(&b.fu0));
     let confidence = confidence(&glyphs);
-    Settled::Script(LineRead { glyphs, confidence, ink: primary.ink.clone(), core: primary.core.clone() })
+    Settled::Script(LineRead { glyphs, confidence, ink: primary.ink.clone(), core: primary.core.clone(), rows: primary.rows.clone() })
 }
 
 /// Lines read with less mean confidence than [`MIN_CONFIDENCE`] are dropped (noise, pictures,
@@ -786,6 +875,10 @@ pub(crate) struct Recognizer {
     /// Reads single words, in logical order ([`Recognizer::word_by_word`]).
     words: bool,
 }
+
+/// What [`Recognizer::read_cuts`] measures of a cut's ink: [`LineRead::ink`], [`LineRead::core`]
+/// and [`LineRead::rows`].
+type Profiles = (Vec<f32>, Vec<f32>, Vec<(u8, u8)>);
 
 /// A gap in a line wider than this (pixels of the cut, which is [`HEIGHT`] high) separates words.
 const WORD_GAP: usize = 10;
@@ -843,7 +936,8 @@ impl Recognizer {
         }
         let cuts: Vec<Crop> = words.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
         let reads = self.read_cuts(img, &cuts)?;
-        let mut out: Vec<LineRead> = lines.into_iter().map(|l| LineRead { glyphs: Vec::new(), confidence: 0.0, ink: l.ink, core: l.core }).collect();
+        let mut out: Vec<LineRead> =
+            lines.into_iter().map(|l| LineRead { glyphs: Vec::new(), confidence: 0.0, ink: l.ink, core: l.core, rows: l.rows }).collect();
         for ((i, (a, b)), read) in words.into_iter().zip(reads) {
             let shown: Vec<&Glyph> = read.glyphs.iter().filter(|g| !g.is_space()).collect();
             if shown.is_empty() {
@@ -881,10 +975,12 @@ impl Recognizer {
             // Padding is 0 after normalisation (mid grey), as the model was trained.
             let mut data = vec![0f32; n * 3 * plane];
             // Per line: how dark each column is (for the unread-ink test).
-            let mut inks: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(n);
+            let mut inks: Vec<Profiles> = Vec::with_capacity(n);
             for (b, crop) in chunk.iter().filter_map(|&i| crops.get(i)).enumerate() {
                 let mut cols = vec![255f32; crop.width];
                 let mut core = vec![255f32; crop.width];
+                // Each pixel's luma, column by column, for where the ink is in each column.
+                let mut lumas = vec![255u8; crop.width * HEIGHT];
                 let mut hist = [0u32; 256];
                 for y in 0..HEIGHT {
                     let fv = (y as f32 + 0.5) / HEIGHT as f32;
@@ -894,6 +990,9 @@ impl Recognizer {
                         let luma = 0.299 * r + 0.587 * g + 0.114 * bl;
                         if let Some(c) = cols.get_mut(x) {
                             *c = c.min(luma);
+                        }
+                        if let Some(l) = lumas.get_mut(x * HEIGHT + y) {
+                            *l = luma.clamp(0.0, 255.0) as u8;
                         }
                         if (CORE_FROM..CORE_TO).contains(&y)
                             && let Some(c) = core.get_mut(x)
@@ -921,7 +1020,24 @@ impl Recognizer {
                     })
                     .unwrap_or(255) as f32;
                 let darkest = cols.iter().copied().fold(paper, f32::min);
-                inks.push((column_ink(&cols, paper, darkest), column_ink(&core, paper, darkest)));
+                // Ink: darker than halfway from the paper to the line's darkest.
+                let dark = ((paper + darkest) / 2.0) as u8;
+                let rows: Vec<(u8, u8)> = if paper - darkest < 40.0 {
+                    vec![(u8::MAX, 0); crop.width]
+                } else {
+                    lumas
+                        .chunks(HEIGHT)
+                        .map(|col| {
+                            let top = col.iter().position(|&l| l < dark);
+                            let bottom = col.iter().rposition(|&l| l < dark);
+                            match (top, bottom) {
+                                (Some(t), Some(b)) => (t as u8, b as u8),
+                                _ => (u8::MAX, 0),
+                            }
+                        })
+                        .collect()
+                };
+                inks.push((column_ink(&cols, paper, darkest), column_ink(&core, paper, darkest), rows));
             }
             let input = NdTensor::try_from_data([n, 3, HEIGHT, padded], data).map_err(|e| format!("{e:?}"))?;
             let output = self.model.run_one(input.view().into(), None).map_err(|e| e.to_string())?;
@@ -935,9 +1051,9 @@ impl Recognizer {
                 let Some(crop) = crops.get(i) else { continue };
                 let Some(probs) = all.get(b * steps * classes..(b + 1) * steps * classes) else { continue };
                 let glyphs = glyphs(&ctc_decode(probs, steps, classes, &self.dict), crop.width, steps, padded);
-                let (ink, core) = inks.get(b).cloned().unwrap_or_default();
+                let (ink, core, rows) = inks.get(b).cloned().unwrap_or_default();
                 if let Some(slot) = out.get_mut(i) {
-                    *slot = LineRead { confidence: confidence(&glyphs), glyphs, ink, core };
+                    *slot = LineRead { confidence: confidence(&glyphs), glyphs, ink, core, rows };
                 }
             }
         }
@@ -999,6 +1115,8 @@ mod tests {
         assert_eq!(visual_to_logical("%8"), "8%");
         assert_eq!(visual_to_logical("10:30"), "10:30");
         assert_eq!(visual_to_logical("3.8.2"), "3.8.2");
+        assert_eq!(visual_to_logical("1,250.75"), "1,250.75");
+        assert_eq!(visual_to_logical(",12"), "12,");
         assert_eq!(visual_to_logical(visual_to_logical(".45").as_str()), ".45");
         assert_eq!(visual_to_logical("..."), "...");
     }
@@ -1046,7 +1164,7 @@ mod tests {
     }
 
     fn read(glyphs: Vec<Glyph>, ink: Vec<f32>) -> LineRead {
-        LineRead { confidence: confidence(&glyphs), glyphs, ink, core: Vec::new() }
+        LineRead { confidence: confidence(&glyphs), glyphs, ink, core: Vec::new(), rows: Vec::new() }
     }
 
     fn text(l: &LineRead) -> String {
@@ -1160,7 +1278,7 @@ mod tests {
                 Glyph { text: t.into(), fu0: x as f32 / w as f32, fu1: (x + 12) as f32 / w as f32, prob: 0.95 }
             })
             .collect();
-        LineRead { confidence: confidence(&glyphs), glyphs, ink: core.clone(), core }
+        LineRead { confidence: confidence(&glyphs), glyphs, ink: core.clone(), core, rows: Vec::new() }
     }
 
     #[test]
@@ -1208,6 +1326,47 @@ mod tests {
         // Nothing measured: nothing changes.
         let mut empty = LineRead::default();
         split_at_gaps(&mut empty);
+        assert_eq!(empty, LineRead::default());
+    }
+
+    /// Ink rows for a cut `w` wide: letters (rows 10-36, the baseline at 36) over `letters`, and a
+    /// dot (rows 33-36) over `dot`.
+    fn rows_with(w: usize, letters: &[(usize, usize)], dot: (usize, usize), dot_rows: (u8, u8)) -> Vec<(u8, u8)> {
+        let mut rows = vec![(u8::MAX, 0u8); w];
+        for &(a, b) in letters {
+            rows[a..b].iter_mut().for_each(|r| *r = (10, 36));
+        }
+        rows[dot.0..dot.1].iter_mut().for_each(|r| *r = dot_rows);
+        rows
+    }
+
+    #[test]
+    fn full_stops_an_arabic_model_left_unread_come_back() {
+        let w = 400usize;
+        let g = |t: &str, x: usize| Glyph { text: t.into(), fu0: x as f32 / w as f32, fu1: (x + 8) as f32 / w as f32, prob: 0.95 };
+        let space = |x: usize| Glyph { text: " ".into(), fu0: x as f32 / w as f32, fu1: x as f32 / w as f32, prob: 1.0 };
+        // Visual order, right to left: "مب" (180-260, read first), then a dot at 165-170 to its left,
+        // a space, and "اب" (60-140).
+        let glyphs = vec![g("ب", 70), g("ا", 110), space(150), g("ب", 190), g("م", 230)];
+        let line = |rows: Vec<(u8, u8)>| LineRead { confidence: 0.95, glyphs: glyphs.clone(), ink: Vec::new(), core: Vec::new(), rows };
+        let mut l = line(rows_with(w, &[(60, 140), (180, 260)], (165, 170), (32, 36)));
+        add_full_stops(&mut l);
+        assert_eq!(text(&l), "با .بم");
+        let crop = Crop::new(&upright(200.0, 24.0, 400.0, 48.0));
+        assert_eq!(words(&l.glyphs, &crop, true).iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["مب.", "اب"]);
+        // A mark above the baseline (a hyphen), a tall one, or one far from any word is no full stop.
+        for (dot, rows) in [((165, 170), (20u8, 24u8)), ((165, 170), (10, 36)), ((330, 335), (32, 36))] {
+            let mut l = line(rows_with(w, &[(60, 140), (180, 260)], dot, rows));
+            add_full_stops(&mut l);
+            assert_eq!(text(&l), "با بم", "{dot:?} {rows:?}");
+        }
+        // Latin words keep what their model read.
+        let mut latin =
+            LineRead { glyphs: vec![g("a", 190), g("b", 230)], rows: rows_with(w, &[(180, 260)], (165, 170), (32, 36)), ..LineRead::default() };
+        add_full_stops(&mut latin);
+        assert_eq!(text(&latin), "ab");
+        let mut empty = LineRead::default();
+        add_full_stops(&mut empty);
         assert_eq!(empty, LineRead::default());
     }
 
