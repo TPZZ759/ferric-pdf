@@ -384,8 +384,46 @@ fn column_ink(cols: &[f32], paper: f32, darkest: f32) -> Vec<f32> {
 const CORE_FROM: usize = HEIGHT / 10;
 const CORE_TO: usize = HEIGHT - HEIGHT / 10;
 
-/// A column of [`LineRead::core`] this light is paper.
+/// A column of [`LineRead::core`] this light is paper…
 const PAPER: f32 = 0.2;
+/// …and so is one up to this light that has no pixel darker than halfway to the line's darkest
+/// ink ([`LineRead::rows`]): grey noise, blurred speckles, JPEG ringing and the soft edges of
+/// strokes in the paper between words (a letter's stroke reaches the line's darkest).
+const LIGHT_PAPER: f32 = 0.45;
+
+/// Light columns ([`LIGHT_PAPER`]) this many in a row (a fraction of the cut's height) are a faint
+/// mark of their own (a thin dash, a hairline), not noise.
+const FAINT_MARK: f32 = 0.12;
+
+impl LineRead {
+    /// Which columns of the cut are paper: light in [`LineRead::core`] ([`PAPER`]), or only a
+    /// little darker without any dark pixel ([`LIGHT_PAPER`]) and not part of a run of such
+    /// columns as wide as a faint mark ([`FAINT_MARK`]).
+    fn paper_columns(&self) -> Vec<bool> {
+        let n = self.core.len();
+        let strict: Vec<bool> = self.core.iter().map(|d| *d < PAPER).collect();
+        let light = |x: usize| self.core.get(x).is_some_and(|d| *d < LIGHT_PAPER) && self.rows.get(x).is_some_and(|r| r.0 > r.1);
+        let faint = (FAINT_MARK * HEIGHT as f32).ceil() as usize;
+        let mut out = strict.clone();
+        let mut x = 0;
+        while x < n {
+            if strict.get(x).copied().unwrap_or(true) || !light(x) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < n && !strict.get(x).copied().unwrap_or(true) && light(x) {
+                x += 1;
+            }
+            if x - start < faint {
+                for p in out.iter_mut().take(x).skip(start) {
+                    *p = true;
+                }
+            }
+        }
+        out
+    }
+}
 /// Paper between two characters is a gap between words when at least this wide (a fraction of the
 /// cut's height)…
 const WORD_GAP_MIN: f32 = 0.2;
@@ -416,11 +454,12 @@ pub(crate) fn split_at_gaps(line: &mut LineRead) {
     let min_gap = WORD_GAP_MIN * HEIGHT as f32;
     let w = width as f32;
     // The widest run of paper between two points (fractions of the cut): its length and middle.
+    let paper = line.paper_columns();
     let blank_run = |a: f32, b: f32| -> (usize, f32) {
         let (x0, x1) = (((a * w).max(0.0) as usize).min(width), ((b * w).max(0.0) as usize).min(width));
         let (mut best, mut mid, mut run) = (0usize, 0.0f32, 0usize);
         for x in x0..x1 {
-            if line.core.get(x).is_some_and(|d| *d < PAPER) {
+            if paper.get(x).copied().unwrap_or(false) {
                 run += 1;
                 if run > best {
                     best = run;
@@ -483,6 +522,16 @@ pub(crate) fn split_at_gaps(line: &mut LineRead) {
         None => (NO_SPACE_GAP * HEIGHT as f32, 0.0),
     };
     let after: Vec<(usize, f32)> = pairs.into_iter().filter(|p| p.1 >= space_min && p.1 >= letters_k * letter).map(|p| (p.0, p.2)).collect();
+    // A dash is set off on both sides or on neither ("2013 – 2017", "73–101", "M-004217", "H−1"):
+    // a gap on one side only is the dash's own side bearing. A side is open where the model read
+    // a space or a space goes in.
+    let dash = |i: usize| line.glyphs.get(i).is_some_and(|g| matches!(g.text.as_str(), "-" | "‐" | "‑" | "–" | "—" | "−"));
+    let space = |i: usize| line.glyphs.get(i).is_some_and(Glyph::is_space);
+    let goes_in = |i: usize| after.iter().any(|p| p.0 == i);
+    let left_open = |d: usize| d.checked_sub(1).is_some_and(|p| space(p) || goes_in(p));
+    let right_open = |d: usize| space(d + 1) || goes_in(d);
+    let after: Vec<(usize, f32)> =
+        after.iter().copied().filter(|&(i, _)| !(dash(i + 1) && !right_open(i + 1)) && !(dash(i) && !left_open(i))).collect();
     if after.is_empty() {
         return;
     }
@@ -1514,6 +1563,53 @@ mod tests {
         let mut empty = LineRead::default();
         split_at_gaps(&mut empty);
         assert_eq!(empty, LineRead::default());
+    }
+
+    #[test]
+    fn grey_noise_between_words_is_paper_but_a_faint_dash_is_not() {
+        // "We study": the 17 px of paper between "We" and "study" are speckled with light grey
+        // (JPEG ringing, blurred noise: no pixel darker than halfway), which used to hide the gap.
+        let mut chars: Vec<(&str, usize)> = vec![("W", 0), ("e", 14)];
+        let x = 14 + 12 + 17;
+        chars.extend(["s", "t", "u", "d", "y"].into_iter().enumerate().map(|(i, t)| (t, x + i * 14)));
+        let x = x + 5 * 14 - 2 + 16;
+        chars.push((" ", x - 8));
+        chars.extend([("t", x), ("h", x + 14), ("e", x + 28)]);
+        let mut line = inked(&chars);
+        line.rows = line.core.iter().map(|d| if *d > 0.5 { (10, 36) } else { (u8::MAX, 0) }).collect();
+        for g in [27, 30, 31, 36, 40] {
+            if let Some(d) = line.core.get_mut(g) {
+                *d = 0.35;
+            }
+        }
+        let mut noisy = line.clone();
+        split_at_gaps(&mut noisy);
+        assert_eq!(text(&noisy), "We study the");
+        // Before, any column darker than PAPER broke the gap.
+        let mut strict = line.clone();
+        strict.rows.clear();
+        split_at_gaps(&mut strict);
+        assert_eq!(text(&strict), "Westudy the");
+        // A faint dash (light columns in a row, wider than noise) is a mark of its own: "73–101"
+        // stays together, with the dash's side bearings no gap.
+        let mut range = inked(&[("7", 0), ("3", 14), ("–", 33), ("1", 52), ("0", 66), ("1", 80), (" ", 100), ("x", 110)]);
+        range.rows = range.core.iter().map(|d| if *d > 0.5 { (10, 36) } else { (u8::MAX, 0) }).collect();
+        for x in 29..48 {
+            if let (Some(d), Some(r)) = (range.core.get_mut(x), range.rows.get_mut(x)) {
+                *d = 0.35;
+                *r = (u8::MAX, 0);
+            }
+        }
+        split_at_gaps(&mut range);
+        assert_eq!(text(&range), "73–101 x");
+        // A dash with a gap on one side only stays with both neighbours ("M-004217" in a fixed-pitch
+        // face); one with gaps on both sides is set off on both ("2013 – 2017").
+        let mut code = inked(&[("M", 0), ("-", 14), ("0", 40), ("0", 54), (" ", 75), ("x", 85)]);
+        split_at_gaps(&mut code);
+        assert_eq!(text(&code), "M-00 x");
+        let mut years = inked(&[("a", 0), ("b", 14), ("c", 28), ("–", 58), ("d", 88), ("e", 102), ("f", 116), (" ", 136), ("x", 146)]);
+        split_at_gaps(&mut years);
+        assert_eq!(text(&years), "abc – def x");
     }
 
     /// Ink rows for a cut `w` wide: letters (rows 10-36, the baseline at 36) over `letters`, and a
