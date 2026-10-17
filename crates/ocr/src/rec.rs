@@ -673,6 +673,26 @@ fn word_ranges(glyphs: &[Glyph]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Thai digits read as the letters that print like them, between Thai digits ("๑๒ต๔๕" for
+/// "๑๒๓๔๕": ต for ๓): a Thai number has no letters in it.
+pub(crate) fn thai_digits(line: &mut LineRead) {
+    let thai_digit = |g: Option<&Glyph>| g.is_some_and(|g| g.text.chars().count() == 1 && g.text.chars().all(|c| ('๐'..='๙').contains(&c)));
+    for i in 1..line.glyphs.len().saturating_sub(1) {
+        let digit = match line.glyphs.get(i).map(|g| g.text.as_str()) {
+            Some("ต") => "๓",
+            Some("ด") => "๙",
+            Some("อ") => "๐",
+            _ => continue,
+        };
+        if thai_digit(line.glyphs.get(i - 1))
+            && thai_digit(line.glyphs.get(i + 1))
+            && let Some(g) = line.glyphs.get_mut(i)
+        {
+            g.text = digit.into();
+        }
+    }
+}
+
 /// Check boxes in front of their labels ("☐ Family", "☐ Other:"): a square read on its own before
 /// a word is a ballot box (U+2610), not the white square of mathematics (U+25A1, "lemma. □"); and a
 /// lone final-form Hebrew letter on a line with no other Hebrew ("ם Newspaper": the Hebrew pack
@@ -1847,6 +1867,19 @@ mod tests {
         ] {
             let mut l = line(read);
             spaced_dashes(&mut l);
+            assert_eq!(text(&l), want);
+        }
+    }
+
+    #[test]
+    fn thai_letters_between_thai_digits_are_digits() {
+        let line = |t: &str| {
+            let glyphs: Vec<Glyph> = t.chars().map(|c| Glyph { text: c.into(), fu0: 0.0, fu1: 0.0, prob: 0.9 }).collect();
+            LineRead { confidence: 0.9, glyphs, ..Default::default() }
+        };
+        for (read, want) in [("๑๒ต๔๕", "๑๒๓๔๕"), ("ตัว ๑ต", "ตัว ๑ต"), ("ตต", "ตต")] {
+            let mut l = line(read);
+            thai_digits(&mut l);
             assert_eq!(text(&l), want);
         }
     }
