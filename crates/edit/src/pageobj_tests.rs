@@ -426,3 +426,21 @@ q 0 0 300 300 re W n 0 0 1 rg 100 100 50 50 re f EMC Q";
     assert_eq!(colours(&doc)[1], looks[0]);
     assert_eq!(colours(&doc)[0], looks[1]);
 }
+
+/// pdf.js issue 3263: a glyph with no advance makes a text block with no width, and listing the
+/// page's objects refused the whole page ("an object has invalid geometry"). Such an object gets a
+/// sliver of width and stays selectable and movable.
+#[test]
+fn objects_without_extent_do_not_hide_the_page() {
+    let mut doc = page_with("BT /F1 12 Tf 72 700 Td (B) Tj ET q 2 w 300 100 m 500 100 l S Q");
+    let font = pdfcraft_cos::ObjRef::new(4, 0);
+    let mut d = doc.get(font).as_dict().unwrap().clone();
+    d.set(b"FirstChar".to_vec(), pdfcraft_cos::Object::Int(66));
+    d.set(b"LastChar".to_vec(), pdfcraft_cos::Object::Int(66));
+    d.set(b"Widths".to_vec(), pdfcraft_cos::Object::Array(vec![pdfcraft_cos::Object::Int(0)]));
+    doc.set(font, pdfcraft_cos::Object::Dict(d));
+    let objects = editable_objects(&doc, 0).unwrap();
+    let text = objects.iter().find(|o| o.target.kind == ObjectKind::Text).expect("the zero-width text is listed");
+    assert!(text.rect[2] > text.rect[0] && text.rect[3] > text.rect[1], "{:?}", text.rect);
+    move_objects(&mut doc, 0, &[text.target], [5.0, 5.0]).unwrap();
+}
