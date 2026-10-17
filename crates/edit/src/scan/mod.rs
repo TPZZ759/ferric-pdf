@@ -27,7 +27,9 @@
 //! lies on an image drawn by the page: PdfCraft's own text layer (`/OCR` marked content, fonts
 //! `/PCHelv` and `/PCOcr…`) and the layers other OCR tools write alike.
 
+mod cache;
 mod family;
+mod fit;
 mod ink;
 mod layer;
 mod look;
@@ -185,6 +187,9 @@ struct Scan {
     inverse: Matrix,
     /// The looks earlier vector edits stored on the page ([`stored`]).
     looks: Vec<stored::StoredLook>,
+    /// The page, and which picture this is ([`cache`]).
+    page: usize,
+    key: cache::Key,
 }
 
 impl Scan {
@@ -198,9 +203,19 @@ impl Scan {
             .ok_or_else(|| EditError::Invalid("this text is not over an image the page shows".into()))?;
         let obj = doc.get(image.object);
         let Object::Stream(s) = &*obj else { return Err(EditError::Invalid("the scan image is not a stream".into())) };
-        let raster = Raster::load(doc, s)?;
+        // Decoded once per picture: an edit after an undo, or the next edit of the same page,
+        // finds it decoded.
+        let key = cache::Key::of(image.object, s);
+        let raster = match cache::image(&key) {
+            Some(r) => Raster::clone(&r),
+            None => {
+                let r = Raster::load(doc, s)?;
+                cache::keep_image(key, std::sync::Arc::new(r.clone()));
+                r
+            }
+        };
         let inverse = Matrix(image.matrix).invert().ok_or_else(|| EditError::Invalid("the scan image has no area".into()))?;
-        Ok(Scan { dict: s.dict.clone(), image, raster, inverse, looks: stored::on_page(doc, page) })
+        Ok(Scan { dict: s.dict.clone(), image, raster, inverse, looks: stored::on_page(doc, page), page, key })
     }
 
     /// User space → image pixels (x right, y down).
@@ -411,18 +426,47 @@ fn weight_of(ratio: f64) -> Weight {
 }
 
 /// The size in pixels of a measured line in a face: from the baseline to the top of its ink,
-/// over the tallest letter's height; kept within reason of its box.
+/// over the tallest letter's height; kept within reason of its box. When the recognised text has
+/// tall letters (capitals, ascenders) as well as small ones and the ink shows one height only
+/// (its top is about its x-height: a misread, Cyrillic read as Latin say), its x-height over the
+/// face's instead.
 fn size_px(ml: &Measured, metrics: &Metrics) -> f64 {
     let top = metrics.top(&ml.text);
     let ink = ml.m.top_t - ml.m.base_t;
+    let xh = ml.m.x_t - ml.m.base_t;
     let by_box = ml.frame.height / 0.93;
-    let size = if top > 0.2 && ink > 0.0 { ink / top } else { by_box * 0.9 };
+    let mut size = if top > 0.2 && ink > 0.0 { ink / top } else { by_box * 0.9 };
+    // Small letters in the text too (else the band read as the x-height is the capitals').
+    let small = |face_xh: f64| ml.text.chars().filter(|c| c.is_alphabetic()).any(|c| (0.8 * face_xh..=1.05 * face_xh).contains(&metrics.glyph(c).0));
+    if let Some(face_xh) = metrics.face.as_ref().map(family::x_height)
+        && top > TALL_TEXT * face_xh
+        && xh > 0.0
+        && ink < TALL_TEXT * xh
+        && small(face_xh)
+        // and the band no taller than an x-height of the recognised box's size (the capitals of
+        // a line of digits and capitals are a dense band too).
+        && xh / face_xh <= BOX_XH * by_box
+    {
+        size = size.max(xh / face_xh);
+    }
     size.clamp(by_box * 0.35, by_box * 1.4)
 }
+
+/// Letters taller than this many x-heights are tall ([`size_px`]).
+const TALL_TEXT: f64 = 1.15;
+/// The most a size read from the x-height may be over the recognised box's ([`size_px`]).
+const BOX_XH: f64 = 1.1;
 
 /// User-space units per pixel along `dir` (a unit vector in pixels) at `at`.
 fn scale_along(scan: &Scan, at: [f64; 2], dir: [f64; 2]) -> f64 {
     len(sub(scan.to_user([at[0] + dir[0], at[1] + dir[1]]), scan.to_user(at)))
+}
+
+/// The em of style `st` in image pixels along line `ml` (a scan's pixels needn't be square: a
+/// fax is 200 × 100 dpi, and `st.px` is measured across the line).
+fn em_along(scan: &Scan, ml: &Measured, st: &Style) -> f64 {
+    let k = scale_along(scan, ml.frame.o, ml.frame.ax);
+    if k > 1e-9 && st.pt.is_finite() && st.pt > 0.0 { st.pt / k } else { st.px }
 }
 
 /// The scan's resolution along a measured line (pixels per inch).
@@ -496,22 +540,31 @@ const WEIGHT_LINES: usize = 8;
 /// every line alike, and most lines are regular. `None` with fewer than three lines.
 fn page_weight(scan: &Scan, lines: &[TextLine], ml: &Measured, name: &str, italic: bool) -> Option<f64> {
     let face = styled_face(name, false, italic)?;
-    let others: Vec<&TextLine> = lines
-        .iter()
-        .filter(|l| l.scanned && inside(&scan.image.rect, centre(l.rect)) && l.rect != ml.line.rect && l.text.chars().count() >= 8)
-        .collect();
-    let every = others.len().div_ceil(WEIGHT_LINES).max(1);
-    let mut ratios: Vec<f64> = others
-        .iter()
-        .step_by(every)
-        .take(WEIGHT_LINES)
-        .filter_map(|l| {
-            let m = measure_line(scan, &visual(l)).ok()?;
-            let reg = family::face_stroke(&face, &m.text)?;
-            let q = m.m.stroke / (m.m.x_t - m.m.base_t);
-            (q.is_finite() && q > 0.0 && reg > 0.0).then(|| q / reg)
-        })
-        .collect();
+    // The page's lines are weighed once per picture and face; the edited line is left out of the
+    // median.
+    let weights = match cache::weights(&scan.key, scan.page, &face.family, italic) {
+        Some(w) => w,
+        None => {
+            let others: Vec<&TextLine> =
+                lines.iter().filter(|l| l.scanned && inside(&scan.image.rect, centre(l.rect)) && l.text.chars().count() >= 8).collect();
+            let every = others.len().div_ceil(WEIGHT_LINES + 1).max(1);
+            let w: Vec<([f64; 4], f64)> = others
+                .iter()
+                .step_by(every)
+                .take(WEIGHT_LINES + 1)
+                .filter_map(|l| {
+                    let m = measure_line(scan, &visual(l)).ok()?;
+                    let reg = family::face_stroke(&face, &m.text)?;
+                    let q = m.m.stroke / (m.m.x_t - m.m.base_t);
+                    (q.is_finite() && q > 0.0 && reg > 0.0).then(|| (l.rect, q / reg))
+                })
+                .collect();
+            let w = std::sync::Arc::new(w);
+            cache::keep_weights(scan.key, scan.page, &face.family, italic, w.clone());
+            w
+        }
+    };
+    let mut ratios: Vec<f64> = weights.iter().filter(|(r, _)| *r != ml.line.rect).map(|(_, q)| *q).take(WEIGHT_LINES).collect();
     if ratios.len() < 3 {
         return None;
     }
@@ -718,16 +771,77 @@ pub(crate) enum Target {
     Line(usize),
     /// A paragraph: its lines, rewrapped.
     Paragraph(Vec<usize>),
+    /// Words replaced in place, each by one word (two words swapped, across runs of a row too):
+    /// the rows of a paragraph that change, each its words in order ([`fit::RowWord`]), and the
+    /// paragraph's box (user space), which the new words keep within when they can.
+    Words {
+        rows: Vec<Vec<fit::RowWord>>,
+        bound: [f64; 4],
+    },
+}
+
+/// A change to scanned paragraph `b` (to read `new`) that replaces words one for one, as a
+/// [`Target::Words`]: the same number of words, the changed ones repainted where they stand
+/// (consecutive ones as one run), the rest of the paragraph left as it is in the scan. `None`
+/// when the word counts differ or the paragraph's words can't be told apart in its lines
+/// (right-to-left text, a word hyphenated across rows).
+pub(crate) fn word_changes(lines: &[TextLine], b: &crate::text::TextBlock, new: &str) -> Option<Target> {
+    if b.rtl || b.vertical {
+        return None;
+    }
+    let mut rows: Vec<Vec<fit::RowWord>> = Vec::new();
+    let mut old: Vec<String> = Vec::new();
+    for row in &b.rows {
+        let mut r = Vec::new();
+        for &li in row {
+            let l = lines.get(li)?;
+            if !l.scanned || l.rtl {
+                return None;
+            }
+            let vl = visual(l);
+            for g in crate::text::word_groups(&vl) {
+                let text: String = vl.words.get(g.clone())?.iter().map(|w| w.text.trim()).collect();
+                if !text.is_empty() {
+                    old.push(text);
+                    r.push(fit::RowWord { line: li, words: g, new: None });
+                }
+            }
+        }
+        rows.push(r);
+    }
+    let new: Vec<&str> = new.split_whitespace().collect();
+    if new.len() != old.len() || !old.iter().map(String::as_str).eq(b.text.split_whitespace()) {
+        return None;
+    }
+    for (k, w) in rows.iter_mut().flatten().enumerate() {
+        let (o, n) = (old.get(k)?, new.get(k)?);
+        if o != n {
+            w.new = Some((*n).to_string());
+        }
+    }
+    rows.retain(|r| r.iter().any(|w| w.new.is_some()));
+    (!rows.is_empty()).then_some(Target::Words { rows, bound: b.rect })
 }
 
 /// One run of new text: where its baseline starts (user space), its direction and up vectors,
-/// and its horizontal scaling.
+/// its horizontal scaling, and its size over the style's (below 1 only when it can't fit the room
+/// it has otherwise, [`fit::fit`]).
+#[derive(Clone)]
 struct Run {
     text: String,
     origin: [f64; 2],
     u: [f64; 2],
     v: [f64; 2],
     scale: f64,
+    shrink: f64,
+    /// The size its recognised words are written at (the style's when `None`).
+    em: Option<f64>,
+}
+
+/// The size an edited line's recognised words are written at: the line's own, so it stays one
+/// paragraph with the lines around it (the letters drawn may be measured another size).
+fn layer_size(ml: &Measured, st: &Style) -> f64 {
+    if ml.line.size.is_finite() && ml.line.size > 0.0 { ml.line.size } else { st.pt }
 }
 
 /// The text direction (user space) of a measured line at `s`: along its fitted baseline, and up.
@@ -800,11 +914,48 @@ pub fn edit_scanned(
 /// the right).
 fn visual(line: &TextLine) -> TextLine {
     let mut l = line.clone();
+    if !l.rtl {
+        l.words = l.words.iter().flat_map(|w| split_shown(w, &l.base_font)).collect();
+    }
     let Some(first) = l.words.first() else { return l };
     let along = sub(first.quad[1], first.quad[0]);
     let key = |w: &ShownWord| dot(add(w.quad[0], w.quad[1]), along);
     l.words.sort_by(|a, b| key(a).total_cmp(&key(b)));
     l
+}
+
+/// Most words one drawn word is split into ([`split_shown`]).
+const MAX_PIECES: usize = 512;
+
+/// A drawn word that holds several words (an OCR layer that writes a whole line with one `Tj`)
+/// as one piece per word: its box divided by the widths of its text in its font (standard
+/// metrics, Helvetica's for a font without them), each piece one word, all of them standing for
+/// the same operator (its position and advance, so the layer is rewritten as before). The ink
+/// found under each piece ([`look::measure`]) puts the boundaries right where the widths don't.
+fn split_shown(w: &ShownWord, font: &str) -> Vec<ShownWord> {
+    let text = w.text.as_str();
+    let pieces: Vec<(usize, &str)> = text.split_whitespace().map(|p| (p.as_ptr() as usize - text.as_ptr() as usize, p)).collect();
+    if pieces.len() < 2 || pieces.len() > MAX_PIECES {
+        return vec![w.clone()];
+    }
+    let width = |s: &str| pdfcraft_fonts::pdf::standard_text_width(font, s, 1.0);
+    let total = width(text);
+    if !(total.is_finite() && total > 0.0) {
+        return vec![w.clone()];
+    }
+    let [bl, br, tl] = w.quad;
+    let along = sub(br, bl);
+    let up = sub(tl, bl);
+    pieces
+        .into_iter()
+        .map(|(at, p)| {
+            let a = text.get(..at).map_or(0.0, width) / total;
+            let b = a + width(p) / total;
+            let start = add(bl, mul(along, a));
+            let end = add(bl, mul(along, b));
+            ShownWord { text: p.to_string(), quad: [start, end, add(start, up)], ..w.clone() }
+        })
+        .collect()
 }
 
 /// The drawn words (in page order, see [`visual`]) that make up word `word` of a scanned line, counting
@@ -826,9 +977,37 @@ pub(crate) fn edit(
     text: &str,
     style: &BlockStyle,
 ) -> Result<LineEdit, EditError> {
+    let text = text.replace(['\r', '\n', '\t'], " ");
+    let words_text: Vec<&str> = text.split_whitespace().collect();
+    let joined = words_text.join(" ");
+    // A word of a left-to-right line is a row of one line with one word changed.
+    let target = match target {
+        Target::Word { line, words } if lines.get(line).is_some_and(|l| !l.rtl) => {
+            let l = lines.get(line).ok_or_else(|| EditError::Invalid("there is no such line".into()))?;
+            let groups = crate::text::word_groups(&visual(l));
+            let mut row: Vec<fit::RowWord> =
+                groups.into_iter().map(|g| fit::RowWord { line, new: (g == words).then(|| joined.clone()), words: g }).collect();
+            if !row.iter().any(|w| w.new.is_some()) {
+                row = vec![fit::RowWord { line, words, new: Some(joined.clone()) }];
+            }
+            Target::Words { rows: vec![row], bound: l.rect }
+        }
+        t => t,
+    };
     let members: Vec<usize> = match &target {
         Target::Word { line, .. } | Target::Line(line) => vec![*line],
         Target::Paragraph(l) => l.clone(),
+        // The line of the first changed word first (its look is the new words'), then the rows'
+        // other lines (where their words are, for the room the new ones have).
+        Target::Words { rows, .. } => {
+            let mut m: Vec<usize> = Vec::new();
+            for w in rows.iter().flatten().filter(|w| w.new.is_some()).chain(rows.iter().flatten()) {
+                if !m.contains(&w.line) {
+                    m.push(w.line);
+                }
+            }
+            m
+        }
     };
     let first = members.first().and_then(|i| lines.get(*i)).ok_or_else(|| EditError::Invalid("there is no such line".into()))?;
     if let Some(l) = members.iter().filter_map(|i| lines.get(*i)).find(|l| !l.scanned) {
@@ -838,7 +1017,7 @@ pub(crate) fn edit(
     let measured: Vec<Measured> = members.iter().filter_map(|i| lines.get(*i)).map(|l| measure_line(&scan, &visual(l))).collect::<Result<_, _>>()?;
     let ml0 = measured.first().ok_or_else(|| EditError::Invalid("there is no such line".into()))?;
     let mut st = resolve_style(&scan, ml0, style, Some(lines));
-    if measured.len() > 1 {
+    if measured.len() > 1 && matches!(target, Target::Paragraph(_)) {
         // A paragraph's size is its lines' median; it is bold when most of its lines are.
         let styles: Vec<Style> = measured.iter().skip(1).map(|m| resolve_style(&scan, m, style, None)).collect();
         let mut pts: Vec<f64> = std::iter::once(st.pt).chain(styles.iter().map(|s| s.pt)).collect();
@@ -868,9 +1047,6 @@ pub(crate) fn edit(
     if let Some(c) = style.color {
         st.ink = c.map(|v| v.clamp(0.0, 1.0));
     }
-    let text = text.replace(['\r', '\n', '\t'], " ");
-    let words_text: Vec<&str> = text.split_whitespace().collect();
-    let joined = words_text.join(" ");
     // What gets erased (per measured line: the indexes of its words) and what gets drawn.
     let mut erase_words: Vec<Vec<usize>> = measured.iter().map(|_| Vec::new()).collect();
     let mut runs: Vec<Run> = Vec::new();
@@ -878,7 +1054,6 @@ pub(crate) fn edit(
     let mut layer_lines: Vec<Vec<Slot>> = Vec::new();
     // The face, chosen for everything that will be drawn (known once the text is laid out; the
     // candidates are the new text and, for a word that doesn't fit, the rest of its line).
-    let rest_of_line = |ml: &Measured, from: usize| ml.line.words.iter().skip(from).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
     let pick = |all: &str| {
         let face = crate::fallback::face_for(&styled(st.face, st.bold, st.italic), None, st.bold, st.italic, all);
         Metrics::new(face, st.family, st.bold)
@@ -886,7 +1061,7 @@ pub(crate) fn edit(
     let no_direction = || EditError::Invalid("the line has no direction".into());
     let rtl = ml0.line.rtl;
     let metrics = match &target {
-        Target::Word { words, .. } if rtl => {
+        Target::Word { words, .. } => {
             // Right to left: the new word ends where the old one did, drawn in display order;
             // when it doesn't fit, the words after it (to its left) move along.
             let ml = ml0;
@@ -921,75 +1096,46 @@ pub(crate) fn edit(
                 *e = (from..words.end).collect();
             }
             let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
-            runs.push(Run { text: shown, origin: o, u, v, scale });
+            runs.push(Run { text: shown, origin: o, u, v, scale, shrink: 1.0, em: Some(layer_size(ml, &st)) });
             let groups = crate::text::word_groups(&ml.line);
             let before: Vec<_> = groups.iter().filter(|g| g.end <= from).cloned().collect();
             let after: Vec<_> = groups.iter().filter(|g| g.start >= words.end).cloned().collect();
-            let mut line = kept_words(&scan, ml, &before, st.pt);
+            let mut line = kept_words(&scan, ml, &before, layer_size(ml, &st));
             line.push(Slot::Run(0));
-            line.extend(kept_words(&scan, ml, &after, st.pt));
+            line.extend(kept_words(&scan, ml, &after, layer_size(ml, &st)));
             layer_lines.push(line);
             metrics
         }
-        Target::Word { words, .. } => {
-            let ml = ml0;
-            let none = || EditError::Invalid("the line has no such word".into());
-            let wi = ml.m.words.get(words.start).ok_or_else(none)?;
-            let last = ml.m.words.get(words.end.saturating_sub(1)).ok_or_else(none)?;
-            let all = format!("{joined} {}", rest_of_line(ml, words.end));
-            let metrics = pick(&all);
-            let start = wi.ink_s.map_or(wi.box_s.0, |s| s.0) - metrics.lsb(&joined) * st.px;
-            let width = metrics.advance(&joined) * st.px;
-            let next = ml.m.words.get(words.end).map(|n| n.ink_s.map_or(n.box_s.0, |s| s.0));
-            let old_end = last.ink_s.map_or(last.box_s.1, |s| s.1);
-            let mut scale = 1.0;
-            let mut upto = words.end;
-            let mut text = joined.clone();
-            if let Some(next) = next {
-                let gap = (next - old_end).clamp(0.15 * st.px, 0.35 * st.px);
-                let room = next - gap - start;
-                if width > room {
-                    if width * 0.85 <= room {
-                        scale = room / width.max(1e-6);
-                    } else {
-                        // It doesn't fit: the rest of the line moves along with it.
-                        upto = ml.line.words.len();
-                        text = all.trim().to_string();
-                    }
-                }
-            }
-            if let Some(e) = erase_words.first_mut() {
-                *e = (words.start..upto).collect();
-            }
-            let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
-            runs.push(Run { text, origin: o, u, v, scale });
-            // The line's other words stay where they are.
-            let groups = crate::text::word_groups(&ml.line);
-            let before: Vec<_> = groups.iter().filter(|g| g.end <= words.start).cloned().collect();
-            let after: Vec<_> = groups.iter().filter(|g| g.start >= upto).cloned().collect();
-            let mut line = kept_words(&scan, ml, &before, st.pt);
-            line.push(Slot::Run(0));
-            line.extend(kept_words(&scan, ml, &after, st.pt));
-            layer_lines.push(line);
-            metrics
+        Target::Words { rows, bound } => {
+            let laid = fit::lay_words(&scan, &measured, &members, rows, *bound, &st, &pick)?;
+            erase_words = laid.erase;
+            runs = laid.runs;
+            layer_lines = laid.layer;
+            laid.metrics
         }
         Target::Line(_) => {
             let ml = ml0;
             let metrics = pick(&joined);
             let shown = if rtl { crate::bidi::display(&joined) } else { joined.clone() };
             let w0 = ml.m.words.first();
-            let start = if rtl {
+            let end = ml.m.words.last().map_or(ml.frame.len, |w| w.ink_s.map_or(w.box_s.1, |s| s.1));
+            let px = em_along(&scan, ml, &st);
+            let width = metrics.advance(&shown) * px;
+            let (start, scale, shrink) = if rtl {
                 // Right to left: the line keeps its right end.
-                let end = ml.m.words.last().map_or(ml.frame.len, |w| w.ink_s.map_or(w.box_s.1, |s| s.1));
-                end - metrics.advance(&shown) * st.px
+                (end - width, 1.0, 1.0)
             } else {
-                w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * st.px
+                // Left to right: from its first letter, fitted into the room up to the next ink
+                // on its row (within its own length when it can be, see [`fit`]).
+                let start = w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * px;
+                let (scale, shrink) = fit::room_fit(&scan, ml, (start, end, None, end), width, px, true).unwrap_or((1.0, 1.0));
+                (start, scale, shrink)
             };
             if let Some(e) = erase_words.first_mut() {
                 *e = (0..ml.line.words.len()).collect();
             }
             let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
-            runs.push(Run { text: shown, origin: o, u, v, scale: 1.0 });
+            runs.push(Run { text: shown, origin: o, u, v, scale, shrink, em: Some(layer_size(ml, &st)) });
             layer_lines.push(vec![Slot::Run(0)]);
             metrics
         }
@@ -1037,7 +1183,7 @@ pub(crate) fn edit(
                 let down = j as f64 * pitch;
                 let o = [origin[0] + u[0] * shift - v[0] * down, origin[1] + u[1] * shift - v[1] * down];
                 layer_lines.push(vec![Slot::Run(runs.len())]);
-                runs.push(Run { text: shown(line), origin: o, u, v, scale: 1.0 });
+                runs.push(Run { text: shown(line), origin: o, u, v, scale: 1.0, shrink: 1.0, em: None });
             }
             metrics
         }
@@ -1049,7 +1195,19 @@ pub(crate) fn edit(
         ScanInk::Auto if degraded(&scan, ml0) => Drawn::Raster,
         ScanInk::Auto => Drawn::Vector,
     };
+    // Lines of the rows that lose no word keep their recognised text as it is.
+    let (measured, erase_words, layer_lines) = if matches!(target, Target::Words { .. }) {
+        let keep: Vec<bool> = erase_words.iter().map(|e| !e.is_empty()).collect();
+        (only(measured, &keep), only(erase_words, &keep), only(layer_lines, &keep))
+    } else {
+        (measured, erase_words, layer_lines)
+    };
     finish(doc, page, &mut scan, &measured, &erase_words, &runs, &layer_lines, &st, &metrics, style, ink)
+}
+
+/// The items of `v` whose `keep` is set.
+fn only<T>(v: Vec<T>, keep: &[bool]) -> Vec<T> {
+    v.into_iter().zip(keep).filter(|(_, k)| **k).map(|(x, _)| x).collect()
 }
 
 /// How the new letters end up on the page.
@@ -1087,12 +1245,14 @@ fn run_glyphs(run: &Run, metrics: &Metrics) -> Vec<RunGlyph> {
 
 /// The em of run `run` in user space: 1000-unit glyph space → user space at pen position 0.
 fn run_matrix(run: &Run, pt: f64) -> Matrix {
+    let pt = pt * run.shrink;
     let (x, y) = (mul(run.u, pt * run.scale / 1000.0), mul(run.v, pt / 1000.0));
     Matrix([x[0], x[1], y[0], y[1], run.origin[0], run.origin[1]])
 }
 
 /// The words of a run (split at spaces) as recognised words over the letters drawn.
 fn run_words(run: &Run, glyphs: &[RunGlyph], pt: f64) -> Vec<LayerWord> {
+    let pt = pt * run.shrink;
     let k = pt * run.scale;
     let mut out = Vec::new();
     let mut word: Option<(String, f64, f64)> = None;
@@ -1122,6 +1282,21 @@ fn fmt(v: f64) -> String {
     }
 }
 
+/// `words` (indexes) as runs of consecutive ones, in order (a range is never empty).
+fn consecutive(words: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut sorted = words.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for w in sorted {
+        match out.last_mut() {
+            Some(r) if r.end == w => r.end = w + 1,
+            _ => out.push(w..w + 1),
+        }
+    }
+    out
+}
+
 /// Erase the words, draw the new letters, write the image back and write the edited lines'
 /// recognised text again.
 #[allow(clippy::too_many_arguments)]
@@ -1139,7 +1314,7 @@ fn finish(
     drawn: Drawn,
 ) -> Result<LineEdit, EditError> {
     let offset = style.offset.filter(|o| o.iter().all(|v| v.is_finite())).unwrap_or([0.0; 2]);
-    let runs: Vec<Run> = runs.iter().map(|r| Run { text: r.text.clone(), origin: add(r.origin, offset), u: r.u, v: r.v, scale: r.scale }).collect();
+    let runs: Vec<Run> = runs.iter().map(|r| Run { origin: add(r.origin, offset), ..r.clone() }).collect();
     let glyphs: Vec<Vec<RunGlyph>> = runs.iter().map(|r| run_glyphs(r, metrics)).collect();
     if drawn != Drawn::Text
         && let Some(g) = glyphs.iter().flatten().find(|g| g.outline.is_none())
@@ -1150,8 +1325,8 @@ fn finish(
     // 1. Erase: one region per run of consecutive words, between the neighbours left standing.
     let mut rng = Rng::new(0x5ca7_ed17 ^ page as u64);
     let mut regions: Vec<[f64; 4]> = Vec::new();
-    for (ml, words) in measured.iter().zip(erase_words) {
-        let Some((&lo, &hi)) = words.first().zip(words.last()) else { continue };
+    for (ml, words) in measured.iter().zip(erase_words).flat_map(|(ml, w)| consecutive(w).into_iter().map(move |r| (ml, r))) {
+        let (lo, hi) = (words.start, words.end.saturating_sub(1));
         let ink = |i: usize| ml.m.words.get(i).map(|w| w.ink_s.unwrap_or(w.box_s));
         let (Some(a), Some(b)) = (ink(lo), ink(hi)) else { continue };
         // Up to the neighbours' ink (their pieces aren't the word's; `erase` keeps them), or half
@@ -1207,10 +1382,26 @@ fn finish(
         }
     }
     // 3. The image, written back as a new object under the same resource name.
-    let image = doc.add(Object::Stream(scan.raster.encode(&scan.dict)?));
+    let encoded = scan.raster.encode(&scan.dict)?;
+    let lossless = encoded.dict.get(b"Filter").and_then(Object::as_name) == Some(&b"FlateDecode"[..]);
+    let image = doc.add(Object::Stream(encoded));
+    // A losslessly written picture decodes to these very samples: the next edit starts from them.
+    if lossless && let Object::Stream(s) = &*doc.get(image) {
+        cache::keep_image(cache::Key::of(image, s), std::sync::Arc::new(scan.raster.clone()));
+    }
     // 4. The edited lines' recognised text, written again; letters an earlier vector edit drew
     // over erased words go.
-    let run_layer: Vec<Vec<LayerWord>> = runs.iter().zip(&glyphs).map(|(r, g)| run_words(r, g, st.pt)).collect();
+    let run_layer: Vec<Vec<LayerWord>> = runs
+        .iter()
+        .zip(&glyphs)
+        .map(|(r, g)| {
+            let mut words = run_words(r, g, st.pt);
+            if let Some(em) = r.em {
+                words.iter_mut().for_each(|w| w.up = mul(r.v, em));
+            }
+            words
+        })
+        .collect();
     let new_lines: Vec<Vec<LayerWord>> = layer_lines
         .iter()
         .map(|slots| {
@@ -1291,7 +1482,7 @@ fn finish(
                     let look = stored::StoredLook {
                         bbox: bx,
                         base: [w.origin[0], w.origin[1], end[0], end[1]],
-                        size: st.pt,
+                        size: st.pt * run.shrink,
                         x_height: keep * (ml0.m.x_t - ml0.m.base_t),
                         top: keep * (ml0.m.top_t - ml0.m.base_t),
                         bottom: keep * (ml0.m.base_t - ml0.m.bottom_t),
@@ -1306,7 +1497,7 @@ fn finish(
                     };
                     content.extend_from_slice(format!("/{} {} BDC\n", layer::INK_TAG, look.props()).as_bytes());
                     // The glyphs of this word: those whose pen lies inside it.
-                    let k = st.pt * run.scale;
+                    let k = st.pt * run.shrink * run.scale;
                     let (wa, wb) = (dot(sub(w.origin, run.origin), run.u) / k, dot(sub(add(w.origin, w.across), run.origin), run.u) / k);
                     for g in gs.iter().filter(|g| g.pen >= wa - 1e-9 && g.pen < wb - 1e-9) {
                         let Some(o) = g.outline.as_ref().filter(|o| !o.ops.is_empty()) else { continue };
@@ -1343,7 +1534,7 @@ fn finish(
                     continue;
                 }
                 let bytes = encode(&run.text).ok_or_else(|| EditError::Invalid(format!("\"{}\" can't be drawn in {base}", run.text)))?;
-                let s = st.pt;
+                let s = st.pt * run.shrink;
                 let m = [run.u[0] * s, run.u[1] * s, run.v[0] * s, run.v[1] * s, run.origin[0], run.origin[1]];
                 if !m.iter().all(|v| v.is_finite()) {
                     return Err(EditError::Invalid("the new text's position is not a number".into()));

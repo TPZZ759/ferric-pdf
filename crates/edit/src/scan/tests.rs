@@ -698,7 +698,8 @@ fn ccitt_and_jbig2_scans_are_edited_and_written_back_lossless() {
         let doc = reopen(&doc);
         let (after, dict) = image_pixels(&doc);
         assert_eq!(dict.name(b"Filter"), Some(&b"FlateDecode"[..]), "{filter}");
-        assert!(dict.get(b"DecodeParms").and_then(Object::as_dict).is_some_and(|p| p.int(b"Predictor") == Some(15)));
+        // One bit a pixel: no predictor (it gains nothing on packed samples, and slows drawing).
+        assert!(dict.get(b"DecodeParms").is_none(), "{filter}");
         let (_, outside) = diff(&bits, &after.data, 600, [30, 20, 275, 82]);
         assert_eq!(outside, 0, "{filter}");
         assert!((40..70).all(|y| (44..256).all(|x| after.data[y * 600 + x] == 1)), "{filter}");
@@ -1304,4 +1305,258 @@ fn a_line_redrawn_as_outlines_is_edited_again_with_its_stored_look() {
     assert!(r.data.iter().filter(|v| **v < 100).count() > 500, "the new letters are in the scan");
     let look = scan_look(&doc3, 0, 0).unwrap();
     assert!((look.size - before.size).abs() < 0.1 * before.size, "{} vs {}", look.size, before.size);
+}
+
+/// The page image object a document shows, and its stream.
+fn image_stream(doc: &Document) -> (pdfcraft_cos::ObjRef, pdfcraft_cos::Stream) {
+    let img = crate::images::page_images(doc, 0).unwrap().into_iter().find(|i| !i.is_form).unwrap();
+    let r = img.object.unwrap();
+    let Object::Stream(s) = &*doc.get(r) else { panic!("not a stream") };
+    (r, s.clone())
+}
+
+#[test]
+fn a_page_image_is_decoded_once_and_the_edited_one_is_kept_decoded() {
+    let (doc0, _) = flate_scan(3);
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    // The same edit twice from the same page (an undo between): the second starts from the
+    // decoded picture kept by the first and gives the same result.
+    let mut a = doc0.clone();
+    crate::replace_word(&mut a, 0, 0, 1, "earth").unwrap();
+    let mut b = doc0.clone();
+    crate::replace_word(&mut b, 0, 0, 1, "earth").unwrap();
+    assert_eq!(image_pixels(&a).0.data, image_pixels(&b).0.data);
+    // The edited picture is kept as its samples, and they are what it decodes to, saved and
+    // reopened too (`/Length` aside, the stream is the same).
+    let (r, s) = image_stream(&a);
+    let kept = cache::image(&cache::Key::of(r, &s)).expect("kept");
+    assert_eq!(kept.data, image_pixels(&a).0.data);
+    let reopened = reopen(&a);
+    let (r2, s2) = image_stream(&reopened);
+    assert_eq!(cache::Key::of(r2, &s2), cache::Key::of(r, &s));
+    // A picture whose dictionary differs is another picture.
+    let mut other = s.clone();
+    other.dict.set(b"Decode".to_vec(), Object::Array(vec![Object::Int(1), Object::Int(0)]));
+    assert_ne!(cache::Key::of(r, &other), cache::Key::of(r, &s));
+    // A second edit of the edited page starts from the kept samples and leaves "Hello" alone.
+    let before = image_pixels(&a).0.data;
+    crate::replace_word(&mut a, 0, 1, 0, "Third").unwrap();
+    let (_, outside) = diff(&before, &image_pixels(&a).0.data, 600, [30, 90, 165, 152]);
+    assert_eq!(outside, 0);
+}
+
+/// [`flate_scan`]'s picture under another text layer (`layer` words, in image pixels).
+fn flate_scan_with(layer: &[Word]) -> (Document, Vec<u8>) {
+    let px = draw(600, 200, &two_lines(), 0);
+    let doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &ocr_layer(layer, 0.5, 100.0),
+        &[],
+    );
+    (doc, px)
+}
+
+/// Whether the picture has ink (darker than half way to the paper) in the pixel box `b`.
+fn has_ink(px: &[u8], w: usize, b: [usize; 4]) -> bool {
+    (b[1]..=b[3]).any(|y| (b[0]..=b[2]).any(|x| px.get(y * w + x).is_some_and(|v| *v < 128)))
+}
+
+#[test]
+fn a_line_drawn_by_one_operator_is_edited_word_by_word() {
+    // An OCR layer that writes each line with one `Tj`: its words are found in the picture, and
+    // a word of it is repainted alone.
+    let (mut doc, before) = flate_scan_with(&[
+        Word { text: "Hello world", px: [40.0, 34.0, 260.0, 76.0] },
+        Word { text: "Second line", px: [40.0, 104.0, 230.0, 146.0] },
+    ]);
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    let line = &crate::text_lines(&doc, 0).unwrap()[0];
+    assert_eq!(line.words.len(), 1);
+    assert_eq!(word_range(line, 1), Some(1..2));
+    crate::replace_word(&mut doc, 0, 0, 1, "earth").unwrap();
+    let (after, _) = image_pixels(&doc);
+    let (inside, outside) = diff(&before, &after.data, 600, [148, 20, 275, 82]);
+    assert!(inside > 100);
+    assert_eq!(outside, 0, "\"Hello\" keeps its pixels");
+    assert!(!has_ink(&after.data, 600, [150, 30, 270, 76]), "all of \"world\" is erased");
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned)).collect();
+    assert!(texts.contains(&("Hello", true)) && texts.contains(&("earth", false)) && texts.contains(&("Second line", true)), "{texts:?}");
+    // The same through the paragraph: one word changed is that word repainted.
+    let (mut doc, before) = flate_scan_with(&[
+        Word { text: "Hello world", px: [40.0, 34.0, 260.0, 76.0] },
+        Word { text: "Second line", px: [40.0, 104.0, 230.0, 146.0] },
+    ]);
+    crate::replace_block(&mut doc, 0, 0, "Hello earth Second line").unwrap();
+    let (_, outside) = diff(&before, &image_pixels(&doc).0.data, 600, [148, 20, 275, 82]);
+    assert_eq!(outside, 0);
+}
+
+#[test]
+fn a_text_layer_off_its_letters_is_lined_up_with_them() {
+    // Every recognised box 24 pixels (12 pt) right of its letters: the word repainted is the
+    // letters' word, wholly, and its neighbour is left alone.
+    let shifted = |w: &Word| Word { text: w.text, px: [w.px[0] + 24.0, w.px[1], w.px[2] + 24.0, w.px[3]] };
+    let (mut doc, before) = flate_scan_with(&two_lines().iter().map(shifted).collect::<Vec<_>>());
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    crate::replace_word(&mut doc, 0, 0, 1, "earth").unwrap();
+    let (after, _) = image_pixels(&doc);
+    let (_, outside) = diff(&before, &after.data, 600, [148, 20, 275, 82]);
+    assert_eq!(outside, 0, "\"Hello\" keeps its pixels");
+    assert!(!has_ink(&after.data, 600, [150, 30, 270, 76]), "all of \"world\" is erased");
+    // The line's layer is written again over the letters: "Hello" now starts where its ink does
+    // (its first stem at 52 px = 26 pt), not where the old box did (32 pt).
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let hello = lines.iter().find(|l| l.text == "Hello").unwrap();
+    assert!((hello.rect[0] - 26.0).abs() < 1.5, "{:?}", hello.rect);
+    // Boxes that sit on their letters stay where they are.
+    let boxes = [(10.0, 30.0), (40.0, 60.0)];
+    let inked: Vec<bool> = (0..80).map(|c| (12..28).contains(&c) || (41..59).contains(&c)).collect();
+    assert_eq!(look::align_boxes(&boxes, &inked, &|c| c as f64 + 0.5, 1.0, 20.0), boxes.to_vec());
+    // Shifted ones are moved back.
+    let off = [(18.0, 38.0), (48.0, 68.0)];
+    let fixed = look::align_boxes(&off, &inked, &|c| c as f64 + 0.5, 1.0, 20.0);
+    assert!(fixed.iter().zip(&boxes).all(|(a, b)| (a.0 - b.0).abs() < 2.5 && (a.1 - b.1).abs() < 2.5), "{fixed:?}");
+}
+
+#[test]
+fn a_redrawn_line_never_runs_into_the_ink_after_it() {
+    // A rule on the row (ink with no recognised word) 40 px after the line: the line retyped
+    // longer is condensed, then made smaller, to stop a word space before it.
+    let words = two_lines();
+    let mut px = draw(600, 200, &words, 0);
+    for y in 34..76 {
+        for x in 300..306 {
+            px[y * 600 + x] = INK;
+        }
+    }
+    let mut doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &ocr_layer(&words, 0.5, 100.0),
+        &[],
+    );
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    crate::replace_line(&mut doc, 0, 0, "Hello wonderful world").unwrap();
+    let (after, _) = image_pixels(&doc);
+    assert!(has_ink(&after.data, 600, [300, 40, 305, 70]), "the rule stays");
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let new = lines.iter().find(|l| l.text == "Hello wonderful world").expect("the new line");
+    // The rule starts at 150 pt; the new letters end before it.
+    assert!(new.rect[2] < 150.0, "{:?}", new.rect);
+    assert!(new.rect[0] > 18.0, "{:?}", new.rect);
+}
+
+/// [`flate_scan`]'s picture under a layer whose first row is two runs (text objects): "Hello"
+/// and "world".
+fn two_run_scan() -> (Document, Vec<u8>) {
+    let words = two_lines();
+    let px = draw(600, 200, &words, 0);
+    let layer = ocr_layer(&words, 0.5, 100.0);
+    // Each word its own text object.
+    let layer = layer.replace(") Tj\n", ") Tj\nET\nBT\n3 Tr\n/PCHelv 1 Tf\n");
+    let doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &layer,
+        &[],
+    );
+    (doc, px)
+}
+
+#[test]
+fn words_swapped_across_runs_are_repainted_in_place_not_rewrapped() {
+    let (mut doc, before) = two_run_scan();
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let blocks = crate::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks[0].text, "Hello world Second line");
+    assert!(blocks[0].rows[0].len() == 2, "the first row is two runs: {:?} {:?}", blocks[0].rows, lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+    crate::replace_block(&mut doc, 0, 0, "world Hello Second line").unwrap();
+    // Only the first row is repainted; the second row stays in the scan and the layer.
+    let (after, _) = image_pixels(&doc);
+    let (inside, outside) = diff(&before, &after.data, 600, [30, 20, 275, 82]);
+    assert!(inside > 100);
+    assert_eq!(outside, 0);
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned)).collect();
+    assert_eq!(texts, [("Second", true), ("line", true), ("world Hello", false)]);
+    // A word retyped in the second run alone leaves the first run's pixels as they are.
+    let (mut doc, before) = two_run_scan();
+    crate::replace_block(&mut doc, 0, 0, "Hello dlrow Second line").unwrap();
+    let (_, outside) = diff(&before, &image_pixels(&doc).0.data, 600, [148, 20, 275, 82]);
+    assert_eq!(outside, 0);
+    // Drawn in a face, the new words are recognised text again: the paragraph reads the swap,
+    // still one paragraph of two rows.
+    let Some(face) = arimo() else { return };
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    let (mut doc, _) = two_run_scan();
+    crate::replace_block(&mut doc, 0, 0, "world Hello Second line").unwrap();
+    let blocks = crate::text_blocks(&reopen(&doc), 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["world Hello Second line"]);
+}
+
+#[test]
+fn a_misread_with_tall_letters_the_ink_lacks_is_sized_by_its_x_height() {
+    // Three lines of the same small letters (no ascenders in the picture), recognised as "Hen"
+    // (a capital, small letters), "oven" and "HIM": the first two are measured the same size;
+    // a line of capitals only is its capitals' height (its band is theirs, not an x-height).
+    let Some(face) = arimo() else { return };
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    let words = [
+        Word { text: "Hen", px: [40.0, 34.0, 88.0, 76.0] },
+        Word { text: "oven", px: [40.0, 104.0, 88.0, 146.0] },
+        Word { text: "HIM", px: [300.0, 34.0, 348.0, 76.0] },
+    ];
+    let px = draw(600, 200, &words, 0);
+    let doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &ocr_layer(&words, 0.5, 100.0),
+        &[],
+    );
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let size = |t: &str| scan_look(&doc, 0, lines.iter().position(|l| l.text == t).unwrap()).unwrap().size;
+    let (hen, oven, him) = (size("Hen"), size("oven"), size("HIM"));
+    assert!((hen / oven - 1.0).abs() < 0.1, "{hen} vs {oven}");
+    assert!(him < 0.85 * oven, "{him} vs {oven}");
+}
+
+#[test]
+fn new_words_on_a_scan_with_oblong_pixels_are_measured_along_the_line() {
+    // A fax-like picture: 2 pixels a point across, 1 down. "Hello" retyped longer must make room
+    // in the line's own pixels (twice as many as its size in pixels down says).
+    let Some(face) = arimo() else { return };
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    let words = [Word { text: "Hello", px: [40.0, 10.0, 140.0, 52.0] }, Word { text: "world", px: [160.0, 10.0, 260.0, 52.0] }];
+    let px = draw(600, 100, &words, 0);
+    let mut layer = String::from("/OCR BMC\nBT\n3 Tr\n/PCHelv 1 Tf\n");
+    for w in &words {
+        let [l, t, r, b] = w.px;
+        let (across, up) = ((r - l) * 0.5, b - t);
+        let em = up / 0.93;
+        let width = pdfcraft_fonts::helvetica_width(w.text, 1.0);
+        layer.push_str(&format!("{} 0 0 {} {} {} Tm ({}) Tj\n", num(across / width), num(em), num(l * 0.5), num(100.0 - b + em * 0.21), w.text));
+    }
+    layer.push_str("ET\nEMC\n");
+    let mut doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &layer,
+        &[],
+    );
+    crate::replace_word(&mut doc, 0, 0, 0, "Helloooo").unwrap();
+    let lines = crate::text_lines(&reopen(&doc), 0).unwrap();
+    assert!(lines.iter().any(|l| l.text == "Helloooo world"), "{:?}", lines.iter().map(|l| &l.text).collect::<Vec<_>>());
 }
