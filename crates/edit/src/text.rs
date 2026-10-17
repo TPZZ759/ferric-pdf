@@ -3314,7 +3314,13 @@ fn edit_block(
     let right_to_left = b.rtl || draft.chars().any(crate::bidi::is_rtl);
     let shaped_by_source = right_to_left
         && !b.vertical
-        && draft.lines().all(|row| row.trim().is_empty() || matches!(regions::shape_source(doc, &fonts_res, &first.font, row), Ok(Some(_))));
+        && draft.lines().all(|row| {
+            row.trim().is_empty()
+                || matches!(
+                    regions::shape_source(doc, &fonts_res, &first.font, row, (&first.base_font, first.bold, first.italic)),
+                    Ok(Some(regions::Shaped::Source(..)))
+                )
+        });
     if !hebrew
         && (!(right_to_left || b.vertical) || shaped_by_source)
         && (!style.ranges.is_empty()

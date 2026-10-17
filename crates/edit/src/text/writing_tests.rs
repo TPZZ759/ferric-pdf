@@ -260,3 +260,74 @@ fn a_word_placed_on_its_own_after_a_swapped_one_moves_along_with_it() {
     let right = text_lines(&doc, 0).unwrap().iter().map(|l| l.rect[2]).fold(f64::MIN, f64::max);
     assert!((right - end).abs() < 0.01, "{right} vs {end}");
 }
+
+// ---- complex scripts on the styled path ---------------------------------------------------------
+
+/// Whether the look-alike fonts are fetched (`cargo xtask models`, or `PDFCRAFT_MODELS`).
+fn look_alikes() -> bool {
+    let found = pdfcraft_fonts::faces::look_alike_dirs().iter().any(|d| d.join("lookalike-sansdevanagari.ttf").is_file());
+    if !found {
+        eprintln!("skipped: the look-alike fonts are not fetched (cargo xtask models, or set PDFCRAFT_MODELS)");
+    }
+    found
+}
+
+/// [`two_font_page`] whose F2 maps x, y, z and w to ก, ข, ค and SARA I (U+0E34).
+fn thai_page(content: &str) -> Document {
+    let mut doc = two_font_page(content, "ab ", "xyzw");
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 4 beginbfchar <78> <0E01> <79> <0E02> <7A> <0E04> <77> <0E34> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end";
+    let tu = doc.add(Object::Stream(pdfcraft_cos::Stream::from_raw(Dict::new(), cmap.as_bytes().to_vec())));
+    let page = page_dict(&doc, 0).unwrap();
+    let mut res = page.dict.get(b"Resources").and_then(|r| doc.dict(r)).unwrap();
+    let mut fonts = res.get(b"Font").and_then(|f| doc.dict(f)).unwrap();
+    let mut f2 = fonts.get(b"F2").and_then(|f| doc.dict(f)).unwrap();
+    f2.set(b"ToUnicode".to_vec(), Object::Ref(tu));
+    fonts.set(b"F2".to_vec(), Object::Dict(f2));
+    res.set(b"Font".to_vec(), Object::Dict(fonts));
+    doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res))).unwrap();
+    reopen(&doc)
+}
+
+#[test]
+fn thai_a_styled_paragraph_s_font_has_codes_for_is_drawn_with_them_unshaped() {
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    // F2's codes x, y, z and w read as ก, ข, ค and SARA I (a mark): a row break typed in sends
+    // the paragraph to the styled layout, which draws the Thai with the page's codes, unshaped
+    // (no "complete source face" error, no other font).
+    let mut doc = thai_page("BT /F1 10 Tf 72 700 Td (ab ) Tj ET BT /F2 10 Tf 90 700 Td (xyzw) Tj ET");
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "ab \u{0e01}\u{0e02}\u{0e04}\u{0e34}");
+    let edit = replace_block(&mut doc, 0, 0, "ab \u{0e01}\u{0e02}\n\u{0e04}\u{0e34}").unwrap();
+    assert_eq!(edit.substituted, None);
+    let c = content(&reopen(&doc));
+    assert!(c.contains("(xy)") && c.contains("(zw)") && !c.contains("PCEd"), "{c}");
+}
+
+#[test]
+fn devanagari_a_styled_paragraph_s_fonts_lack_is_shaped_by_its_look_alike_and_embedded_as_a_subset() {
+    if !look_alikes() {
+        return;
+    }
+    // The look-alike itself, so the machine's installed fonts don't answer.
+    let Some(dir) = pdfcraft_fonts::faces::look_alike_dirs().into_iter().find(|d| d.join("lookalike-sansdevanagari.ttf").is_file()) else { return };
+    let face = pdfcraft_fonts::faces::Face::from_file(
+        &dir.join("lookalike-sansdevanagari.ttf"),
+        "Noto Sans Devanagari",
+        pdfcraft_fonts::faces::Source::LookAlike,
+    );
+    pdfcraft_fonts::faces::override_on_this_thread(face);
+    let mut doc = two_font_page("BT /F1 10 Tf 72 700 Td (ab ) Tj ET BT /F2 10 Tf 90 700 Td (cd) Tj ET", "ab ", "cd ");
+    // "नमस्ते" needs conjuncts and a reordered vowel sign: shaped, its glyphs in a subset.
+    let edit = replace_block(&mut doc, 0, 0, "ab\n\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947} cd").unwrap();
+    assert!(edit.substituted.is_some());
+    let doc = reopen(&doc);
+    let page = page_dict(&doc, 0).unwrap();
+    let res = page.dict.get(b"Resources").and_then(|r| doc.dict(r)).unwrap();
+    let fonts = res.get(b"Font").and_then(|f| doc.dict(f)).unwrap();
+    let shaped = fonts.get(b"PCEdShaped").and_then(|f| doc.dict(f)).expect("a shaped subset font");
+    assert_eq!(shaped.name(b"Subtype"), Some(b"Type0".as_slice()));
+    let base = shaped.name(b"BaseFont").map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+    assert!(base.contains('+') && base.contains("Devanagari"), "{base}");
+    // It reads as typed.
+    let text: Vec<String> = text_blocks(&doc, 0).unwrap().iter().map(|b| b.text.clone()).collect();
+    assert!(text.iter().any(|t| t.contains("\u{0928}\u{092e}\u{0938}\u{094d}\u{0924}\u{0947}")), "{text:?}");
+}

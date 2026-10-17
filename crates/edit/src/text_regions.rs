@@ -170,13 +170,36 @@ fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
     blocks
 }
 
-/// Shape in the source or an explicitly registered matching full face. Never use interface fonts.
-pub(super) fn shape_source(
-    doc: &Document,
-    fonts: &Dict,
-    name: &str,
-    text: &str,
-) -> Result<Option<(Vec<u8>, pdfcraft_fonts::source_shaping::ShapedRun, String)>, EditError> {
+/// A row of text shaped for drawing: by the document's own (complete) face, whose program is
+/// embedded whole as it is (with its family), or by the look-alike that stands in for it, whose
+/// shaped glyphs go into an embedded subset.
+pub(super) enum Shaped {
+    Source(Vec<u8>, pdfcraft_fonts::source_shaping::ShapedRun, String),
+    LookAlike(pdfcraft_fonts::faces::Face, pdfcraft_fonts::source_shaping::ShapedRun),
+}
+
+impl Shaped {
+    pub(super) fn run(&self) -> &pdfcraft_fonts::source_shaping::ShapedRun {
+        match self {
+            Shaped::Source(_, run, _) | Shaped::LookAlike(_, run) => run,
+        }
+    }
+}
+
+/// Scripts whose letters change shape with their neighbours or are reordered (Arabic, Syriac,
+/// N'Ko, Indic, Myanmar, Khmer...): only a face's own layout tables draw them right. Thai, Lao,
+/// Hebrew and combining accents keep their glyphs, as a page draws them.
+fn joins(text: &str) -> bool {
+    text.chars().any(|c| matches!(u32::from(c), 0x0600..=0x08FF | 0x0900..=0x0DFF | 0x0F00..=0x0FFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x1800..=0x18AF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF))
+}
+
+/// The style the source run of a styled character had: its `/BaseFont`, bold and italic.
+pub(super) type SourceStyle<'a> = (&'a str, bool, bool);
+
+/// Shape in the source or an explicitly registered matching full face; text the source font has
+/// codes for but whose letters don't join (Thai) is drawn with those codes, as the page draws it
+/// (`None`); otherwise the look-alike for the source run's `style` shapes it. Never use interface fonts.
+pub(super) fn shape_source(doc: &Document, fonts: &Dict, name: &str, text: &str, style: SourceStyle) -> Result<Option<Shaped>, EditError> {
     if !pdfcraft_fonts::source_shaping::required(text) {
         return Ok(None);
     }
@@ -195,10 +218,50 @@ pub(super) fn shape_source(
             && pdfcraft_fonts::embedding::covers(&bytes, text)
             && let Ok(shaped) = pdfcraft_fonts::source_shaping::shape(&bytes, text)
         {
-            return Ok(Some((bytes, shaped, family)));
+            return Ok(Some(Shaped::Source(bytes, shaped, family)));
         }
     }
+    if !joins(text) && fonts.get(name.as_bytes()).and_then(|f| doc.dict(f)).is_some_and(|f| source_encodes(&Metrics::from_dict(doc, &f), text)) {
+        return Ok(None);
+    }
+    let (base_font, bold, italic) = style;
+    if let Some(face) = crate::fallback::face_for(base_font, None, bold, italic, text)
+        && face.source == pdfcraft_fonts::faces::Source::LookAlike
+        && let Ok(shaped) = face.shape(text)
+    {
+        return Ok(Some(Shaped::LookAlike(face, shaped)));
+    }
     Err(EditError::Invalid("complex text needs the complete source TrueType/OpenType face; load that font before editing".into()))
+}
+
+/// Embeds the glyphs `shaped` uses of look-alike `face` as a CID-keyed TrueType subset, code
+/// `k + 1` showing glyph `k` of the run (its text is the run's `/ActualText`), and returns its
+/// resource name in `fonts`.
+fn embed_shaped(
+    doc: &mut Document,
+    fonts: &mut Dict,
+    face: &pdfcraft_fonts::faces::Face,
+    shaped: &pdfcraft_fonts::source_shaping::ShapedRun,
+) -> Result<String, EditError> {
+    use pdfcraft_fonts::subset::{Layout, Style, SubsetGlyph, embed_cid, subset_as};
+    let glyphs: Vec<SubsetGlyph> = shaped
+        .glyphs
+        .iter()
+        .map(|g| face.plan_glyph(g.id).map(SubsetGlyph::planned))
+        .collect::<Option<_>>()
+        .ok_or_else(|| EditError::Invalid(format!("{} lacks a shaped glyph", face.family)))?;
+    let subset = subset_as(&Style::of(face), Layout::Cid, &glyphs).map_err(|e| EditError::Invalid(e.to_string()))?;
+    // Every code needs a text; a mark shaped into its letter's cluster reads as nothing visible.
+    let texts: Vec<String> = shaped.glyphs.iter().map(|g| if g.text.is_empty() { "\u{200B}".to_string() } else { g.text.clone() }).collect();
+    let (font, _) = embed_cid(doc, &texts, &subset).map_err(|e| EditError::Invalid(e.to_string()))?;
+    let mut name = String::from("PCEdShaped");
+    let mut suffix = 0usize;
+    while fonts.contains(name.as_bytes()) {
+        suffix = suffix.saturating_add(1);
+        name = format!("PCEdShaped{suffix}");
+    }
+    fonts.set(name.as_bytes().to_vec(), Object::Ref(font));
+    Ok(name)
 }
 
 /// Rewrite visual rows while keeping the source style on each surviving character. Resource
@@ -550,8 +613,9 @@ pub(super) fn rewrite_styled_block(
             }
             let segment = items.get(at..end).unwrap_or_default();
             let string: String = segment.iter().map(|v| v.0).collect();
-            if let Some((_, shaped, _)) = shape_source(doc, &fonts, &item.2, &string)? {
-                let source = lines.get(item.1).unwrap_or(first);
+            let source = lines.get(item.1).unwrap_or(first);
+            if let Some(shaped) = shape_source(doc, &fonts, &item.2, &string, (&source.base_font, source.bold, source.italic))? {
+                let shaped = shaped.run();
                 let scale =
                     overrides.get(&item.1).and_then(|r| r.scale).or(style.scale).map_or(source.origin.state.scale, |s| (s / 100.0).clamp(0.1, 10.0));
                 let spacing = overrides
@@ -608,7 +672,13 @@ pub(super) fn rewrite_styled_block(
     }
     for row in &rows {
         let text: String = row.iter().map(|v| v.0).collect();
-        if pdfcraft_fonts::source_shaping::required(&text) && row.first().is_some_and(|first| row.iter().any(|v| v.1 != first.1 || v.2 != first.2)) {
+        // Each run is shaped on its own: a font or style change between two letters that join
+        // would break them apart (a change at a space or between unjoined letters doesn't).
+        let splits_joined = row.windows(2).any(|w| {
+            let (a, b) = (&w[0], &w[1]);
+            (a.1 != b.1 || a.2 != b.2) && !a.0.is_whitespace() && !b.0.is_whitespace() && (joins(&a.0.to_string()) || joins(&b.0.to_string()))
+        });
+        if pdfcraft_fonts::source_shaping::required(&text) && joins(&text) && splits_joined {
             return Err(EditError::Invalid(
                 "contextual/bidi text across font or style boundaries needs a uniform full-face row; mixed contextual runs are not yet supported"
                     .into(),
@@ -627,16 +697,25 @@ pub(super) fn rewrite_styled_block(
             }
             segment_advances.insert((row_index, at), row.get(at..end).unwrap_or_default().iter().map(&advance).sum::<f64>());
             let string: String = row.get(at..end).unwrap_or_default().iter().map(|v| v.0).collect();
-            if let Some((bytes, shaped, family)) = shape_source(doc, &fonts, &item.2, &string)? {
-                shaped_runs.insert((row_index, at), (bytes, shaped, family));
+            let source = lines.get(item.1).unwrap_or(first);
+            if let Some(shaped) = shape_source(doc, &fonts, &item.2, &string, (&source.base_font, source.bold, source.italic))? {
+                shaped_runs.insert((row_index, at), shaped);
             }
             at = end;
         }
     }
     let mut glyph_resources = HashMap::new();
-    for (key, (bytes, shaped, family)) in &shaped_runs {
-        let mappings: Vec<_> = shaped.glyphs.iter().map(|g| (g.text.clone(), g.id)).collect();
-        let resource = pdfcraft_fonts::embedding::embed_mapping(doc, &mut fonts, bytes, family, &mappings).map_err(EditError::Invalid)?;
+    for (key, shaped) in &shaped_runs {
+        let resource = match shaped {
+            Shaped::Source(bytes, run, family) => {
+                let mappings: Vec<_> = run.glyphs.iter().map(|g| (g.text.clone(), g.id)).collect();
+                pdfcraft_fonts::embedding::embed_mapping(doc, &mut fonts, bytes, family, &mappings).map_err(EditError::Invalid)?
+            }
+            Shaped::LookAlike(face, run) => {
+                substituted = Some(format!("{} (look-alike)", face.family));
+                embed_shaped(doc, &mut fonts, face, run)?
+            }
+        };
         glyph_resources.insert(*key, resource);
     }
     let n = pdfcraft_content::num;
@@ -714,7 +793,7 @@ pub(super) fn rewrite_styled_block(
             tm[4] += ax;
             tm[5] += ay;
             let mut segment_width = segment_advances.get(&(row_index, pos)).copied().unwrap_or(0.0);
-            if let Some((_, shaped, _)) = shaped_runs.get(&(row_index, pos)) {
+            if let Some(shaped) = shaped_runs.get(&(row_index, pos)).map(Shaped::run) {
                 let resource = glyph_resources.get(&(row_index, pos)).ok_or_else(|| EditError::Invalid("shaped font is missing".into()))?;
                 let mut properties = Dict::new();
                 properties.set(b"ActualText".to_vec(), Object::String(PdfString::text(&string)));

@@ -156,6 +156,31 @@ impl Face {
         if self.has_glyph(c) { self } else { fallback().unwrap_or(self) }
     }
 
+    /// One row of `text` shaped with this face's own OpenType tables and UAX #9 runs
+    /// ([`crate::source_shaping::shape`]), at its default instance: for text a document's font
+    /// can't shape (its subset has no layout tables). Its fallbacks are not used.
+    pub fn shape(&self, text: &str) -> Result<crate::source_shaping::ShapedRun, String> {
+        if self.index != 0 {
+            return Err("only the first face of a collection is shaped".into());
+        }
+        crate::source_shaping::shape(&self.bytes, text)
+    }
+
+    /// Glyph `gid` of this face (not a fallback) as it is, to go into a subset
+    /// ([`crate::subset::SubsetGlyph::planned`]): a glyph shaping chose. `None` past its glyphs.
+    pub fn plan_glyph(&self, gid: skrifa::GlyphId) -> Option<GlyphPlan<'_>> {
+        let font = self.font()?;
+        let loc = self.location(&font);
+        let loc = LocationRef::from(&loc);
+        let metrics = font.metrics(Size::unscaled(), loc);
+        let upem = f64::from(metrics.units_per_em.max(1));
+        if gid.to_u32() >= u32::from(metrics.glyph_count) {
+            return None;
+        }
+        let advance = f64::from(font.glyph_metrics(Size::unscaled(), loc).advance_width(gid).unwrap_or(0.0)) / upem;
+        Some(GlyphPlan { face: self, gid, sx: 1.0, dx: 0.0, advance })
+    }
+
     /// Whether `c` is drawn by this face itself, not by one of its fallbacks.
     pub fn is_primary(&self, c: char) -> bool {
         std::ptr::eq(self.owner(c), self)
