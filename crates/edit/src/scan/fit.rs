@@ -200,9 +200,15 @@ pub(crate) fn lay_words(
             order.iter().filter_map(|&k| slots.get_mut(k).and_then(Option::take)).collect()
         })
         .collect();
-    // One face for every run: the new words and, for rows that may move along, the rest of them.
+    // One face for every run: the new words and, for rows that may move along, the rest of them
+    // (else the new words alone: then the rest of a row can't move along).
     let all: Vec<&str> = rows.iter().flatten().map(|i| i.new.as_deref().unwrap_or(&i.old)).collect();
-    let metrics = pick(&all.join(" "));
+    let mut metrics = pick(&all.join(" "));
+    if metrics.face.is_none() {
+        let new: Vec<&str> = rows.iter().flatten().filter_map(|i| i.new.as_deref()).collect();
+        metrics = pick(&new.join(" "));
+    }
+    let drawable = |t: &str| metrics.face.as_ref().is_none_or(|f| f.covers(t.chars().filter(|c| !c.is_whitespace())));
     let mut erase: Vec<Vec<usize>> = measured.iter().map(|_| Vec::new()).collect();
     let mut runs: Vec<Run> = Vec::new();
     // Per measured line: the runs it owns, by where they start along it.
@@ -254,8 +260,8 @@ pub(crate) fn lay_words(
                 let along_fit = room_fit(scan, ml, (start, old_end(row.len()), None, bound_s), width(&all), px, false);
                 let alone = room_fit(scan, ml, (start, old_end(end), next_word(end), bound_s), width(&text), px, true);
                 match (along_fit, alone) {
-                    (Some(f), _) => (end, text, fitted) = (row.len(), all, Some(f)),
-                    (None, Some(f)) if f.1 >= MIN_SHRINK => fitted = Some(f),
+                    (Some(f), _) if drawable(&all) => (end, text, fitted) = (row.len(), all, Some(f)),
+                    (_, Some(f)) if f.1 >= MIN_SHRINK || !drawable(&all) => fitted = Some(f),
                     _ => {
                         fitted = room_fit(scan, ml, (start, old_end(row.len()), None, bound_s), width(&all), px, true);
                         (end, text) = (row.len(), all);
