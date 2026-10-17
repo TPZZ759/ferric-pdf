@@ -1305,3 +1305,41 @@ fn a_line_redrawn_as_outlines_is_edited_again_with_its_stored_look() {
     let look = scan_look(&doc3, 0, 0).unwrap();
     assert!((look.size - before.size).abs() < 0.1 * before.size, "{} vs {}", look.size, before.size);
 }
+
+/// The page image object a document shows, and its stream.
+fn image_stream(doc: &Document) -> (pdfcraft_cos::ObjRef, pdfcraft_cos::Stream) {
+    let img = crate::images::page_images(doc, 0).unwrap().into_iter().find(|i| !i.is_form).unwrap();
+    let r = img.object.unwrap();
+    let Object::Stream(s) = &*doc.get(r) else { panic!("not a stream") };
+    (r, s.clone())
+}
+
+#[test]
+fn a_page_image_is_decoded_once_and_the_edited_one_is_kept_decoded() {
+    let (doc0, _) = flate_scan(3);
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    // The same edit twice from the same page (an undo between): the second starts from the
+    // decoded picture kept by the first and gives the same result.
+    let mut a = doc0.clone();
+    crate::replace_word(&mut a, 0, 0, 1, "earth").unwrap();
+    let mut b = doc0.clone();
+    crate::replace_word(&mut b, 0, 0, 1, "earth").unwrap();
+    assert_eq!(image_pixels(&a).0.data, image_pixels(&b).0.data);
+    // The edited picture is kept as its samples, and they are what it decodes to, saved and
+    // reopened too (`/Length` aside, the stream is the same).
+    let (r, s) = image_stream(&a);
+    let kept = cache::image(&cache::Key::of(r, &s)).expect("kept");
+    assert_eq!(kept.data, image_pixels(&a).0.data);
+    let reopened = reopen(&a);
+    let (r2, s2) = image_stream(&reopened);
+    assert_eq!(cache::Key::of(r2, &s2), cache::Key::of(r, &s));
+    // A picture whose dictionary differs is another picture.
+    let mut other = s.clone();
+    other.dict.set(b"Decode".to_vec(), Object::Array(vec![Object::Int(1), Object::Int(0)]));
+    assert_ne!(cache::Key::of(r, &other), cache::Key::of(r, &s));
+    // A second edit of the edited page starts from the kept samples and leaves "Hello" alone.
+    let before = image_pixels(&a).0.data;
+    crate::replace_word(&mut a, 0, 1, 0, "Third").unwrap();
+    let (_, outside) = diff(&before, &image_pixels(&a).0.data, 600, [30, 90, 165, 152]);
+    assert_eq!(outside, 0);
+}

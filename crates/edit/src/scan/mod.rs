@@ -27,6 +27,7 @@
 //! lies on an image drawn by the page: PdfCraft's own text layer (`/OCR` marked content, fonts
 //! `/PCHelv` and `/PCOcr…`) and the layers other OCR tools write alike.
 
+mod cache;
 mod family;
 mod ink;
 mod layer;
@@ -185,6 +186,9 @@ struct Scan {
     inverse: Matrix,
     /// The looks earlier vector edits stored on the page ([`stored`]).
     looks: Vec<stored::StoredLook>,
+    /// The page, and which picture this is ([`cache`]).
+    page: usize,
+    key: cache::Key,
 }
 
 impl Scan {
@@ -198,9 +202,19 @@ impl Scan {
             .ok_or_else(|| EditError::Invalid("this text is not over an image the page shows".into()))?;
         let obj = doc.get(image.object);
         let Object::Stream(s) = &*obj else { return Err(EditError::Invalid("the scan image is not a stream".into())) };
-        let raster = Raster::load(doc, s)?;
+        // Decoded once per picture: an edit after an undo, or the next edit of the same page,
+        // finds it decoded.
+        let key = cache::Key::of(image.object, s);
+        let raster = match cache::image(&key) {
+            Some(r) => Raster::clone(&r),
+            None => {
+                let r = Raster::load(doc, s)?;
+                cache::keep_image(key, std::sync::Arc::new(r.clone()));
+                r
+            }
+        };
         let inverse = Matrix(image.matrix).invert().ok_or_else(|| EditError::Invalid("the scan image has no area".into()))?;
-        Ok(Scan { dict: s.dict.clone(), image, raster, inverse, looks: stored::on_page(doc, page) })
+        Ok(Scan { dict: s.dict.clone(), image, raster, inverse, looks: stored::on_page(doc, page), page, key })
     }
 
     /// User space → image pixels (x right, y down).
@@ -496,22 +510,31 @@ const WEIGHT_LINES: usize = 8;
 /// every line alike, and most lines are regular. `None` with fewer than three lines.
 fn page_weight(scan: &Scan, lines: &[TextLine], ml: &Measured, name: &str, italic: bool) -> Option<f64> {
     let face = styled_face(name, false, italic)?;
-    let others: Vec<&TextLine> = lines
-        .iter()
-        .filter(|l| l.scanned && inside(&scan.image.rect, centre(l.rect)) && l.rect != ml.line.rect && l.text.chars().count() >= 8)
-        .collect();
-    let every = others.len().div_ceil(WEIGHT_LINES).max(1);
-    let mut ratios: Vec<f64> = others
-        .iter()
-        .step_by(every)
-        .take(WEIGHT_LINES)
-        .filter_map(|l| {
-            let m = measure_line(scan, &visual(l)).ok()?;
-            let reg = family::face_stroke(&face, &m.text)?;
-            let q = m.m.stroke / (m.m.x_t - m.m.base_t);
-            (q.is_finite() && q > 0.0 && reg > 0.0).then(|| q / reg)
-        })
-        .collect();
+    // The page's lines are weighed once per picture and face; the edited line is left out of the
+    // median.
+    let weights = match cache::weights(&scan.key, scan.page, &face.family, italic) {
+        Some(w) => w,
+        None => {
+            let others: Vec<&TextLine> =
+                lines.iter().filter(|l| l.scanned && inside(&scan.image.rect, centre(l.rect)) && l.text.chars().count() >= 8).collect();
+            let every = others.len().div_ceil(WEIGHT_LINES + 1).max(1);
+            let w: Vec<([f64; 4], f64)> = others
+                .iter()
+                .step_by(every)
+                .take(WEIGHT_LINES + 1)
+                .filter_map(|l| {
+                    let m = measure_line(scan, &visual(l)).ok()?;
+                    let reg = family::face_stroke(&face, &m.text)?;
+                    let q = m.m.stroke / (m.m.x_t - m.m.base_t);
+                    (q.is_finite() && q > 0.0 && reg > 0.0).then(|| (l.rect, q / reg))
+                })
+                .collect();
+            let w = std::sync::Arc::new(w);
+            cache::keep_weights(scan.key, scan.page, &face.family, italic, w.clone());
+            w
+        }
+    };
+    let mut ratios: Vec<f64> = weights.iter().filter(|(r, _)| *r != ml.line.rect).map(|(_, q)| *q).take(WEIGHT_LINES).collect();
     if ratios.len() < 3 {
         return None;
     }
@@ -1207,7 +1230,13 @@ fn finish(
         }
     }
     // 3. The image, written back as a new object under the same resource name.
-    let image = doc.add(Object::Stream(scan.raster.encode(&scan.dict)?));
+    let encoded = scan.raster.encode(&scan.dict)?;
+    let lossless = encoded.dict.get(b"Filter").and_then(Object::as_name) == Some(&b"FlateDecode"[..]);
+    let image = doc.add(Object::Stream(encoded));
+    // A losslessly written picture decodes to these very samples: the next edit starts from them.
+    if lossless && let Object::Stream(s) = &*doc.get(image) {
+        cache::keep_image(cache::Key::of(image, s), std::sync::Arc::new(scan.raster.clone()));
+    }
     // 4. The edited lines' recognised text, written again; letters an earlier vector edit drew
     // over erased words go.
     let run_layer: Vec<Vec<LayerWord>> = runs.iter().zip(&glyphs).map(|(r, g)| run_words(r, g, st.pt)).collect();
