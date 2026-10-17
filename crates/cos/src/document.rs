@@ -663,6 +663,18 @@ impl Document {
     }
 
     pub fn try_get(&self, num: u32) -> Result<Arc<Object>, CosError> {
+        let object = self.try_get_untracked(num);
+        // What a tracked computation reads ([`crate::deps::track`]); an object that can't be read
+        // counts as the `null` it reads as.
+        match &object {
+            Ok(o) => crate::deps::note(num, o),
+            Err(_) => crate::deps::note(num, &Arc::new(Object::Null)),
+        }
+        object
+    }
+
+    /// [`Self::try_get`] without telling the computation being tracked.
+    pub(crate) fn try_get_untracked(&self, num: u32) -> Result<Arc<Object>, CosError> {
         match self.overlay.get(&num) {
             Some(Slot::Set(_, o)) => return Ok(o.clone()),
             Some(Slot::Freed(_)) => return Ok(Arc::new(Object::Null)),
