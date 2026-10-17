@@ -168,3 +168,57 @@ fn letters_a_subset_has_only_in_a_ligature_are_shown_with_it() {
     assert!(source_encodes(&m, "figures"));
     assert_eq!(own_encode(&m, "f"), None);
 }
+
+const RUNS_AWAY: &str = "BT /F1 12 Tf 50 700 Td (The quick brown fox jumps) Tj 0 -14 Td (over the lazy dog and) Tj 0 -14 Td (runs away.) Tj ET";
+
+#[test]
+fn a_row_that_grows_runs_on_into_the_rows_after_it() {
+    // The grown row no longer fits: its last words start the next row, which wraps on in turn,
+    // instead of a row of their own.
+    let mut doc = page(RUNS_AWAY);
+    let block = text_blocks(&doc, 0).unwrap()[0].clone();
+    rewrite_block(&mut doc, 0, 0, Some(&block.editor_text.replace("quick", "very quickest")), &BlockStyle::default()).unwrap();
+    let after = text_blocks(&doc, 0).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].editor_text, "The very quickest brown\nfox jumps over the lazy\ndog and runs away.");
+}
+
+#[test]
+fn a_paragraph_with_text_right_below_condenses_a_grown_row_instead_of_drawing_over_it() {
+    // A bold paragraph one row below: a fourth row would be drawn over it (and look bold).
+    let mut doc = page(&format!("{RUNS_AWAY} BT /F2 12 Tf 50 658 Td (Next paragraph in bold) Tj ET"));
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.len(), 2);
+    let draft = blocks[0].editor_text.replace("runs away.", "runs away very far into the wood");
+    rewrite_block(&mut doc, 0, 0, Some(&draft), &BlockStyle::default()).unwrap();
+    let lines = text_lines(&doc, 0).unwrap();
+    let row = lines.iter().find(|l| l.text.contains("very far")).unwrap();
+    assert!((row.origin_baseline() - 672.0).abs() < 0.01, "the row stays where it was");
+    assert_eq!(row.text, "runs away very far into the wood");
+    assert!(row.rect[2] <= blocks[0].rect[2] + 1.0, "condensed to the paragraph's width: {:?} {:?}", row.rect, blocks[0].rect);
+    assert!(
+        lines.iter().all(|l| l.text == "Next paragraph in bold" || (l.origin_baseline() - 658.0).abs() > 1.0),
+        "nothing drawn over the next paragraph"
+    );
+}
+
+#[test]
+fn letters_of_a_cid_subset_at_its_default_width_are_its_own() {
+    // Chrome leaves glyphs of the default width out of /W and maps runs of used glyphs with a
+    // bfrange: "a" and "n" are in the subset and are not drawn in a fallback face.
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                1 beginbfchar <0003> <0020> endbfchar 1 beginbfrange <0044> <005A> <0061> endbfrange endcmap end end";
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type0 /BaseFont /CAAAAA+Some-Italic /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>".into(),
+    ];
+    objs.push(format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()));
+    objs.push("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /CAAAAA+Some-Italic /DW 500 /W [3 [250] 70 [443]] >>".into());
+    let doc = pdf(&objs);
+    let font = doc.dict(&Object::Ref(pdfcraft_cos::ObjRef::new(5, 0))).unwrap();
+    let m = Metrics::from_dict(&doc, &font);
+    assert_eq!(own_encode(&m, "an"), Some(vec![0, 0x44, 0, 0x51]));
+}

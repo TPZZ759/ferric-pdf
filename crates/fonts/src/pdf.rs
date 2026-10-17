@@ -947,9 +947,13 @@ impl Metrics {
     /// Whether `code` shows exactly `c` and has a glyph for it. A CID font's explicit ToUnicode
     /// entry counts as one: writers map the codes they used, and leave glyphs of the default
     /// width (every ideograph, often) out of `/W`.
+    /// So does a short `bfrange` of a CID subset (Chrome maps runs of consecutive used glyphs with
+    /// one, and leaves those of the default width out of `/W`).
     fn shows(&self, code: u32, c: char) -> bool {
         self.unicode.text(code).is_some_and(|t| t.chars().eq(std::iter::once(c)))
-            && (self.has_glyph(code) || self.composite && self.unicode.explicit.contains_key(&code))
+            && (self.has_glyph(code)
+                || self.composite && self.unicode.explicit.contains_key(&code)
+                || self.composite && self.subset && self.unicode.ranges.iter().any(|r| r.lo <= code && code <= r.hi && r.hi - r.lo < 256))
     }
 
     /// The codes whose text is two to four letters (ligatures a producer drew as one glyph, as

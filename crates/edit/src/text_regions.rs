@@ -825,43 +825,102 @@ fn styled_rewrite(
         }
         Ok(width)
     };
-    let mut rows: Vec<Vec<(char, usize, String)>> = Vec::new();
-    let mut row = Vec::new();
-    let mut row_width = 0.0;
-    // Wrap at word boundaries, retaining explicit source row breaks and whitespace.
-    let mut at = 0;
-    while at < chars.len() {
-        let Some(item) = chars.get(at) else { break };
-        if item.0 == '\n' {
-            rows.push(std::mem::take(&mut row));
-            row_width = 0.0;
-            at += 1;
-            continue;
-        }
-        let mut end = at + 1;
-        if !item.0.is_whitespace() {
-            while chars.get(end).is_some_and(|c| !c.0.is_whitespace()) {
-                end += 1;
+    // Wrap at word boundaries, retaining explicit source row breaks and whitespace, rows no wider
+    // than `limit`. Also says whether each row is a kept one (all its characters from a kept row,
+    // laid out as before). A row that no longer fits runs on into the rows after it: from there
+    // on the paragraph's row breaks are soft and its words are wrapped again (the reflow a longer
+    // word needs), instead of leaving a word alone on a row of its own.
+    type Rows = Vec<Vec<(char, usize, String)>>;
+    let wrap = |limit: f64| -> Result<(Rows, Vec<bool>), EditError> {
+        let mut rows: Rows = Vec::new();
+        let mut visual_kept: Vec<bool> = Vec::new();
+        let mut row = Vec::new();
+        let mut row_width = 0.0;
+        let mut row_all_kept = true;
+        let mut reflowing = false;
+        let mut at = 0;
+        while at < chars.len() {
+            let Some(item) = chars.get(at) else { break };
+            if item.0 == '\n' {
+                if reflowing {
+                    if row.last().is_some_and(|c: &(char, usize, String)| !c.0.is_whitespace()) {
+                        let space = (' ', item.1, item.2.clone());
+                        row_width += measure(std::slice::from_ref(&space))?;
+                        row.push(space);
+                    }
+                    at += 1;
+                    continue;
+                }
+                visual_kept.push(row_all_kept && !row.is_empty());
+                rows.push(std::mem::take(&mut row));
+                row_width = 0.0;
+                row_all_kept = true;
+                at += 1;
+                continue;
             }
-        }
-        let word = chars.get(at..end).unwrap_or_default();
-        let kept_word = kept_chars.get(at).copied().unwrap_or(false);
-        let w = if kept_word { 0.0 } else { measure(word)? };
-        if !row.is_empty() && !item.0.is_whitespace() && !kept_word && row_width + w > width + 0.5 {
-            while row.last().is_some_and(|c: &(char, usize, String)| c.0.is_whitespace()) {
-                row.pop();
+            let mut end = at + 1;
+            if !item.0.is_whitespace() {
+                while chars.get(end).is_some_and(|c| !c.0.is_whitespace()) {
+                    end += 1;
+                }
             }
-            rows.push(std::mem::take(&mut row));
-            row_width = 0.0;
+            let word = chars.get(at..end).unwrap_or_default();
+            let kept_word = !reflowing && kept_chars.get(at).copied().unwrap_or(false);
+            let w = if kept_word { 0.0 } else { measure(word)? };
+            if !row.is_empty() && !item.0.is_whitespace() && !kept_word && row_width + w > limit + 0.5 {
+                while row.last().is_some_and(|c: &(char, usize, String)| c.0.is_whitespace()) {
+                    row.pop();
+                }
+                visual_kept.push(false);
+                rows.push(std::mem::take(&mut row));
+                row_width = 0.0;
+                row_all_kept = true;
+                reflowing = true;
+            }
+            row.extend_from_slice(word);
+            row_width += w;
+            row_all_kept &= kept_word;
+            at = end;
         }
-        row.extend_from_slice(word);
-        row_width += w;
-        at = end;
+        if !row.is_empty() {
+            visual_kept.push(row_all_kept);
+            rows.push(row);
+        }
+        Ok((rows, visual_kept))
+    };
+    let (mut rows, mut visual_kept) = wrap(width)?;
+    // A paragraph that grows by rows would draw them over the text below it (the next
+    // paragraph's first row then looks bold). Then its rows may be condensed a little instead
+    // (to 80 % of their width, with horizontal scaling), and grow only by what that can't take.
+    let mut squeeze_rows = false;
+    if rows.len() > block.rows.len() && first.upright() && !block.rtl && !block.vertical {
+        let leading = block
+            .rows
+            .windows(2)
+            .filter_map(|r| {
+                Some((r[0].first().and_then(|i| lines.get(*i))?.origin.baseline - r[1].first().and_then(|i| lines.get(*i))?.origin.baseline).abs())
+            })
+            .rfind(|v| *v > 0.0)
+            .unwrap_or(first.size * 1.2);
+        let last = block.rows.last().and_then(|r| r.first()).and_then(|i| lines.get(*i)).unwrap_or(first);
+        let extra = (rows.len() - block.rows.len()) as f64;
+        let band = [block.rect[0], last.origin.baseline - leading * extra - last.size * 0.3, block.rect[2], last.rect[1]];
+        let below = lines.iter().enumerate().take(origin_of.len()).any(|(i, l)| {
+            origin_of.get(i) == Some(&i)
+                && !block.lines.contains(&i)
+                && !l.invisible
+                && l.rect[0] < band[2]
+                && l.rect[2] > band[0]
+                && l.rect[1] < band[3]
+                && l.rect[3] > band[1]
+        });
+        if below {
+            (rows, visual_kept) = wrap(width / 0.8)?;
+            squeeze_rows = true;
+        }
     }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    for row in &rows {
+    let is_kept = |row_index: usize| visual_kept.get(row_index).copied().unwrap_or(false);
+    for row in rows.iter().enumerate().filter(|(i, _)| !is_kept(*i)).map(|(_, r)| r) {
         let text: String = row.iter().map(|v| v.0).collect();
         // Each run is shaped on its own: a font or style change between two letters that join
         // would break them apart (a change at a space or between unjoined letters doesn't).
@@ -876,10 +935,10 @@ fn styled_rewrite(
             ));
         }
     }
-    let measured: Vec<_> = rows.iter().map(|r| measure(r)).collect::<Result<_, _>>()?;
+    let measured: Vec<_> = rows.iter().enumerate().map(|(i, r)| if is_kept(i) { Ok(0.0) } else { measure(r) }).collect::<Result<_, _>>()?;
     let mut shaped_runs = HashMap::new();
     let mut segment_advances = HashMap::new();
-    for (row_index, row) in rows.iter().enumerate() {
+    for (row_index, row) in rows.iter().enumerate().filter(|(i, _)| !is_kept(*i)) {
         let mut at = 0;
         while let Some(item) = row.get(at) {
             let mut end = at + 1;
@@ -934,7 +993,7 @@ fn styled_rewrite(
         .map(|(row_index, row)| {
             let (Some(source_row), Some(old)) = (block.rows.get(row_index), editor_rows.get(row_index)) else { return false };
             let text: String = row.iter().map(|c| c.0).collect();
-            row_kept.get(row_index).copied().unwrap_or(false)
+            is_kept(row_index)
                 && !row.is_empty()
                 && text.trim_end() == old.trim_end().replace(super::SOFT_HYPHEN, "")
                 && row.iter().all(|c| {
@@ -971,7 +1030,10 @@ fn styled_rewrite(
             baseline -= step;
             continue;
         }
-        let w = measured.get(row_index).copied().unwrap_or(0.0);
+        let natural = measured.get(row_index).copied().unwrap_or(0.0);
+        // A condensed row (see `squeeze_rows`) fits the paragraph's width.
+        let squeeze = if squeeze_rows && natural > width + 0.5 { (width / natural).clamp(0.8, 1.0) } else { 1.0 };
+        let w = natural * squeeze;
         let align = style.align.unwrap_or(if centered { crate::added::Align::Center } else { crate::added::Align::Left });
         let original_rect = block.rows.get(row_index).and_then(|row| row_rect(row, lines)).unwrap_or(block.rect);
         let left = if style.width.is_none() && style.align.is_none() { original_rect[0] } else { block.rect[0] };
@@ -1011,6 +1073,7 @@ fn styled_rewrite(
             if !shaped_runs.contains_key(&(row_index, pos)) {
                 state.scale *= calibration.get(&item.1).copied().unwrap_or(1.0);
             }
+            state.scale *= squeeze;
             if let Some([r, g, b]) = overrides.get(&item.1).and_then(|r| r.color).or(style.color) {
                 state.fill = vec![Op::new("rg", vec![n(r), n(g), n(b)])];
             }
@@ -1020,7 +1083,7 @@ fn styled_rewrite(
             tm[4] += ax;
             tm[5] += ay;
             let list = chunks.entry(target_index).or_default();
-            let mut segment_width = segment_advances.get(&(row_index, pos)).copied().unwrap_or(0.0);
+            let mut segment_width = segment_advances.get(&(row_index, pos)).copied().unwrap_or(0.0) * squeeze;
             if let Some(shaped) = shaped_runs.get(&(row_index, pos)).map(Shaped::run) {
                 let resource = glyph_resources.get(&(row_index, pos)).ok_or_else(|| EditError::Invalid("shaped font is missing".into()))?;
                 let mut properties = Dict::new();
