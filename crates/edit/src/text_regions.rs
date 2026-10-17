@@ -371,7 +371,7 @@ pub(super) fn rewrite_styled_block(
                 continue;
             }
             let source = lines.get(*index).unwrap_or(first);
-            for ch in draft.get(range.clone()).unwrap_or_default().chars().filter(|c| !c.is_whitespace()) {
+            for ch in draft.get(range.clone()).unwrap_or_default().chars().filter(|c| !c.is_whitespace() && *c != super::SOFT_HYPHEN) {
                 if !encodable(&metrics, source, ch.encode_utf8(&mut [0; 4])) {
                     let at = missing.iter().position(|(i, _)| {
                         lines.get(*i).is_some_and(|l| l.font == source.font && l.bold == source.bold && l.italic == source.italic)
@@ -405,7 +405,8 @@ pub(super) fn rewrite_styled_block(
     }
     for (range, index) in styled_spans {
         let source = lines.get(index).unwrap_or(first);
-        for ch in draft.get(range).unwrap_or_default().chars() {
+        // Soft hyphens are not drawn inside a row (the styled layout doesn't hyphenate).
+        for ch in draft.get(range).unwrap_or_default().chars().filter(|c| *c != super::SOFT_HYPHEN) {
             if ch == '\n' {
                 chars.push((ch, index, source.font.clone()));
                 continue;

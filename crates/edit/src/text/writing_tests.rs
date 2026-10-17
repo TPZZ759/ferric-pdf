@@ -1,5 +1,5 @@
-//! Regression tests for vertical text: fonts written vertically (`/WMode 1`, `Identity-V`) and
-//! columns of characters drawn one at a time.
+//! Regression tests for writing systems in Edit text: vertical text (fonts written vertically,
+//! `/WMode 1`, and columns drawn a character at a time), soft hyphens, symbols and complex scripts.
 
 use super::fidelity_tests::{content, page_with, reopen};
 use super::*;
@@ -93,7 +93,10 @@ fn a_column_drawn_a_character_at_a_time_is_retyped_in_the_page_s_own_codes() {
     let doc = reopen(&doc);
     let c = content(&doc);
     // Every character stays where it was drawn, in the font's code for its new character.
-    assert_eq!(c.split_whitespace().collect::<Vec<_>>().join(" "), "BT /F1 1 Tf 16 0 0 16 10 415 Tm <0004> Tj 0 -1.8 TD <0003> Tj T* <0002> Tj T* <0001> Tj ET");
+    assert_eq!(
+        c.split_whitespace().collect::<Vec<_>>().join(" "),
+        "BT /F1 1 Tf 16 0 0 16 10 415 Tm <0004> Tj 0 -1.8 TD <0003> Tj T* <0002> Tj T* <0001> Tj ET"
+    );
     let lines = text_lines(&doc, 0).unwrap();
     assert!(lines.len() == 1 && lines[0].text == "七丂丁一", "{lines:?}");
 }
@@ -121,4 +124,42 @@ fn removing_a_vertical_run_keeps_the_text_after_it_in_place() {
     clear_block(&mut doc, 0, 0).unwrap();
     let c = content(&reopen(&doc));
     assert!(c.contains("2000") && !c.contains("-2000"), "{c}");
+}
+
+// ---- soft hyphens ---------------------------------------------------------------------------
+
+#[test]
+fn wrapping_breaks_a_long_word_at_its_last_soft_hyphen_that_fits() {
+    let width = |s: &str| visible_soft(s).chars().count() as f64;
+    let t = "aa con\u{ad}sti\u{ad}tu\u{ad}tion\u{ad}al bb";
+    // "aa con-" fits seven, "aa consti-" does not: the break is after "con".
+    assert_eq!(wrap_soft(t, 7.0, 12.0, true, width), ["aa con\u{ad}", "sti\u{ad}tu\u{ad}tion\u{ad}al", "bb"]);
+    assert_eq!(wrap_soft(t, 10.0, 10.0, true, width), ["aa con\u{ad}sti\u{ad}", "tu\u{ad}tion\u{ad}al", "bb"]);
+    // Without a hyphen to draw, words break at spaces only.
+    assert_eq!(wrap_soft(t, 7.0, 12.0, false, width), wrap_widths(t, 7.0, 12.0, width));
+    assert_eq!(visible_soft("un\u{ad}be\u{ad}"), "unbe-");
+}
+
+#[test]
+fn a_rewrapped_paragraph_draws_soft_hyphens_only_where_it_breaks_and_reads_them_back() {
+    let mut doc = super::fidelity_tests::helvetica_page("BT /F1 12 Tf 14 TL 72 700 Td (aaaa bbbb cccc) Tj T* (dddd eeee) Tj ET");
+    let new = "aaaa bbbb un\u{ad}be\u{ad}liev\u{ad}ably dddd";
+    let edit = replace_block(&mut doc, 0, 0, new).unwrap();
+    assert_eq!(edit.substituted, None);
+    let doc = reopen(&doc);
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].text, new);
+    let lines = text_lines(&doc, 0).unwrap();
+    assert!(lines[0].text.ends_with("\u{ad}-") && lines.len() >= 2, "{lines:?}");
+    // No soft hyphen is drawn (WinAnsi 0xAD), and the break shows a hyphen.
+    let c = content(&doc);
+    let shown: Vec<u8> = pdfcraft_content::parse(c.as_bytes())
+        .ops
+        .iter()
+        .filter(|o| o.is("Tj"))
+        .filter_map(|o| o.operands.first().and_then(Object::as_string).map(|s| s.bytes.clone()))
+        .flatten()
+        .collect();
+    assert!(!shown.contains(&0xAD) && shown.contains(&b'-'), "{c}");
 }

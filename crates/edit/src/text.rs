@@ -2765,6 +2765,77 @@ fn wrap_widths(text: &str, first: f64, width: f64, advance: impl Fn(&str) -> f64
     out
 }
 
+/// The soft hyphen: where a word may be broken, shown only at a break.
+const SOFT_HYPHEN: char = '\u{ad}';
+
+/// What a line of a paragraph shows: its soft hyphens left out, and a hyphen at its end when it
+/// breaks at one.
+fn visible_soft(line: &str) -> String {
+    if !line.contains(SOFT_HYPHEN) {
+        return line.to_string();
+    }
+    let mut out: String = line.chars().filter(|c| *c != SOFT_HYPHEN).collect();
+    if line.ends_with(SOFT_HYPHEN) {
+        out.push('-');
+    }
+    out
+}
+
+/// [`wrap_widths`], also breaking a word that doesn't fit at its last soft hyphen that lets the
+/// line fit (when `hyphenate`): that line then ends with the soft hyphen, which `advance` (and the
+/// drawing) take as a hyphen. A word that can't be broken to fit starts a line of its own.
+fn wrap_soft(text: &str, first: f64, width: f64, hyphenate: bool, advance: impl Fn(&str) -> f64) -> Vec<String> {
+    if !hyphenate || !text.contains(SOFT_HYPHEN) {
+        return wrap_widths(text, first, width, advance);
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let join = |line: &str, word: &str| if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+    for word in text.split(paragraph_separator).filter(|word| !word.is_empty()) {
+        let mut word = word.to_string();
+        // Each pass places the word, breaks a piece off it, or ends the line: a bounded number.
+        for _ in 0..word.len().saturating_mul(2).saturating_add(2) {
+            let limit = if out.is_empty() { first } else { width };
+            let candidate = join(&line, &word);
+            if advance(&candidate) <= limit {
+                line = candidate;
+                word.clear();
+                break;
+            }
+            // The longest piece up to a soft hyphen that still fits.
+            let piece = word
+                .char_indices()
+                .filter(|(_, c)| *c == SOFT_HYPHEN)
+                .map(|(at, c)| at + c.len_utf8())
+                .rev()
+                .find(|&end| word.get(..end).is_some_and(|head| advance(&join(&line, head)) <= limit));
+            match piece {
+                Some(end) => {
+                    let (head, tail) = (word.get(..end).unwrap_or_default().to_string(), word.get(end..).unwrap_or_default().to_string());
+                    out.push(join(&line, &head));
+                    line.clear();
+                    word = tail;
+                    if word.is_empty() {
+                        break;
+                    }
+                }
+                None if line.is_empty() => {
+                    line = std::mem::take(&mut word);
+                    break;
+                }
+                None => out.push(std::mem::take(&mut line)),
+            }
+        }
+        if !word.is_empty() {
+            line = join(&line, &word);
+        }
+    }
+    if !line.is_empty() || out.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
 /// Replace paragraph `block` (an index into [`text_blocks`]) with `text`, rewrapped to the
 /// paragraph's width with its line spacing. The paragraph keeps its first line's position, font
 /// (or Helvetica when the font can't show the text), size and colour.
@@ -2996,8 +3067,11 @@ fn edit_block(
     let metrics = fonts_res.get(font_name.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).map(|d| Metrics::from_dict(doc, &d));
     // Typed in logical order; each line is drawn in display order (right-to-left runs reversed,
     // Arabic letters joined).
-    let shown_of = |s: &str| crate::bidi::display(s);
+    // Soft hyphens (U+00AD) are never drawn inside a line: a line that breaks at one ends in a
+    // hyphen instead (see [`wrap_soft`]).
+    let shown_of = |s: &str| crate::bidi::display(&visible_soft(s));
     let shown_text = shown_of(&text);
+    let soft = text.contains(SOFT_HYPHEN);
     let own_style = style.family.is_none() && style.bold.is_none();
     // A vertical column may also show what the page shows in its font (a subset's codes).
     let reuse = own_style
@@ -3113,11 +3187,14 @@ fn edit_block(
         && rest.is_finite()
         && -rest > 1.0
     {
-        (-rest).min(width * 0.8)
+        // The first line keeps at least an em to start in.
+        (-rest).min((width - size * k).max(width * 0.8))
     } else {
         0.0
     };
-    let wrapped = if vertical { vec![text.clone()] } else { wrap_widths(&text, width - indent + 0.5, width + 0.5, advance) };
+    // A line may break at a soft hyphen when the font that draws the paragraph has a hyphen.
+    let hyphen = soft && !rtl && if reuse { metrics.as_ref().is_some_and(|m| source_encodes(m, "-")) } else { !mixed && fallback_for.contains('-') };
+    let wrapped = if vertical { vec![text.clone()] } else { wrap_soft(&text, width - indent + 0.5, width + 0.5, hyphen, advance) };
     let mut substituted = None;
     // A font a graphics state set is written into the page's fonts when the paragraph shows it.
     let new_font = !reuse || fonts_res.iter().any(|(name, _)| name.starts_with(GS_FONT));
@@ -3280,6 +3357,14 @@ fn edit_block(
             block_ops.push(Op::new("Tw", vec![n(tw)]));
             tw_set = tw;
         }
+        // What a line with soft hyphens reads, which its glyphs don't show: the hyphens, and the
+        // hyphen it breaks at (as `text_lines` reads a hyphenated row, and as browsers write it).
+        let logical = line.contains(SOFT_HYPHEN).then(|| if line.ends_with(SOFT_HYPHEN) { format!("{line}-") } else { line.clone() });
+        if let Some(t) = &logical {
+            let mut properties = Dict::new();
+            properties.set(b"ActualText".to_vec(), Object::String(PdfString::text(t)));
+            block_ops.push(Op::new("BDC", vec![Object::name("Span"), Object::Dict(properties)]));
+        }
         for (own, piece) in runs_of(line) {
             match metrics.as_ref().filter(|_| own) {
                 Some(m) => {
@@ -3299,6 +3384,9 @@ fn edit_block(
                     }
                 }
             }
+        }
+        if logical.is_some() {
+            block_ops.push(Op::new("EMC", vec![]));
         }
         let w = (advance(line) + (tw - state.word_spacing) * spaces as f64 * o_state.scale * kx) / kx;
         underlines.push((dx, dx + w, -(i as f64) * lead - size * 0.12));
