@@ -494,8 +494,15 @@ type Part = (usize, (f32, f32));
 /// Doubtful parts of lines every other model reads before the rest are read only by those that
 /// won some ([`Ocr::mix`]).
 const MIX_SAMPLE: usize = 4;
-/// Lines [`AUTO`] reads with every model to tell which script a page is in.
-const AUTO_SAMPLE: usize = 10;
+/// Lines [`AUTO`] reads with every model to tell which script a page is in (the widest), and how
+/// much of each: its middle, this many line heights long (a few words tell a script as well as
+/// a whole line, at a fraction of the cost with eleven models).
+const AUTO_SAMPLE: usize = 6;
+const AUTO_HEIGHTS: f32 = 14.0;
+/// How sure the main model must read a line for [`AUTO`] to try only the packs of scripts
+/// whose letters pass for Latin ones ([`LATIN_LOOK_ALIKES`]) on a page it reads so.
+const AUTO_SURE: f32 = 0.9;
+const LATIN_LOOK_ALIKES: [Script; 3] = [Script::EastSlavic, Script::Cyrillic, Script::Greek];
 /// The script packs [`AUTO`] tries, in order: on a tie the earlier wins, so Russian, Ukrainian
 /// and Belarusian come before the other Cyrillic alphabets.
 const AUTO_ORDER: [Script; 10] = [
@@ -607,8 +614,10 @@ impl Ocr {
             boxes = detector.detect(img, 2.0).map_err(OcrError::Recognize)?;
         }
         let crops: Vec<rec::Crop> = boxes.iter().map(rec::Crop::new).collect();
-        let script = match chosen {
-            Some(s) => s,
+        // A page the main model reads surely (detected Latin or CJK) is read as one in a
+        // language chosen for it would be: the doubtful parts of its lines only, not all.
+        let (script, sure) = match chosen {
+            Some(s) => (s, false),
             None => self.detect_script(img, &crops, &main)?,
         };
         let recognizer = if script == Script::Main { main.clone() } else { self.recognizer(script)? };
@@ -645,7 +654,7 @@ impl Ocr {
             })
             .collect();
         if options.mixed_scripts {
-            self.mix(img, &crops, &mut reads, script, &main, auto)?;
+            self.mix(img, &crops, &mut reads, script, &main, auto && !sure)?;
         }
         let (mut rtl_lines, mut ltr_lines) = (0usize, 0usize);
         let lines: Vec<Line> = reads
@@ -790,17 +799,41 @@ impl Ocr {
 
     /// The script of a page, from a sample of its widest lines read with the main model and every
     /// installed script pack: the model that reads most of them (by width) surest, in a script it
-    /// owns. Lines in other scripts are then read by their own models ([`Ocr::mix`]).
-    fn detect_script(&self, img: &image::Rgb, crops: &[rec::Crop], main: &Arc<rec::Recognizer>) -> Result<Script, OcrError> {
+    /// owns. Lines in other scripts are then read by their own models ([`Ocr::mix`]). Also
+    /// whether the main model read the sample surely (then only the packs of Latin look-alike
+    /// scripts are asked, and the main model won).
+    fn detect_script(&self, img: &image::Rgb, crops: &[rec::Crop], main: &Arc<rec::Recognizer>) -> Result<(Script, bool), OcrError> {
         let mut order: Vec<usize> = (0..crops.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(crops.get(i).map_or(0, |c| c.width)));
-        let sample: Vec<rec::Crop> = order.iter().take(AUTO_SAMPLE).filter_map(|&i| crops.get(i).copied()).collect();
+        let sample: Vec<rec::Crop> = order
+            .iter()
+            .take(AUTO_SAMPLE)
+            .filter_map(|&i| crops.get(i).copied())
+            .map(|c| if c.along_text() { c.middle(AUTO_HEIGHTS) } else { c })
+            .collect();
+        // Votes count each line by its full width.
+        let widths: Vec<usize> = order.iter().take(AUTO_SAMPLE).filter_map(|&i| crops.get(i).map(|c| c.width)).collect();
         if sample.is_empty() {
-            return Ok(Script::Main);
+            return Ok((Script::Main, false));
         }
         let installed = self.installed();
-        let mut readings: Vec<(Script, Vec<rec::LineRead>)> = vec![(Script::Main, main.read(img, &sample).map_err(OcrError::Recognize)?)];
-        for s in AUTO_ORDER.into_iter().filter(|s| installed.contains(s)) {
+        let first = main.read(img, &sample).map_err(OcrError::Recognize)?;
+        // Read surely by the main model in a script it owns (Latin, CJK) across most of the
+        // sample, the page can only be in a script whose letters pass for Latin ones (Cyrillic,
+        // Greek): the other packs would read it worse, and aren't asked.
+        let sure: usize = first
+            .iter()
+            .zip(&widths)
+            .filter(|(l, _)| {
+                l.confidence >= AUTO_SURE
+                    && mixed::writing_of(l.glyphs.iter().map(|g| g.text.as_str()))
+                        .is_some_and(|w| mixed::owners(w, &installed).contains(&Script::Main))
+            })
+            .map(|(_, w)| *w)
+            .sum();
+        let look_alikes = sure * 5 >= widths.iter().sum::<usize>() * 4;
+        let mut readings: Vec<(Script, Vec<rec::LineRead>)> = vec![(Script::Main, first)];
+        for s in AUTO_ORDER.into_iter().filter(|s| installed.contains(s) && (!look_alikes || LATIN_LOOK_ALIKES.contains(s))) {
             readings.push((s, self.recognizer(s)?.read(img, &sample).map_err(OcrError::Recognize)?));
         }
         // Each line votes (by its width) for the model that reads it surest in a script it owns;
@@ -823,11 +856,12 @@ impl Ocr {
             if let Some((s, _)) = best
                 && let Some(v) = votes.iter_mut().find(|v| v.0 == s)
             {
-                v.1 += crop.width;
+                v.1 += widths.get(j).copied().unwrap_or(crop.width);
             }
         }
         // The first with the most votes: the main model on a tie.
-        Ok(votes.iter().fold((Script::Main, 0usize), |best, &(s, v)| if v > best.1 { (s, v) } else { best }).0)
+        let script = votes.iter().fold((Script::Main, 0usize), |best, &(s, v)| if v > best.1 { (s, v) } else { best }).0;
+        Ok((script, look_alikes && script == Script::Main))
     }
 }
 
@@ -835,6 +869,9 @@ impl Ocr {
 const ORIENT_SAMPLE: usize = 4;
 /// …found on a copy at most this many pixels on its longer side.
 const ORIENT_SIDE: f32 = 1600.0;
+/// How sure some model's reading of a page the usual way up must be for it to be taken as the
+/// right way up without reading it turned.
+const ORIENT_SURE: f32 = 0.9;
 /// How much surer the reading of a turned page must be than the upright one's.
 const ORIENT_MARGIN: f32 = 0.1;
 
@@ -874,11 +911,20 @@ fn orientation(
         return Ok(0);
     }
     // Otherwise each way up is read by every model at hand (with the language detected, the
-    // page may be in any script), and the surest reading counts.
-    let (mut up, mut turned) = (first, score(reader, other)?);
-    for r in others()? {
-        up = up.max(score(&r, usual)?);
-        turned = turned.max(score(&r, other)?);
+    // page may be in any script), and the surest reading counts; the usual way first, and when
+    // some model reads it surely (a page in another script, read the right way up) that is how
+    // the page reads, with no model reading it turned.
+    let others = others()?;
+    let mut up = first;
+    for r in &others {
+        up = up.max(score(r, usual)?);
+    }
+    if !sideways && up >= ORIENT_SURE {
+        return Ok(usual);
+    }
+    let mut turned = score(reader, other)?;
+    for r in &others {
+        turned = turned.max(score(r, other)?);
     }
     Ok(if turned > up + ORIENT_MARGIN { other } else { usual })
 }
