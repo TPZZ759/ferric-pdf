@@ -2789,6 +2789,20 @@ pub(crate) fn rewrite_block_with_limit(
     style: &BlockStyle,
     max_glyphs: usize,
 ) -> Result<LineEdit, EditError> {
+    edit_block(doc, page, block, text, style, max_glyphs, true)
+}
+
+/// [`rewrite_block_with_limit`]; `patch` lets words changed without a change of style be patched
+/// in place (else the paragraph is laid out again).
+fn edit_block(
+    doc: &mut Document,
+    page: usize,
+    block: usize,
+    text: Option<&str>,
+    style: &BlockStyle,
+    max_glyphs: usize,
+    patch: bool,
+) -> Result<LineEdit, EditError> {
     let lines = text_lines(doc, page)?;
     let blocks = group_blocks(&lines);
     let b = blocks.get(block).cloned().ok_or_else(|| EditError::Invalid(format!("page {} has no paragraph {}", page + 1, block + 1)))?;
@@ -2817,34 +2831,49 @@ pub(crate) fn rewrite_block_with_limit(
     // Changing words without changing the style: unchanged text changes nothing, and words of one
     // line are patched in place (each run keeping its style); anything else is rewrapped.
     // Explicit row breaks (`\n`) are laid out by the styled path.
-    if *style == BlockStyle::default()
+    if patch
+        && *style == BlockStyle::default()
         && let Some(new) = text.filter(|t| !t.contains('\n'))
     {
         let new = words(new);
         let crop = page_dict(doc, page)?.crop(doc);
+        let before = doc.clone();
+        // A patch can move runs apart (or together) past where the page's runs are grouped into
+        // lines and paragraphs: a word set wider in a table cell, say. The paragraph should still
+        // read as one afterwards; when it doesn't, it is laid out again instead if that keeps it
+        // one paragraph in its own fonts, and the patch stays otherwise (it changes the least).
+        let keeps =
+            |doc: &Document| -> Result<bool, EditError> { Ok(group_blocks(&text_lines(doc, page)?).iter().any(|after| words(&after.text) == new)) };
+        let settle = |doc: &mut Document, edit: LineEdit| -> Result<LineEdit, EditError> {
+            if keeps(doc)? {
+                return Ok(edit);
+            }
+            let mut again = before.clone();
+            match edit_block(&mut again, page, block, text, style, max_glyphs, false) {
+                Ok(laid_out) if laid_out.substituted.is_none() && keeps(&again)? => {
+                    *doc = again;
+                    Ok(laid_out)
+                }
+                _ => Ok(edit),
+            }
+        };
         if !b.vertical
             && let Some((index, line_text, limit)) = one_line_change(&lines, &b, &new, crop)
             && let Some(edit) = patched_line(doc, page, &lines, index, &line_text, Some(limit))?
         {
-            return Ok(edit);
+            return settle(doc, edit);
         }
         // Words replaced in place in several runs (two words of different runs swapped): each run
-        // is patched with its own words, keeping its style; when one can't be, or the runs would
-        // then no longer read as one paragraph (runs set apart in table cells), nothing changes.
+        // is patched with its own words, keeping its style; when one can't be, nothing changes.
         if !b.vertical
             && let Some(changes) = {
                 let streams = content_streams(doc, &page_dict(doc, page)?.dict);
                 let ops = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>()).parse().ops;
                 in_place_changes(&lines, &b, &new, crop, &ops).filter(|c| c.len() > 1)
             }
+            && let Some(edit) = patched_lines(doc, page, &lines, &changes)?
         {
-            let before = doc.clone();
-            if let Some(edit) = patched_lines(doc, page, &lines, &changes)? {
-                if group_blocks(&text_lines(doc, page)?).iter().any(|after| words(&after.text) == new) {
-                    return Ok(edit);
-                }
-                *doc = before;
-            }
+            return settle(doc, edit);
         }
     }
     let members: Vec<&TextLine> = b.lines.iter().map(|i| &lines[*i]).collect();

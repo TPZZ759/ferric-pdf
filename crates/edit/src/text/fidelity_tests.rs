@@ -660,3 +660,53 @@ endstream", cmap.len()),
     let shown: Vec<Vec<u8>> = ops.iter().filter(|o| o.is("Tj")).filter_map(|o| o.operands.first()?.as_string().map(|s| s.bytes.clone())).collect();
     assert!(shown.contains(&vec![0, b'x', 0, b'y', 0, b'z']), "{shown:?}");
 }
+
+#[test]
+fn a_tagged_actual_text_span_replaced_whole_keeps_its_mcid_around_the_new_text() {
+    // The span (MCID 1, which the structure tree refers to) reads "Hello world" through its
+    // /ActualText; retyped whole, the span stays around the new text and its /ActualText reads the
+    // new words (an untagged /ActualText-only span still goes, see the ligature test above).
+    let mut doc = helvetica_page(
+        "/P <</MCID 0>> BDC BT /F1 12 Tf 72 700 Td (Intro) Tj ET EMC \
+         /Span <</MCID 1 /ActualText (Hello world)>> BDC BT /F1 12 Tf 72 650 Td (Hel) Tj (lo wor) Tj (ld) Tj ET EMC",
+    );
+    let lines = text_lines(&doc, 0).unwrap();
+    let span = lines.iter().position(|l| l.text == "Hello world").unwrap();
+    replace_line(&mut doc, 0, span, "Hi there").unwrap();
+    let doc = reopen(&doc);
+    let texts: Vec<String> = text_lines(&doc, 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert_eq!(texts, ["Intro", "Hi there"]);
+    let ops = pdfcraft_content::parse(content(&doc).as_bytes()).ops;
+    let bdc =
+        ops.iter().position(|o| o.is("BDC") && o.operands.get(1).and_then(Object::as_dict).and_then(|d| d.get(b"MCID")) == Some(&Object::Int(1)));
+    let bdc = bdc.unwrap_or_else(|| panic!("MCID 1 went: {}", content(&doc)));
+    // It held exactly the replaced words: its /ActualText reads the new ones.
+    let props = ops[bdc].operands[1].as_dict().unwrap();
+    assert_eq!(props.get(b"ActualText").and_then(|t| t.as_string()).map(|t| t.to_text()).as_deref(), Some("Hi there"), "{props:?}");
+    // The new words are shown inside the span, before its EMC.
+    let emc = ops.iter().skip(bdc).position(|o| o.is("EMC")).unwrap() + bdc;
+    let inside: Vec<u8> = ops[bdc..emc]
+        .iter()
+        .filter(|o| o.is("Tj") || o.is("TJ"))
+        .flat_map(|o| o.operands.iter().flat_map(|x| x.as_array().cloned().unwrap_or_else(|| vec![x.clone()])))
+        .filter_map(|x| x.as_string().map(|s| s.bytes.clone()))
+        .flatten()
+        .collect();
+    assert_eq!(String::from_utf8_lossy(&inside).replace(' ', ""), "Hithere", "{}", content(&doc));
+}
+
+#[test]
+fn a_patch_that_would_split_its_paragraph_lays_it_out_again() {
+    // Letters centred in table cells (each its own text object), close enough to read as one
+    // line. Swapping the narrow "l" and the wide "m" in place would leave a gap too wide after
+    // the "l" for the line to hold together; the paragraph is laid out again instead, and reads as
+    // one paragraph with the new text.
+    let mut doc = helvetica_page(
+        "BT /F1 16 Tf 439.37 524 Td (l) Tj ET BT /F1 16 Tf 466.4 524 Td (m) Tj ET BT /F1 16 Tf 500.5 524 Td (n) Tj ET BT /F1 16 Tf 532.4 524 Td (o) Tj ET",
+    );
+    assert_eq!(text_blocks(&doc, 0).unwrap().iter().map(|b| b.text.clone()).collect::<Vec<_>>(), ["l m n o"]);
+    replace_block(&mut doc, 0, 0, "m l n o").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_blocks(&doc, 0).unwrap().iter().map(|b| b.text.clone()).collect::<Vec<_>>(), ["m l n o"]);
+    assert!(text_lines(&doc, 0).unwrap().iter().all(|l| l.font == "F1"));
+}

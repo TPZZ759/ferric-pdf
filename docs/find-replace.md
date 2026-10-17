@@ -47,12 +47,13 @@ A replacement is one line: line breaks in it become spaces.
 ## Tagged PDFs
 
 Replacing text inside tagged marked content (`/P <</MCID n>> BDC … EMC`) keeps the `BDC`/`EMC`
-and the `/MCID` around the new text, and the page's `/StructParents`. One case does not: a run of
-text wrapped in an `/ActualText` span (`/Span <</MCID n /ActualText (…)>> BDC … EMC`) whose words
-are all replaced is deleted *with* its `BDC`/`EMC` by the line patcher (`crates/edit/src/text/patch.rs`,
-the `gone_spans` handling), so the structure tree's reference to that MCID dangles and the new
-text is untagged. Find and replace reports this in `warnings` (and in the panel's status) rather
-than hiding it; fixing it belongs to the line patcher.
+and the `/MCID` around the new text, and the page's `/StructParents`. An `/ActualText` span
+(`/Span <</MCID n /ActualText (…)>> BDC … EMC`) whose words are all replaced stays around the new
+text with its `/MCID`; its `/ActualText` reads the new words when the span held exactly the
+replaced ones (a ligature or replacement span), and is removed otherwise. A span that carried only
+`/ActualText` (no tag reference) goes with the words it replaced. Should marked content still be
+lost with the text it tagged (a paragraph rewritten whole), find and replace reports it in
+`warnings` (and in the panel's status) rather than hiding it.
 
 ## Headless
 
