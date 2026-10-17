@@ -52,3 +52,8 @@ Brute-force page search (poppler-395 fuzzed: a lost page tree and three comments
 pages, so the viewer and the editor disagreed on the page count and every edit failed): hayro-syntax
 `Page::new` in brute-force mode takes only `/Type /Page` dictionaries (annotations have `/Contents`
 too). Test: pdfcraft-render `raster::tests::a_lost_page_tree_is_rebuilt_from_page_objects_only`.
+
+Decode hint rounding (pdf.js issue 19517: a 12608 × 16806 px JPEG 2000 at 18 dpi peaked at 2.8 GB):
+hayro `decode_hint` rounds the device size down, so a pixel's fraction no longer costs the JPEG 2000
+decoder a resolution level (0.7 GB). Test: `cargo test -p hayro`
+`decode_hint_tests::hints_are_device_sizes_rounded_down_and_ignore_the_position`.
