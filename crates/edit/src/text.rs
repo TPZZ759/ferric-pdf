@@ -28,6 +28,8 @@ mod grouping_tests;
 mod patch;
 #[path = "text_regions.rs"]
 mod regions;
+#[cfg(test)]
+mod rewrite_tests;
 mod spacing;
 mod structure;
 #[cfg(test)]
@@ -273,7 +275,10 @@ impl TextState {
         }
         v.push(Op::new("Tc", vec![n(self.char_spacing)]));
         v.push(Op::new("Tw", vec![n(self.word_spacing)]));
-        v.push(Op::new("Tz", vec![n(self.scale * 100.0)]));
+        // A hair away from 100 is 100 (rounding of a measured fit): Acrobat draws any other
+        // horizontal scaling unhinted, visibly heavier.
+        let scale = self.scale * 100.0;
+        v.push(Op::new("Tz", vec![n(if (scale - 100.0).abs() < 0.05 { 100.0 } else { scale })]));
         v.push(Op::new("TL", vec![n(self.leading)]));
         v.push(Op::new("Ts", vec![n(self.rise)]));
         if (0..=7).contains(&self.render) {
@@ -1443,14 +1448,30 @@ fn own_encode(m: &Metrics, text: &str) -> Option<Vec<u8>> {
     if let Some(bytes) = m.encode(text) {
         return Some(bytes);
     }
-    let mut out = Vec::new();
-    for c in text.chars() {
+    let single = |c: char| {
         let mut buf = [0u8; 4];
-        let bytes = m.encode(c.encode_utf8(&mut buf)).or_else(|| {
+        m.encode(c.encode_utf8(&mut buf)).or_else(|| {
             let mut others = crate::bidi::isolated_letter(c).into_iter().chain(crate::bidi::same_glyph(c)).chain(crate::bidi::stand_ins_for(c));
             others.find_map(|other| m.encode(other.encode_utf8(&mut [0u8; 4])))
-        })?;
-        out.extend(bytes);
+        })
+    };
+    // A subset may have a letter only inside a ligature glyph ("fi" in "figures"): such letters
+    // are shown with that glyph, as the page shows them.
+    if let Some(all) = text.chars().map(single).collect::<Option<Vec<_>>>() {
+        return Some(all.concat());
+    }
+    let ligatures = m.ligatures();
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let lig = ligatures.iter().find(|(t, _)| rest.starts_with(t.as_str()) && t.chars().any(|l| single(l).is_none()));
+        if let Some((t, bytes)) = lig {
+            out.extend_from_slice(bytes);
+            rest = rest.get(t.len()..).unwrap_or_default();
+            continue;
+        }
+        out.extend(single(c)?);
+        rest = rest.get(c.len_utf8()..).unwrap_or_default();
     }
     Some(out)
 }
@@ -2981,7 +3002,9 @@ fn coincident_ops(lines: &[TextLine], members: &[&TextLine]) -> std::collections
     for l in lines {
         // Overlap is measured between the lines' own (frame-aligned) boxes: the bounding boxes of
         // neighbouring lines of rotated text overlap, the lines themselves don't.
-        let covered = members.iter().any(|m| shared_area(m, l) > 0.5);
+        // Only copies of the members (the same text drawn over them: fake bold, shadows) go with
+        // them: other text under or over them (a text box over body text) stays.
+        let covered = members.iter().any(|m| m.text.trim() == l.text.trim() && shared_area(m, l) > 0.5);
         if covered {
             drop.extend(l.ops.iter().copied());
         }
@@ -3309,9 +3332,12 @@ fn edit_block(
     // Changing words without changing the style: unchanged text changes nothing, and words of one
     // line are patched in place (each run keeping its style); anything else is rewrapped.
     // Explicit row breaks (`\n`) are laid out by the styled path.
+    // The editor's text keeps the paragraph's rows: with as many rows as before, the words are
+    // what changed (each row keeps its break), and they are patched in place as typed ones are.
+    let rows_kept = |t: &str| !t.contains('\n') || t.split('\n').count() == b.editor_text.split('\n').count();
     if patch
         && *style == BlockStyle::default()
-        && let Some(new) = text.filter(|t| !t.contains('\n'))
+        && let Some(new) = text.filter(|t| rows_kept(t))
     {
         let new = words(new);
         let crop = page_dict(doc, page)?.crop(doc);

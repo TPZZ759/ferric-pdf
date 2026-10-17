@@ -1,0 +1,170 @@
+//! Rewriting a paragraph touches only what changed: unchanged rows keep their operators, new
+//! text stays in its run's marked-content sequence, other text under the paragraph stays, and no
+//! near-identity horizontal scaling is written.
+
+use super::grouping_tests::{FONTS, fonts, page, pdf};
+use super::*;
+
+/// The page's text-showing operators with the marked-content id they are inside (the innermost
+/// one with an MCID) and whether they are inside a text object; panics on a nested `BT`.
+fn shows(doc: &Document) -> Vec<(Option<i64>, String)> {
+    let p = page_dict(doc, 0).unwrap();
+    let data: Vec<u8> = content_streams(doc, &p.dict).into_iter().flat_map(|(_, d)| d).collect();
+    let mut marks: Vec<Option<i64>> = Vec::new();
+    let mut in_text = false;
+    let mut out = Vec::new();
+    for op in pdfcraft_content::parse(&data).ops {
+        match op.op.as_slice() {
+            b"BDC" => marks.push(op.operands.get(1).and_then(Object::as_dict).and_then(|d| d.get(b"MCID")).and_then(Object::as_int)),
+            b"BMC" => marks.push(None),
+            b"EMC" => {
+                marks.pop();
+            }
+            b"BT" => {
+                assert!(!in_text, "nested text object");
+                in_text = true;
+            }
+            b"ET" => in_text = false,
+            b"q" | b"Q" | b"cm" | b"re" | b"m" | b"l" | b"S" | b"f" => assert!(!in_text, "{} inside a text object", String::from_utf8_lossy(&op.op)),
+            b"Tj" | b"TJ" => {
+                assert!(in_text);
+                let text = match op.operands.first() {
+                    Some(Object::String(s)) => String::from_utf8_lossy(&s.bytes).into_owned(),
+                    Some(Object::Array(a)) => a
+                        .iter()
+                        .filter_map(|x| match x {
+                            Object::String(s) => Some(String::from_utf8_lossy(&s.bytes).into_owned()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => String::new(),
+                };
+                out.push((marks.iter().rev().find_map(|m| *m), text));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn tagged(content: &str, parent_tree: &str, elements: &[&str]) -> Document {
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 8 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources {FONTS} /StructParents 0 >>"),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+    ];
+    objs.extend(fonts());
+    objs.push(format!("<< /Type /StructTreeRoot /ParentTree << /Nums [0 {parent_tree}] >> >>"));
+    objs.extend(elements.iter().map(|e| e.to_string()));
+    pdf(&objs)
+}
+
+#[test]
+fn a_rewritten_paragraph_stays_in_its_own_tag_and_keeps_its_unchanged_rows() {
+    // Chrome: each block's content in its own /NonStruct marked content, outside the text objects.
+    let content = "/NonStruct << /MCID 0 >> BDC BT /F2 18 Tf 50 700 Td (Heading) Tj ET EMC \
+                   /NonStruct << /MCID 1 >> BDC BT /F1 12 Tf 50 670 Td (First row of the body) Tj ET \
+                   BT /F1 12 Tf 50 655 Td (second row of it) Tj ET EMC";
+    let mut doc = tagged(
+        content,
+        "[9 0 R 10 0 R]",
+        &["<< /Type /StructElem /S /H1 /P 8 0 R /Pg 3 0 R /K 0 >>", "<< /Type /StructElem /S /P /P 8 0 R /Pg 3 0 R /K 1 >>"],
+    );
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["Heading", "First row of the body second row of it"]);
+    let draft = format!("{}\nand a third row", blocks[1].editor_text);
+    rewrite_block(&mut doc, 0, 1, Some(&draft), &BlockStyle::default()).unwrap();
+    let after = shows(&doc);
+    // The heading keeps only its own text; every body row is in the body's tag.
+    assert_eq!(after.iter().filter(|(m, _)| *m == Some(0)).map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["Heading"]);
+    let body: Vec<&str> = after.iter().filter(|(m, _)| *m == Some(1)).map(|(_, t)| t.as_str()).collect();
+    assert_eq!(body, ["First row of the body", "second row of it", "and a third row"], "{after:?}");
+    // The unchanged rows were not written again: their operators are the source's own.
+    let p = page_dict(&doc, 0).unwrap();
+    let data = String::from_utf8_lossy(&content_streams(&doc, &p.dict).into_iter().flat_map(|(_, d)| d).collect::<Vec<u8>>()).into_owned();
+    assert!(data.contains("BT /F1 12 Tf 50 670 Td (First row of the body) Tj ET"), "{data}");
+    assert!(data.contains("BT /F1 12 Tf 50 655 Td (second row of it) Tj ET"), "{data}");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert!(lines.iter().any(|l| l.text == "and a third row" && (l.origin_baseline() - 640.0).abs() < 0.01));
+}
+
+#[test]
+fn text_rewritten_inside_a_text_object_stays_in_its_marked_content() {
+    // LaTeX-style tagging: the marked content opens inside the text object.
+    let content = "BT /F1 12 Tf /P << /MCID 0 >> BDC 50 700 Td (Alpha paragraph text) Tj EMC \
+                   /P << /MCID 1 >> BDC 0 -40 Td (Beta paragraph text) Tj EMC ET";
+    let mut doc = tagged(
+        content,
+        "[9 0 R 10 0 R]",
+        &["<< /Type /StructElem /S /P /P 8 0 R /Pg 3 0 R /K 0 >>", "<< /Type /StructElem /S /P /P 8 0 R /Pg 3 0 R /K 1 >>"],
+    );
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.len(), 2);
+    rewrite_block(&mut doc, 0, 1, Some("Beta paragraph changed\nand more"), &BlockStyle::default()).unwrap();
+    let after = shows(&doc);
+    assert_eq!(after.iter().filter(|(m, _)| *m == Some(0)).map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["Alpha paragraph text"]);
+    assert!(after.iter().filter(|(_, t)| t.contains("changed") || t.contains("more")).all(|(m, _)| *m == Some(1)), "{after:?}");
+    let texts: Vec<String> = text_lines(&doc, 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert!(texts.contains(&"Alpha paragraph text".to_string()), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("changed")) && texts.iter().any(|t| t.contains("and more")), "{texts:?}");
+}
+
+#[test]
+fn rewriting_a_text_box_keeps_the_body_text_under_it() {
+    // A Word text box drawn over body text: editing the box must not erase the words under it.
+    let mut doc = page(
+        "BT /F1 12 Tf 50 700 Td (Body text runs under the box here) Tj ET \
+         q 1 1 1 rg 100 692 90 24 re f Q \
+         BT /F2 12 Tf 102 701 Td (Box label) Tj ET",
+    );
+    let blocks = text_blocks(&doc, 0).unwrap();
+    let index = blocks.iter().position(|b| b.text == "Box label").unwrap();
+    rewrite_block(&mut doc, 0, index, Some("Box label\nsecond"), &BlockStyle::default()).unwrap();
+    let texts: Vec<String> = text_lines(&doc, 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert!(texts.contains(&"Body text runs under the box here".to_string()), "{texts:?}");
+    assert!(texts.contains(&"second".to_string()), "{texts:?}");
+}
+
+#[test]
+fn horizontal_scaling_a_hair_from_100_is_written_as_100() {
+    let state = TextState {
+        font: None,
+        char_spacing: 0.0,
+        word_spacing: 0.0,
+        scale: 0.999_999,
+        leading: 0.0,
+        rise: 0.0,
+        render: 0,
+        fill: Vec::new(),
+        stroke: Vec::new(),
+        line_width: None,
+    };
+    let tz = |s: &TextState| s.ops().into_iter().find(|o| o.is("Tz")).and_then(|o| o.num(0)).unwrap();
+    assert_eq!(tz(&state), 100.0);
+    assert!((tz(&TextState { scale: 1.0137, ..state.clone() }) - 101.37).abs() < 1e-9);
+}
+
+#[test]
+fn letters_a_subset_has_only_in_a_ligature_are_shown_with_it() {
+    // Chrome subsets draw "fi" as one glyph and have no "f" or "i" of their own: "figures" is
+    // still shown in the font (and measured), not in a fallback face.
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def 1 begincodespacerange <00> <FF> endcodespacerange \
+                6 beginbfchar <01> <00660069> <02> <0067> <03> <0075> <04> <0072> <05> <0065> <06> <0073> endbfchar endcmap end end";
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+Some /FirstChar 1 /LastChar 6 /Widths [556 500 500 333 444 389] /ToUnicode 6 0 R >>"
+            .into(),
+    ];
+    objs.push(format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()));
+    let doc = pdf(&objs);
+    let font = doc.dict(&Object::Ref(pdfcraft_cos::ObjRef::new(5, 0))).unwrap();
+    let m = Metrics::from_dict(&doc, &font);
+    assert_eq!(m.ligatures().first().map(|(t, b)| (t.as_str(), b.clone())), Some(("fi", vec![1])));
+    assert_eq!(own_encode(&m, "figures"), Some(vec![1, 2, 3, 4, 5, 6]));
+    assert!(source_encodes(&m, "figures"));
+    assert_eq!(own_encode(&m, "f"), None);
+}

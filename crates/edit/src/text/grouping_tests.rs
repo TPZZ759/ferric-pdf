@@ -8,7 +8,7 @@ use pdfcraft_cos::Document;
 use super::*;
 
 /// A PDF from its objects (numbered from 1; object 1 is the catalog).
-fn pdf(objs: &[String]) -> Document {
+pub(super) fn pdf(objs: &[String]) -> Document {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offs = Vec::new();
     for (i, o) in objs.iter().enumerate() {
@@ -24,16 +24,16 @@ fn pdf(objs: &[String]) -> Document {
     Document::open(Arc::new(out)).unwrap()
 }
 
-const FONTS: &str = "<< /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R >> >>";
+pub(super) const FONTS: &str = "<< /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R >> >>";
 
-fn fonts() -> Vec<String> {
+pub(super) fn fonts() -> Vec<String> {
     ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique"]
         .iter()
         .map(|f| format!("<< /Type /Font /Subtype /Type1 /BaseFont /{f} /Encoding /WinAnsiEncoding >>"))
         .collect()
 }
 
-fn page(content: &str) -> Document {
+pub(super) fn page(content: &str) -> Document {
     let mut objs = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),

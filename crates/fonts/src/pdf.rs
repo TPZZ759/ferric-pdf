@@ -952,6 +952,24 @@ impl Metrics {
             && (self.has_glyph(code) || self.composite && self.unicode.explicit.contains_key(&code))
     }
 
+    /// The codes whose text is two to four letters (ligatures a producer drew as one glyph, as
+    /// Chrome and Word do for "fi", "ff" and "ffl"), with their text, longest first; at most 512.
+    pub fn ligatures(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<(String, Vec<u8>)> = self
+            .unicode
+            .explicit
+            .iter()
+            .filter(|(code, (_, t))| {
+                let n = t.chars().count();
+                (2..=4).contains(&n) && t.chars().all(char::is_alphabetic) && (self.has_glyph(**code) || self.composite)
+            })
+            .map(|(code, (_, t))| (t.clone(), self.code_bytes(*code)))
+            .take(512)
+            .collect();
+        out.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()).then_with(|| a.cmp(b)));
+        out
+    }
+
     /// The bytes that show `text` in this font, or `None` if some character has no code or
     /// no glyph in it (the caller then substitutes another font).
     pub fn encode(&self, text: &str) -> Option<Vec<u8>> {

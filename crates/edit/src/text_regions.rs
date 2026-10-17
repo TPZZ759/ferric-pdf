@@ -385,6 +385,28 @@ pub(super) fn rewrite_styled_block(
     text: Option<&str>,
     style: &BlockStyle,
 ) -> Result<LineEdit, EditError> {
+    // Rows the edit doesn't change keep their operators. When that can't work out (a changed row
+    // grows into the next and pushes a kept row down, and that row's text can't be drawn again
+    // in its own font), the paragraph is laid out again whole.
+    let mut attempt = doc.clone();
+    match styled_rewrite(&mut attempt, page, block, lines, text, style, true) {
+        Ok(edit) => {
+            *doc = attempt;
+            Ok(edit)
+        }
+        Err(_) => styled_rewrite(doc, page, block, lines, text, style, false),
+    }
+}
+
+fn styled_rewrite(
+    doc: &mut Document,
+    page: usize,
+    block: &TextBlock,
+    lines: &[TextLine],
+    text: Option<&str>,
+    style: &BlockStyle,
+    keep: bool,
+) -> Result<LineEdit, EditError> {
     let first = block.lines.first().and_then(|i| lines.get(*i)).ok_or_else(|| EditError::Invalid("the paragraph has no source runs".into()))?;
     let draft = match text {
         Some(t) if t != block.text => t,
@@ -411,6 +433,8 @@ pub(super) fn rewrite_styled_block(
         return Err(EditError::Invalid("text style ranges must be disjoint UTF-8 boundaries with finite formatting (at most 1024 ranges)".into()));
     }
     let mut styled_lines = lines.to_vec();
+    // The source run each styled line stands for (copies made for a range's style point back).
+    let mut origin_of: Vec<usize> = (0..lines.len()).collect();
     let mut styled_spans = Vec::new();
     let mut underlines = HashMap::new();
     let mut overrides = HashMap::new();
@@ -469,6 +493,7 @@ pub(super) fn rewrite_styled_block(
                 }
                 index = styled_lines.len();
                 styled_lines.push(line);
+                origin_of.push(source);
                 if let Some(r) = selected {
                     overrides.insert(index, r);
                 }
@@ -538,6 +563,42 @@ pub(super) fn rewrite_styled_block(
             })
             || pdfcraft_fonts::embedding::matching_faces(&source.base_font).iter().any(|f| pdfcraft_fonts::embedding::covers(f.bytes, s))
     };
+    // The rows of the draft the edit leaves as they were (same text as the paragraph's row, with
+    // no formatting asked for): they are kept, not laid out or drawn again.
+    let plain = BlockStyle { ranges: Vec::new(), ..style.clone() } == BlockStyle::default() && ranges.is_empty();
+    let draft_rows: Vec<&str> = draft.split('\n').collect();
+    let editor_rows: Vec<&str> = block.editor_text.split('\n').collect();
+    let same_count = draft_rows.len() == editor_rows.len();
+    let mut row_kept: Vec<bool> = Vec::with_capacity(draft_rows.len());
+    for (i, row) in draft_rows.iter().enumerate() {
+        let before_unchanged = row_kept.iter().all(|k| *k);
+        row_kept.push(keep && plain && editor_rows.get(i) == Some(row) && !row.trim().is_empty() && (same_count || before_unchanged));
+    }
+    let breaks: Vec<usize> = draft.match_indices('\n').map(|(i, _)| i).collect();
+    let kept_at = |offset: usize| row_kept.get(breaks.partition_point(|b| *b < offset)).copied().unwrap_or(false);
+    // Characters the source run shows as part of their word (letters a subset has only inside a
+    // ligature glyph, "fi" in "figures").
+    let mut word_ok: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (range, index) in &styled_spans {
+        let Some(m) = lines.get(*index).and_then(|l| metrics.get(&l.font)) else { continue };
+        let Some(span) = draft.get(range.clone()) else { continue };
+        let mut start = None;
+        for (at, c) in span.char_indices().chain(std::iter::once((span.len(), ' '))) {
+            match (c.is_whitespace(), start) {
+                (false, None) => start = Some(at),
+                (true, Some(from)) => {
+                    if let Some(word) = span.get(from..at)
+                        && word.chars().count() > 1
+                        && source_encodes(m, word)
+                    {
+                        word_ok.extend(word.char_indices().map(|(i, _)| range.start + from + i));
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
     let mut missing: Vec<(usize, String)> = Vec::new();
     if style.resource.is_none() {
         for (range, index) in &styled_spans {
@@ -545,7 +606,12 @@ pub(super) fn rewrite_styled_block(
                 continue;
             }
             let source = lines.get(*index).unwrap_or(first);
-            for ch in draft.get(range.clone()).unwrap_or_default().chars().filter(|c| !c.is_whitespace() && *c != super::SOFT_HYPHEN) {
+            let text = draft.get(range.clone()).unwrap_or_default();
+            for (at, ch) in text.char_indices().filter(|(_, c)| !c.is_whitespace() && *c != super::SOFT_HYPHEN) {
+                let offset = range.start + at;
+                if kept_at(offset) || word_ok.contains(&offset) {
+                    continue;
+                }
                 if !encodable(&metrics, source, ch.encode_utf8(&mut [0; 4])) {
                     let at = missing.iter().position(|(i, _)| {
                         lines.get(*i).is_some_and(|l| l.font == source.font && l.bold == source.bold && l.italic == source.italic)
@@ -577,11 +643,18 @@ pub(super) fn rewrite_styled_block(
             outlined.push((source.font.clone(), fallback));
         }
     }
+    // Whether each character of `chars` is in a kept row.
+    let mut kept_chars: Vec<bool> = Vec::new();
     for (range, index) in styled_spans {
         let source = lines.get(index).unwrap_or(first);
+        let base = range.start;
         // Soft hyphens are not drawn inside a row (the styled layout doesn't hyphenate).
-        for ch in draft.get(range).unwrap_or_default().chars().filter(|c| *c != super::SOFT_HYPHEN) {
-            if ch == '\n' {
+        for (at, ch) in draft.get(range).unwrap_or_default().char_indices().filter(|(_, c)| *c != super::SOFT_HYPHEN) {
+            let offset = base + at;
+            kept_chars.truncate(chars.len());
+            kept_chars.resize(chars.len(), false);
+            kept_chars.push(kept_at(offset));
+            if ch == '\n' || kept_at(offset) || word_ok.contains(&offset) {
                 chars.push((ch, index, source.font.clone()));
                 continue;
             }
@@ -692,7 +765,13 @@ pub(super) fn rewrite_styled_block(
             ) * source.origin.state.scale
                 * source.origin.k;
             let changed_face = style.resource.is_some() || overrides.get(&index).is_some_and(|r| r.family.is_some() || r.resource.is_some());
-            let factor = if nominal > 0.0 && !changed_face { ((source.rect[2] - source.rect[0]) / nominal).clamp(0.5, 2.0) } else { 1.0 };
+            // A run the font can't encode back (a glyph whose text no code maps to) has no nominal
+            // advance to compare with: it keeps its own scale.
+            let measurable = nominal > 0.0 && !changed_face && source_encodes(m, &source.text);
+            let factor = if measurable { ((source.rect[2] - source.rect[0]) / nominal).clamp(0.5, 2.0) } else { 1.0 };
+            // A run whose measured advance is its nominal one (to rounding) is drawn at its own scale:
+            // a near-identity `Tz` draws differently in some viewers (Acrobat rasterises it unhinted).
+            let factor = if (factor - 1.0).abs() < 5e-4 { 1.0 } else { factor };
             calibration.insert(index, factor);
         }
     }
@@ -766,8 +845,9 @@ pub(super) fn rewrite_styled_block(
             }
         }
         let word = chars.get(at..end).unwrap_or_default();
-        let w = measure(word)?;
-        if !row.is_empty() && !item.0.is_whitespace() && row_width + w > width + 0.5 {
+        let kept_word = kept_chars.get(at).copied().unwrap_or(false);
+        let w = if kept_word { 0.0 } else { measure(word)? };
+        if !row.is_empty() && !item.0.is_whitespace() && !kept_word && row_width + w > width + 0.5 {
             while row.last().is_some_and(|c: &(char, usize, String)| c.0.is_whitespace()) {
                 row.pop();
             }
@@ -830,12 +910,6 @@ pub(super) fn rewrite_styled_block(
         glyph_resources.insert(*key, resource);
     }
     let n = pdfcraft_content::num;
-    let mut block_ops = vec![Op::new("q", vec![])];
-    let back = Matrix([first.origin.ctm[0], first.origin.ctm[1], first.origin.ctm[2], first.origin.ctm[3], 0.0, 0.0])
-        .invert()
-        .ok_or_else(|| EditError::Invalid("the paragraph is drawn in a space it cannot be edited in".into()))?;
-    let (tx, ty) = back.apply(dx, dy);
-    block_ops.push(Op::new("cm", vec![n(1.0), n(0.0), n(0.0), n(1.0), n(tx), n(ty)]));
     let centre = (block.rect[0] + block.rect[2]) / 2.0;
     let lefts: Vec<_> = block.rows.iter().filter_map(|r| row_rect(r, lines).map(|r| r[0])).collect();
     let left_span = lefts.iter().copied().fold(f64::NEG_INFINITY, f64::max) - lefts.iter().copied().fold(f64::INFINITY, f64::min);
@@ -852,6 +926,32 @@ pub(super) fn rewrite_styled_block(
         })
         .rfind(|v| *v > 0.0)
         .unwrap_or(first.size * 1.5);
+    // Rows the edit leaves as they were (same characters from the same runs in their own fonts,
+    // where they were) keep their operators: they are not drawn again.
+    let kept: Vec<bool> = rows
+        .iter()
+        .enumerate()
+        .map(|(row_index, row)| {
+            let (Some(source_row), Some(old)) = (block.rows.get(row_index), editor_rows.get(row_index)) else { return false };
+            let text: String = row.iter().map(|c| c.0).collect();
+            row_kept.get(row_index).copied().unwrap_or(false)
+                && !row.is_empty()
+                && text.trim_end() == old.trim_end().replace(super::SOFT_HYPHEN, "")
+                && row.iter().all(|c| {
+                    c.1 < origin_of.len()
+                        && origin_of.get(c.1) == Some(&c.1)
+                        && source_row.contains(&c.1)
+                        && lines.get(c.1).is_some_and(|l| l.font == c.2)
+                        && !overrides.contains_key(&c.1)
+                })
+        })
+        .collect();
+    let kept_lines: std::collections::HashSet<usize> =
+        block.rows.iter().zip(&kept).filter(|(_, k)| **k).flat_map(|(r, _)| r.iter().copied()).collect();
+    // What each source run draws again, by the run it came from: it is written where that run was
+    // (inside its marked-content sequence, so tagged structure keeps its text), in that run's space.
+    let mut chunks: std::collections::BTreeMap<usize, Vec<Chunk>> = std::collections::BTreeMap::new();
+    let mut paths: std::collections::BTreeMap<usize, Vec<Op>> = std::collections::BTreeMap::new();
     let mut baseline = first.origin.baseline;
     for (row_index, row) in rows.iter().enumerate() {
         let anchor = block.rows.get(row_index).and_then(|r| r.first()).and_then(|i| lines.get(*i));
@@ -862,6 +962,15 @@ pub(super) fn rewrite_styled_block(
             baseline = anchor.origin.baseline;
         }
         let anchor = anchor.unwrap_or(first);
+        let step = if style.line_spacing.is_none() && style.size.is_none() {
+            source_leading
+        } else {
+            style.line_spacing.unwrap_or(1.5).clamp(0.5, 5.0) * style.size.unwrap_or(anchor.size)
+        };
+        if kept.get(row_index).copied().unwrap_or(false) {
+            baseline -= step;
+            continue;
+        }
         let w = measured.get(row_index).copied().unwrap_or(0.0);
         let align = style.align.unwrap_or(if centered { crate::added::Align::Center } else { crate::added::Align::Left });
         let original_rect = block.rows.get(row_index).and_then(|row| row_rect(row, lines)).unwrap_or(block.rect);
@@ -884,6 +993,13 @@ pub(super) fn rewrite_styled_block(
             let segment = row.get(pos..end).unwrap_or_default();
             let string: String = segment.iter().map(|c| c.0).collect();
             let m = metrics.get(&item.2).ok_or_else(|| EditError::Invalid("the paragraph font is missing".into()))?;
+            // The run it is written at, and that run's space.
+            let target_index = retarget(origin_of.get(item.1).copied().unwrap_or(item.1), &block.lines, &kept_lines, lines);
+            let target = lines.get(target_index).unwrap_or(first);
+            let back = Matrix([target.origin.ctm[0], target.origin.ctm[1], target.origin.ctm[2], target.origin.ctm[3], 0.0, 0.0])
+                .invert()
+                .ok_or_else(|| EditError::Invalid("the paragraph is drawn in a space it cannot be edited in".into()))?;
+            let inverse = Matrix(target.origin.ctm).invert().ok_or_else(|| EditError::Invalid("the paragraph has a singular transform".into()))?;
             let mut state = source.origin.state.clone();
             state.font = Some((item.2.clone(), sized(source, item.1, &item.2)));
             if let Some(c) = overrides.get(&item.1).and_then(|r| r.char_spacing).or(style.char_spacing) {
@@ -898,17 +1014,18 @@ pub(super) fn rewrite_styled_block(
             if let Some([r, g, b]) = overrides.get(&item.1).and_then(|r| r.color).or(style.color) {
                 state.fill = vec![Op::new("rg", vec![n(r), n(g), n(b)])];
             }
-            let inverse = Matrix(first.origin.ctm).invert().ok_or_else(|| EditError::Invalid("the paragraph has a singular transform".into()))?;
             let mut tm = Matrix(source.origin.tm).then(&Matrix(source.origin.ctm)).then(&inverse).0;
-            let (ax, ay) = back.apply(x - source.origin.x, baseline - source.origin.baseline);
+            // The move asked for (`offset`), folded into the text matrix.
+            let (ax, ay) = back.apply(x - source.origin.x + dx, baseline - source.origin.baseline + dy);
             tm[4] += ax;
             tm[5] += ay;
+            let list = chunks.entry(target_index).or_default();
             let mut segment_width = segment_advances.get(&(row_index, pos)).copied().unwrap_or(0.0);
             if let Some(shaped) = shaped_runs.get(&(row_index, pos)).map(Shaped::run) {
                 let resource = glyph_resources.get(&(row_index, pos)).ok_or_else(|| EditError::Invalid("shaped font is missing".into()))?;
                 let mut properties = Dict::new();
                 properties.set(b"ActualText".to_vec(), Object::String(PdfString::text(&string)));
-                block_ops.push(Op::new("BDC", vec![Object::name("Span"), Object::Dict(properties)]));
+                list.push(Chunk::Marked(Op::new("BDC", vec![Object::name("Span"), Object::Dict(properties)])));
                 state.font = Some((resource.clone(), size_of(source, item.1)));
                 // Absolute glyph matrices preserve marks and contextual positions; font-program
                 // codes are separate from Unicode and ToUnicode/ActualText keep logical text.
@@ -921,73 +1038,146 @@ pub(super) fn rewrite_styled_block(
                     matrix[4] += matrix[0] * x + matrix[2] * y;
                     matrix[5] += matrix[1] * x + matrix[3] * y;
                     let code = u16::try_from(i + 1).map_err(|_| EditError::Invalid("shaped glyph limit".into()))?;
-                    block_ops.push(Op::new("BT", vec![]));
-                    block_ops.extend(state.ops());
-                    block_ops.push(Op::new("Tm", matrix.map(n).to_vec()));
-                    block_ops.push(Op::new("Tj", vec![Object::String(PdfString::literal(code.to_be_bytes().to_vec()))]));
-                    block_ops.push(Op::new("ET", vec![]));
+                    list.push(Chunk::Text(
+                        state.ops(),
+                        matrix,
+                        vec![Op::new("Tj", vec![Object::String(PdfString::literal(code.to_be_bytes().to_vec()))])],
+                    ));
                     extra += state.char_spacing * glyph.text.chars().count() as f64 + state.word_spacing * glyph.text.matches(' ').count() as f64;
                 }
-                block_ops.push(Op::new("EMC", vec![]));
+                list.push(Chunk::Marked(Op::new("EMC", vec![])));
                 segment_width = (shaped.advance * size + extra) * state.scale * source.origin.k;
             } else {
-                block_ops.push(Op::new("BT", vec![]));
-                block_ops.extend(state.ops());
-                block_ops.push(Op::new("Tm", tm.iter().map(|v| n(*v)).collect()));
-                block_ops.extend(source_show(
-                    m,
-                    &string,
-                    sized(source, item.1, &item.2),
-                    source_space(doc, &fonts, m),
-                    state.char_spacing,
-                    state.word_spacing,
-                )?);
-                block_ops.push(Op::new("ET", vec![]));
+                let show =
+                    source_show(m, &string, sized(source, item.1, &item.2), source_space(doc, &fonts, m), state.char_spacing, state.word_spacing)?;
+                list.push(Chunk::Text(state.ops(), tm, show));
             }
             if underlines.get(&item.1).copied().or(style.underline) == Some(true) {
                 let [r, g, b] = overrides.get(&item.1).and_then(|r| r.color).or(style.color).unwrap_or(source.color);
                 let underline_size = size_of(source, item.1) * source.origin.k;
-                let (x0, y0) = back.apply(x - first.origin.ctm[4], baseline - first.origin.ctm[5] - underline_size * 0.12);
-                let (x1, y1) = back.apply(x + segment_width - first.origin.ctm[4], baseline - first.origin.ctm[5] - underline_size * 0.12);
-                block_ops.push(Op::new("RG", vec![n(r), n(g), n(b)]));
-                block_ops.push(Op::new("w", vec![n(underline_size * 0.06 / first.origin.ctm[2].hypot(first.origin.ctm[3]).max(1e-6))]));
-                block_ops.push(Op::new("m", vec![n(x0), n(y0)]));
-                block_ops.push(Op::new("l", vec![n(x1), n(y1)]));
-                block_ops.push(Op::new("S", vec![]));
+                let (x0, y0) = back.apply(x - target.origin.ctm[4] + dx, baseline - target.origin.ctm[5] - underline_size * 0.12 + dy);
+                let (x1, y1) =
+                    back.apply(x + segment_width - target.origin.ctm[4] + dx, baseline - target.origin.ctm[5] - underline_size * 0.12 + dy);
+                paths.entry(target_index).or_default().extend([
+                    Op::new("RG", vec![n(r), n(g), n(b)]),
+                    Op::new("w", vec![n(underline_size * 0.06 / target.origin.ctm[2].hypot(target.origin.ctm[3]).max(1e-6))]),
+                    Op::new("m", vec![n(x0), n(y0)]),
+                    Op::new("l", vec![n(x1), n(y1)]),
+                    Op::new("S", vec![]),
+                ]);
             }
             x += segment_width;
             pos = end;
         }
-        baseline -= if style.line_spacing.is_none() && style.size.is_none() {
-            source_leading
-        } else {
-            style.line_spacing.unwrap_or(1.5).clamp(0.5, 5.0) * style.size.unwrap_or(anchor.size)
-        };
+        baseline -= step;
     }
-    block_ops.push(Op::new("Q", vec![]));
     let streams = content_streams(doc, &p.dict);
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
-    let members: Vec<_> = block.lines.iter().filter_map(|i| lines.get(*i)).collect();
+    // The rows drawn again lose their old operators (and copies drawn over them: fake bold, shadows).
+    let members: Vec<_> = block.lines.iter().filter(|i| !kept_lines.contains(i)).filter_map(|i| lines.get(*i)).collect();
     let mut drop = coincident_ops(lines, &members);
     drop.extend(members.iter().flat_map(|l| l.ops.iter().copied()));
-    let o = &first.origin;
-    let start = first.ops.first().copied().unwrap_or(o.bt_op);
-    let split = ops
-        .get(o.bt_op..start)
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .any(|(i, op)| matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") && !drop.contains(&(o.bt_op + i)));
-    let after = if split { &o.state } else { &o.bt_state };
-    block_ops.extend(after.ops());
-    if split {
-        block_ops.insert(0, Op::new("ET", vec![]));
-        block_ops.push(Op::new("BT", vec![]));
-        block_ops.push(Op::new("Tm", o.tlm.iter().map(|v| n(*v)).collect()));
+    let mut inserts: HashMap<usize, Vec<Op>> = HashMap::new();
+    // Operators to write right after the `ET` at an index.
+    let mut after_et: HashMap<usize, Vec<Op>> = HashMap::new();
+    let targets: std::collections::BTreeSet<usize> = chunks.keys().chain(paths.keys()).copied().collect();
+    for index in targets {
+        let Some(target) = lines.get(index) else { continue };
+        let text = chunks.remove(&index).unwrap_or_default();
+        let lines_drawn = paths.remove(&index).unwrap_or_default();
+        let o = &target.origin;
+        // Text that continues a kept run (typed after it, wrapped onto a new row) follows it in
+        // the content, so it reads in order: after the run's text object, in its marked content.
+        if kept_lines.contains(&index)
+            && let Some(last) = target.ops.iter().max().copied()
+            && let Some(et) = ops.iter().skip(last).position(|op| op.is("ET")).map(|k| last + k)
+            && !ops.get(last..et).unwrap_or_default().iter().any(|op| matches!(op.op.as_slice(), b"BDC" | b"BMC" | b"EMC"))
+        {
+            let mut group = vec![Op::new("q", vec![])];
+            for chunk in text {
+                match chunk {
+                    Chunk::Text(state, tm, show) => {
+                        group.push(Op::new("BT", vec![]));
+                        group.extend(state);
+                        group.push(Op::new("Tm", tm.iter().map(|v| n(*v)).collect()));
+                        group.extend(show);
+                        group.push(Op::new("ET", vec![]));
+                    }
+                    Chunk::Marked(op) => group.push(op),
+                }
+            }
+            group.extend(lines_drawn);
+            group.push(Op::new("Q", vec![]));
+            after_et.entry(et).or_default().extend(group);
+            continue;
+        }
+        let start = target.ops.iter().min().copied().unwrap_or(o.bt_op).max(o.bt_op);
+        let before = ops.get(o.bt_op..start).unwrap_or_default();
+        let marked = before.iter().any(|op| matches!(op.op.as_slice(), b"BDC" | b"BMC" | b"EMC"));
+        let shown =
+            before.iter().enumerate().any(|(i, op)| matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") && !drop.contains(&(o.bt_op + i)));
+        let mut group = Vec::new();
+        if marked {
+            // The run's marked content opens inside its text object: write the text there (a
+            // marked-content sequence may not span text objects), then put the text state and
+            // the line matrix back as they were.
+            for chunk in text {
+                match chunk {
+                    Chunk::Text(state, tm, show) => {
+                        group.extend(state);
+                        group.push(Op::new("Tm", tm.iter().map(|v| n(*v)).collect()));
+                        group.extend(show);
+                    }
+                    Chunk::Marked(op) => group.push(op),
+                }
+            }
+            group.extend(o.state.ops());
+            group.push(Op::new("Tm", o.tlm.iter().map(|v| n(*v)).collect()));
+            inserts.entry(start).or_default().extend(group);
+            if !lines_drawn.is_empty() {
+                let mut outside = vec![Op::new("q", vec![])];
+                outside.extend(lines_drawn);
+                outside.push(Op::new("Q", vec![]));
+                inserts.entry(o.bt_op).or_default().extend(outside);
+            }
+            continue;
+        }
+        let split = shown;
+        group.push(Op::new("q", vec![]));
+        for chunk in text {
+            match chunk {
+                Chunk::Text(state, tm, show) => {
+                    group.push(Op::new("BT", vec![]));
+                    group.extend(state);
+                    group.push(Op::new("Tm", tm.iter().map(|v| n(*v)).collect()));
+                    group.extend(show);
+                    group.push(Op::new("ET", vec![]));
+                }
+                Chunk::Marked(op) => group.push(op),
+            }
+        }
+        group.extend(lines_drawn);
+        group.push(Op::new("Q", vec![]));
+        group.extend(if split { o.state.ops() } else { o.bt_state.ops() });
+        if split {
+            group.insert(0, Op::new("ET", vec![]));
+            group.push(Op::new("BT", vec![]));
+            group.push(Op::new("Tm", o.tlm.iter().map(|v| n(*v)).collect()));
+        }
+        inserts.entry(if split { start } else { o.bt_op }).or_default().extend(group);
     }
-    let at = if split { start } else { o.bt_op };
-    let data = splice(&pieces, &ops, |i| (if i == at { std::mem::take(&mut block_ops) } else { Vec::new() }, !drop.contains(&i)));
+    let data = splice(&pieces, &ops, |i| {
+        let mut before = inserts.remove(&i).unwrap_or_default();
+        match after_et.remove(&i) {
+            Some(after) => {
+                before.push(Op::new("ET", vec![]));
+                before.extend(after);
+                (before, false)
+            }
+            None => (before, !drop.contains(&i)),
+        }
+    });
     let contents = rewritten_contents(doc, &streams, data);
     res.set(b"Font".to_vec(), Object::Dict(fonts));
     doc.update_dict(p.obj, |d| {
@@ -995,4 +1185,24 @@ pub(super) fn rewrite_styled_block(
         d.set(b"Resources".to_vec(), Object::Dict(res));
     })?;
     Ok(LineEdit { substituted })
+}
+
+/// What a rewrite draws for one source run: text (its state, text matrix and showing operators),
+/// or a marked-content operator around shaped glyphs.
+enum Chunk {
+    Text(Vec<Op>, [f64; 6], Vec<Op>),
+    Marked(Op),
+}
+
+/// The run new text from source run `index` is written at: the run itself, unless its row is
+/// kept as it was (its operators stay), then the nearest run of the paragraph drawn again in the
+/// same marked-content scope (after it first), else the run itself.
+fn retarget(index: usize, members: &[usize], kept: &std::collections::HashSet<usize>, lines: &[TextLine]) -> usize {
+    if !kept.contains(&index) {
+        return index;
+    }
+    let scope = lines.get(index).map(|l| l.scope);
+    let candidates = |i: &&usize| !kept.contains(*i) && lines.get(**i).map(|l| l.scope) == scope;
+    let at = members.iter().position(|m| *m == index).unwrap_or(0);
+    members.iter().skip(at).find(candidates).or_else(|| members.iter().take(at).rev().find(candidates)).copied().unwrap_or(index)
 }
