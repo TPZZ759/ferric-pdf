@@ -1277,7 +1277,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "dy": { "type": "number", "description": "Paragraph only: move up by this many points (negative: down)." },
                     "width": { "type": "number", "description": "Paragraph only: rewrap to this width in points (dragging the box's edge)." },
                     "char_spacing": { "type": "number", "description": "Points." },
-                    "scale": { "type": "number", "description": "Horizontal scale in percent." } }),
+                    "scale": { "type": "number", "description": "Horizontal scale in percent." },
+                    "scan_ink": { "type": "string", "enum": ["auto", "raster", "vector"], "description": "Scanned text only: draw the new letters into the scan's pixels at its resolution, blur, weight, ink colour and grain (raster), as crisp outlines over it (vector), or choose by how degraded the scan is (auto, the default)." } }),
                 &["doc", "page"],
             )),
         t("doc_revisions", "List revisions", "List the document's saved revisions (oldest first): each incremental update is one. Returns revision number, where it ends in the file and its size, and which signatures sign exactly that revision.")

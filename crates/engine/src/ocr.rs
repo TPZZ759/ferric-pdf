@@ -19,8 +19,8 @@ pub struct OcrSettings {
     /// Resolution pages are rendered at for recognition (Acrobat's "Downsample to" choices).
     pub dpi: f32,
     /// Language code from [`LANGUAGES`]: it picks the recognition model ([`pdfcraft_ocr::script`]).
-    /// [`AUTO`] tells the script from the first page with text and reads the rest of the pages
-    /// with the same model.
+    /// [`AUTO`] tells the script from the first page read surely and reads the rest of the pages
+    /// with the same model, detecting it again on a page that model reads unsurely.
     pub language: String,
     /// Leave pages that already have text alone (Acrobat reports "page contains renderable
     /// text" and skips them). When `false`, such pages are read too (a picture on a page that
@@ -33,6 +33,10 @@ pub struct OcrSettings {
 /// A recognised word whose box is at least this much covered by the page's own text is that
 /// text read again, not a word in a picture.
 const ALREADY_ON_PAGE: f32 = 0.5;
+
+/// With [`AUTO`], a later page read less surely than this in the script the first page settled
+/// on is read again with the script detected afresh.
+const RECHECK: f32 = 0.6;
 
 /// How much of `word` the `text` boxes cover, from 0 to 1. Boxes are `[x0, y0, x1, y1]` in page
 /// view space. Overlaps between the text boxes are counted twice (glyphs rarely overlap), so the
@@ -150,16 +154,30 @@ impl OcrJob {
                 continue;
             }
             let options = pdfcraft_ocr::Options { language: language.clone(), accurate: self.settings.accurate, ..Default::default() };
-            let read = match ocr.recognize_page(&shot.rgba, shot.width, shot.height, &options) {
+            let mut read = match ocr.recognize_page(&shot.rgba, shot.width, shot.height, &options) {
                 Ok(p) => p,
                 Err(e) => {
                     out.push(skip(&e.to_string()));
                     continue;
                 }
             };
-            // Automatic detection settles on the script of the first page with text.
+            // A page read unsurely in the script settled on (a page in another language) is
+            // looked at again with the script detected afresh; the surer reading stays.
+            if self.settings.language == AUTO && language != AUTO && read.lines.iter().any(|l| !l.words.is_empty()) && read.confidence() < RECHECK {
+                let again = pdfcraft_ocr::Options { language: AUTO.into(), ..options.clone() };
+                if let Ok(p) = ocr.recognize_page(&shot.rgba, shot.width, shot.height, &again)
+                    && p.confidence() > read.confidence()
+                {
+                    if let Some(s) = p.script {
+                        language = language_for(s).to_string();
+                    }
+                    read = p;
+                }
+            }
+            // Automatic detection settles on the script of the first page read surely.
             if language == AUTO
                 && read.lines.iter().any(|l| !l.words.is_empty())
+                && read.confidence() >= RECHECK
                 && let Some(s) = read.script
             {
                 language = language_for(s).to_string();

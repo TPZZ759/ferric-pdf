@@ -267,6 +267,68 @@ impl Face {
         let bbox = if pen.points == 0 { [0.0; 4] } else { pen.bbox };
         Some(GlyphPath { ops: pen.out, advance, bbox })
     }
+
+    /// `letters` (one letter, or the two of a ligature such as lam-alef) drawn as this face's
+    /// shaping tables draw them where the letter before joins them (`joined_before`) and the
+    /// letter after does (`joined_after`): an Arabic letter's initial, medial or final form, for
+    /// a face that maps no presentation forms. The letters are shaped right to left between
+    /// zero-width joiners standing in for their neighbours; every glyph shaping gives them goes
+    /// into one outline (1000-unit em, laid out from 0), its advance their advances. `None` when
+    /// the face (or the fallback that has the first letter) lacks one of them.
+    pub fn joined_glyph(&self, letters: &str, joined_before: bool, joined_after: bool) -> Option<GlyphPath> {
+        let first = letters.chars().next()?;
+        let owner = self.owner(first);
+        if !std::ptr::eq(owner, self) {
+            return owner.joined_glyph(letters, joined_before, joined_after);
+        }
+        if letters.len() > 64 {
+            return None;
+        }
+        let font = self.font()?;
+        let data = harfrust::ShaperData::new(&font);
+        let shaper = data.shaper(&font).build();
+        let upem = f64::from(shaper.units_per_em().max(1));
+        let zwj = "\u{200D}";
+        let before = if joined_before { zwj } else { "" };
+        let text = format!("{before}{letters}{}", if joined_after { zwj } else { "" });
+        let (from, to) = (before.len(), before.len() + letters.len());
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(&text);
+        buffer.guess_segment_properties();
+        buffer.set_direction(harfrust::Direction::RightToLeft);
+        let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new());
+        let loc = self.location(&font);
+        let loc = LocationRef::from(&loc);
+        let mut pen = PdfPen::new(1000.0 / upem);
+        pen.skew = self.skew;
+        // Shaped right to left, the glyphs come in drawing order (left to right).
+        let mut x = 0.0f64;
+        let mut any = false;
+        for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+            if !(from..to).contains(&(info.cluster as usize)) {
+                continue;
+            }
+            if info.glyph_id == 0 {
+                return None;
+            }
+            any = true;
+            pen.dx = (x + f64::from(pos.x_offset)) * 1000.0 / upem;
+            pen.dy = f64::from(pos.y_offset) * 1000.0 / upem;
+            if let Some(glyph) = font.outline_glyphs().get(skrifa::GlyphId::new(info.glyph_id)) {
+                glyph.draw(DrawSettings::unhinted(Size::unscaled(), loc), &mut pen).ok()?;
+            }
+            if pen.points > MAX_POINTS {
+                return None;
+            }
+            x += f64::from(pos.x_advance);
+        }
+        let advance = x / upem;
+        if !any || !advance.is_finite() {
+            return None;
+        }
+        let bbox = if pen.points == 0 { [0.0; 4] } else { pen.bbox };
+        Some(GlyphPath { ops: pen.out, advance, bbox })
+    }
 }
 
 /// Writes outlines as PDF path operators (quadratic curves raised to cubic ones).
@@ -276,6 +338,8 @@ struct PdfPen {
     /// Horizontal scale, shift (1000-unit em) and shear applied to every point.
     sx: f64,
     dx: f64,
+    /// Vertical shift (1000-unit em), for a glyph shaping puts above or below the pen.
+    dy: f64,
     skew: f64,
     last: [f64; 2],
     bbox: [f64; 4],
@@ -284,12 +348,22 @@ struct PdfPen {
 
 impl PdfPen {
     fn new(scale: f64) -> Self {
-        PdfPen { out: Vec::new(), scale, sx: 1.0, dx: 0.0, skew: 0.0, last: [0.0; 2], bbox: [f64::MAX, f64::MAX, f64::MIN, f64::MIN], points: 0 }
+        PdfPen {
+            out: Vec::new(),
+            scale,
+            sx: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+            skew: 0.0,
+            last: [0.0; 2],
+            bbox: [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+            points: 0,
+        }
     }
 
     fn pt(&mut self, x: f32, y: f32) -> [f64; 2] {
         let (px, py) = (f64::from(x) * self.scale, f64::from(y) * self.scale);
-        let p = [px * self.sx + py * self.skew + self.dx, py];
+        let p = [px * self.sx + py * self.skew + self.dx, py + self.dy];
         self.bbox = [self.bbox[0].min(p[0]), self.bbox[1].min(p[1]), self.bbox[2].max(p[0]), self.bbox[3].max(p[1])];
         self.points += 1;
         p
@@ -2332,5 +2406,30 @@ mod tests {
         assert_eq!(pick("Mystery", 32, "한국어").as_deref(), Some("Nanum Gothic"));
         assert_eq!(pick("Mystery", 32, "日本語 ひらがな").as_deref(), Some("BIZ UDPGothic"));
         assert_eq!(pick("Mystery", 32, "你好").as_deref(), Some("BIZ UDPGothic"));
+    }
+
+    #[test]
+    fn arabic_letters_join_through_the_face_s_own_shaping_tables() {
+        let Some(dir) = fetched_dir() else { return };
+        let face = Face::from_file(&dir.join("lookalike-naskharabic.ttf"), "Noto Naskh Arabic", Source::LookAlike).unwrap();
+        let isolated = face.glyph('\u{0628}').unwrap();
+        let [ini, med, fin] = [(false, true), (true, true), (true, false)].map(|(b, a)| face.joined_glyph("\u{0628}", b, a).unwrap());
+        // Each joining form is its own glyph (an initial or medial beh is a short tooth, not the
+        // isolated letter's wide bowl), and the unjoined letter is the isolated one.
+        for (name, g) in [("initial", &ini), ("medial", &med), ("final", &fin)] {
+            assert!(g.ops != isolated.ops, "{name}");
+            assert!(g.advance > 0.0, "{name}");
+        }
+        assert!(med.advance < isolated.advance * 0.8, "{} vs {}", med.advance, isolated.advance);
+        // Unjoined, it is the isolated letter (its body and dot may come in another order).
+        let alone = face.joined_glyph("\u{0628}", false, false).unwrap();
+        assert!((alone.advance - isolated.advance).abs() < 1e-9, "{alone:?}");
+        assert!(alone.bbox.iter().zip(isolated.bbox).all(|(a, b)| (a - b).abs() < 0.5), "{alone:?}");
+        // Lam-alef: one ligature glyph for the two letters.
+        let la = face.joined_glyph("\u{0644}\u{0627}", false, false).unwrap();
+        assert!(la.advance > 0.0 && !la.ops.is_empty());
+        // Nothing for what the face can't draw, or for nothing.
+        assert!(face.joined_glyph("日", false, false).is_none());
+        assert!(face.joined_glyph("", true, true).is_none());
     }
 }

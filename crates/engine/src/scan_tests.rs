@@ -408,6 +408,50 @@ fn scan_edit_timing_a4_300_dpi() {
     assert!(read.contains("orange") && read.contains("vex"), "{read}");
 }
 
+/// The scan ink mode chosen per edit: outlines over the scan (with the look they were drawn in
+/// stored beside them) or letters drawn into its pixels; undoable like any edit.
+#[test]
+fn scan_edit_ink_mode_is_chosen_per_edit() {
+    let Some(_ocr) = ocr_engine() else { return };
+    let dpi = 200.0;
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let text = text_pdf(&s, PARAGRAPH, (432.0, 230.0));
+    let (w, h, rgba) = render(&text, 0, dpi);
+    let id = scanned(&mut s, "scan.png", png_grey(w, h, &grey(&rgba)), dpi);
+    let contents = |s: &Session| {
+        let doc = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+        let page = pdfcraft_model::pages(&doc).into_iter().next().unwrap();
+        let list = match page.dict.get(b"Contents").map(|c| doc.resolve(c)) {
+            Some(o) => match &*o {
+                pdfcraft_cos::Object::Array(a) => a.clone(),
+                other => vec![other.clone()],
+            },
+            None => Vec::new(),
+        };
+        list.iter()
+            .filter_map(|o| match &*doc.resolve(o) {
+                pdfcraft_cos::Object::Stream(st) => st.decoded().ok().map(|b| String::from_utf8_lossy(&b).into_owned()),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    let (li, line) = line_with(&s, id, "liquor");
+    let wi = line.text.split_whitespace().position(|w| w.to_lowercase().contains("liquor")).unwrap();
+    s.apply(id, Edit::EditScanText { page: 0, line: li, word: Some(wi), text: "orange".into(), ink: ScanInk::Vector }).unwrap();
+    let vector = contents(&s);
+    assert!(vector.contains("/PCScanInk") && vector.contains("/PCLook"), "outlines with their look");
+    assert!(page_texts(&s, id)[0].contains("orange"));
+    s.undo(id).unwrap();
+    let (li, _) = line_with(&s, id, "liquor");
+    s.apply(id, Edit::EditScanText { page: 0, line: li, word: Some(wi), text: "orange".into(), ink: ScanInk::Raster }).unwrap();
+    assert!(!contents(&s).contains("/PCScanInk"), "drawn into the scan, no outlines");
+    assert!(page_texts(&s, id)[0].contains("orange"));
+    let (li, _) = line_with(&s, id, "orange");
+    s.apply(id, Edit::EditScanText { page: 0, line: li, word: None, text: "A whole new line".into(), ink: ScanInk::Auto }).unwrap();
+    assert!(page_texts(&s, id)[0].contains("A whole new line"));
+    assert!(s.apply(id, Edit::EditScanText { page: 0, line: 999, word: None, text: "x".into(), ink: ScanInk::Auto }).is_err());
+}
+
 /// One truth line of a corpus scan: its box (user space), source font, bold and italic.
 struct TruthLine {
     rect: [f64; 4],
@@ -584,6 +628,11 @@ fn scan_corpus_report() {
     let mut serif = [[0usize; 2]; 3];
     let mut italic = [[0usize; 2]; 2];
     let mut bold = [[0usize; 2]; 2];
+    // Fixed pitch: truth (proportional, mono) × decision; family: lines whose source font has a
+    // look-alike, and those whose matched family has the same one.
+    let mut mono = [[0usize; 2]; 2];
+    let (mut fam_n, mut fam_ok) = (0usize, 0usize);
+    let mut fam_confusion: std::collections::BTreeMap<(String, String), usize> = Default::default();
     let mut pasted: Vec<(String, f64, f64, f64, u128, u128, bool)> = Vec::new();
     for name in &names {
         let Some((dpi, truth)) = read_truth(&truth_dir.join(format!("{name}.tsv"))) else { continue };
@@ -617,7 +666,15 @@ fn scan_corpus_report() {
             bold[usize::from(t.bold || t.font.contains("Bold"))][usize::from(look.weight == pdfcraft_edit::Weight::Bold)] += 1;
             if let Some(k) = font_kind(&t.font) {
                 serif[k][usize::from(look.serif)] += 1;
+                mono[usize::from(k == 2)][usize::from(look.monospace)] += 1;
                 usable.push(i);
+            }
+            let truth_alike = pdfcraft_fonts::faces::look_alike_family(&t.font);
+            if let Some(ta) = truth_alike.filter(|_| font_kind(&t.font).is_some()) {
+                fam_n += 1;
+                let got = look.family.as_deref().and_then(pdfcraft_fonts::faces::look_alike_family).unwrap_or("-");
+                fam_ok += usize::from(got == ta);
+                *fam_confusion.entry((ta.to_string(), got.to_string())).or_default() += 1;
             }
             if verbose {
                 eprintln!(
@@ -638,12 +695,31 @@ fn scan_corpus_report() {
                     look.blur,
                     l.text.chars().count()
                 );
+                let fams: Vec<String> = look
+                    .families
+                    .iter()
+                    .map(|f| {
+                        let o = |v: Option<f64>| v.unwrap_or(f64::NAN);
+                        format!("{}:{:.4}:{:.4}:{:.4}:{:.4}:{:.4}", f.name, f.width, f.spread, o(f.shape), o(f.letters), o(f.stretch))
+                    })
+                    .collect();
+                eprintln!(
+                    "FAM	{name}	{i}	{}	{}	{:.4}	{:.4}	{:.4}	{}",
+                    t.font,
+                    look.serif,
+                    look.stroke_xh,
+                    look.face_stroke.map_or(f64::NAN, |f| f[0]),
+                    look.face_stroke.map_or(f64::NAN, |f| f[1]),
+                    fams.join("	")
+                );
             }
         }
         // Pasted-on: the middle word of up to two lines of three or more words, letters reversed.
         let k = dpi / 72.0;
         let mut done = 0;
-        for &i in &usable {
+        // SCAN2_NOPASTE: the style decisions only.
+        let paste = std::env::var_os("SCAN2_NOPASTE").is_none();
+        for &i in usable.iter().filter(|_| paste) {
             if done >= 2 {
                 break;
             }
@@ -736,6 +812,11 @@ fn scan_corpus_report() {
     eprintln!("ITALIC confusion (rows truth upright/italic, cols decided upright/italic): {italic:?}");
     eprintln!("ITALIC accuracy: {:.3}", (italic[0][0] + italic[1][1]) as f64 / (both(&italic[0]) + both(&italic[1])).max(1) as f64);
     eprintln!("BOLD confusion (rows truth regular/bold, cols decided regular/bold): {bold:?}");
+    eprintln!("MONO confusion (rows truth proportional/mono, cols decided proportional/mono): {mono:?}");
+    eprintln!("FAMILY match (same look-alike as the source font): {fam_ok}/{fam_n} = {:.3}", fam_ok as f64 / fam_n.max(1) as f64);
+    for ((t, g), n) in &fam_confusion {
+        eprintln!("FAMILY  {t:<20} -> {g:<20} {n}");
+    }
     if !pasted.is_empty() {
         let n = pasted.len() as f64;
         let (mv, mr) = (pasted.iter().map(|p| p.1).sum::<f64>() / n, pasted.iter().map(|p| p.2).sum::<f64>() / n);

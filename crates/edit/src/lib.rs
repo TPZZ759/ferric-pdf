@@ -724,7 +724,7 @@ pub use forms::{clear_block, replace_block, replace_line, replace_word, rewrite_
 pub mod find_replace;
 pub use find_replace::{FindOptions, Found, Occurrence, ReplaceReport};
 pub mod scan;
-pub use scan::{ScanInk, ScanLook, Weight, edit_scanned, scan_look};
+pub use scan::{FamilyScore, ScanInk, ScanLook, Weight, edit_scanned, scan_look};
 pub mod recognized;
 pub use recognized::{RecognizedWord, ocr_suspects, recognized_words};
 pub mod recognized_accept;

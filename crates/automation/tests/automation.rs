@@ -4173,6 +4173,21 @@ fn text_edit_on_a_scan_repaints_it_and_keeps_search_right() {
     ok(&mut a, "text_edit", json!({ "doc": scan, "page": 1, "line": n, "text": "Annual summary for every region" }));
     assert_eq!(ok(&mut a, "text_find", json!({ "doc": scan, "query": "annual summary" }))["count"], 1);
     assert_eq!(ok(&mut a, "text_find", json!({ "doc": scan, "query": "quarterly" }))["count"], 0);
+    // The new letters drawn into the scan, as outlines over it, or as the scan suggests.
+    for (ink, word) in [("raster", "Yearly"), ("vector", "Monthly"), ("auto", "Weekly")] {
+        let r = ok(&mut a, "text_edit", json!({ "doc": scan, "page": 1, "line": n, "word": 1, "text": word, "scan_ink": ink }));
+        assert_eq!(r["scanned"], true, "{ink}: {r}");
+        assert_eq!(ok(&mut a, "text_find", json!({ "doc": scan, "query": word }))["count"], 1, "{ink}");
+    }
+    let r = ok(&mut a, "text_edit", json!({ "doc": scan, "page": 1, "line": n, "text": "Daily summary", "scan_ink": "raster" }));
+    assert_eq!(r["line"]["text"], "Daily summary", "{r}");
+    assert!(matches!(
+        a.call("text_edit", &json!({ "doc": scan, "page": 1, "line": n, "text": "x", "scan_ink": "blurry" })),
+        Err(ToolError::InvalidArgs(_))
+    ));
+    // Not over a scan: refused, with nothing changed.
+    let r = a.call("text_edit", &json!({ "doc": text, "page": 1, "line": 1, "text": "x", "scan_ink": "raster" }));
+    assert!(matches!(&r, Err(ToolError::InvalidArgs(m)) if m.contains("scanned")), "{r:?}");
 }
 
 #[test]
