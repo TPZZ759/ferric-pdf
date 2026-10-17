@@ -349,11 +349,16 @@ struct Retype {
     error: Option<String>,
 }
 
-/// (`no_change`, `invisible`) of a retype from the pixels it changed on the page and the lines
-/// whose text changed (before, after).
-fn change_kind(page_changed_px: u64, edited_lines: (usize, usize)) -> (bool, bool) {
-    let text_changed = edited_lines != (0, 0);
+/// (`no_change`, `invisible`) of a retype from the pixels it changed on the page and whether the
+/// page's text changed.
+fn change_kind(page_changed_px: u64, text_changed: bool) -> (bool, bool) {
     (page_changed_px == 0 && !text_changed, page_changed_px == 0 && text_changed)
+}
+
+/// Whether the page's lines read differently, in their order (two words swapped between lines
+/// change no line's text but the page's).
+fn text_changed(before: &[Item], after: &[Item]) -> bool {
+    !before.iter().map(|l| normalized(&l.text)).eq(after.iter().map(|l| normalized(&l.text)))
 }
 
 #[derive(Serialize, Default, Clone, Copy)]
@@ -875,7 +880,7 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
                         rec.overhang_px = Some(overhang);
                         let page_px = changed(&base, &img, None, false).0;
                         rec.page_changed_px = Some(page_px);
-                        (rec.no_change, rec.invisible) = change_kind(page_px, rec.edited_lines.unwrap_or_default());
+                        (rec.no_change, rec.invisible) = change_kind(page_px, after.as_deref().is_some_and(|a| text_changed(&lines, a)));
                         if let Some(s) = &split {
                             // The edited lines' boxes, before and after; the paragraph's box when no
                             // line's text changed (the edit didn't take).
@@ -2033,12 +2038,17 @@ mod tests {
 
     #[test]
     fn an_edit_that_changes_no_pixel_and_no_text_was_dropped() {
-        assert_eq!(change_kind(0, (0, 0)), (true, false));
+        assert_eq!(change_kind(0, false), (true, false));
         // Off the page or invisible: the text changed, no pixel did.
-        assert_eq!(change_kind(0, (1, 1)), (false, true));
-        assert_eq!(change_kind(120, (1, 1)), (false, false));
+        assert_eq!(change_kind(0, true), (false, true));
+        assert_eq!(change_kind(120, true), (false, false));
         // Pixels changed though no line's text did (a restyle): neither.
-        assert_eq!(change_kind(5, (0, 0)), (false, false));
+        assert_eq!(change_kind(5, false), (false, false));
+        // Two words swapped between lines: no line's text is new, the page's text is.
+        let page = [item("Ko.Q", [0.0, 0.0, 10.0, 10.0]), item("Bl-1", [20.0, 0.0, 30.0, 10.0])];
+        let swapped = [item("Bl-1", [0.0, 0.0, 10.0, 10.0]), item("Ko.Q", [20.0, 0.0, 30.0, 10.0])];
+        assert!(text_changed(&page, &swapped));
+        assert!(!text_changed(&page, &page));
     }
 
     #[test]
