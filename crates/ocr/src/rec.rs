@@ -1063,6 +1063,13 @@ type Profiles = (Vec<f32>, Vec<f32>, Vec<(u8, u8)>);
 const WORD_GAP: usize = 10;
 /// Most words read in one line by a word-by-word model.
 const MAX_WORDS: usize = 256;
+/// Words read as parts of a number, at most this far apart (pixels of the cut, padding included),
+/// are read again together ([`Recognizer::join_numbers`]).
+const NUMBER_GAP: usize = 2 * WORD_GAP;
+/// What a number holds besides digits ("12/10/2026", "1,250.75", "10:30", "45%").
+const NUMBER_MARKS: &str = ".,:/-%+";
+/// A word of a line: the line's number and the word's span (fractions along its cut).
+type WordSpan = (usize, (f32, f32));
 
 /// The words of a line, from its ink profile: runs of inked columns between gaps wider than
 /// [`WORD_GAP`], with a little paper either side (pixels of the cut).
@@ -1086,6 +1093,32 @@ fn word_spans(ink: &[f32]) -> Vec<(usize, usize)> {
         spans.push((s, last));
     }
     spans.into_iter().take(MAX_WORDS).map(|(a, b)| (a.saturating_sub(4), (b + 5).min(ink.len()))).collect()
+}
+
+/// Whether a word-by-word model's reading is (part of) a number: digits, with the marks numbers
+/// hold ([`NUMBER_MARKS`]).
+fn numeric(r: &LineRead) -> bool {
+    let t: String = r.glyphs.iter().filter(|g| !g.is_space()).map(|g| g.text.as_str()).collect();
+    t.chars().any(|c| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || NUMBER_MARKS.contains(c))
+}
+
+/// The words of `words` (each a line and its span, fractions of the line's cut, `widths` pixels
+/// wide), in runs to read together: neighbours in one line at most [`NUMBER_GAP`] apart whose
+/// `reads` are both [`numeric`]; every other word on its own. Indices into `words`.
+fn number_groups(words: &[WordSpan], reads: &[LineRead], widths: &[usize]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for k in 0..words.len() {
+        let joins = k.checked_sub(1).is_some_and(|p| {
+            let (Some((li, (_, b))), Some((lk, (a, _)))) = (words.get(p), words.get(k)) else { return false };
+            let w = widths.get(*lk).copied().unwrap_or(1).max(1) as f32;
+            li == lk && (a - b) * w <= NUMBER_GAP as f32 && reads.get(p).is_some_and(numeric) && reads.get(k).is_some_and(numeric)
+        });
+        match groups.last_mut() {
+            Some(g) if joins => g.push(k),
+            _ => groups.push(vec![k]),
+        }
+    }
+    groups
 }
 
 impl Recognizer {
@@ -1115,6 +1148,7 @@ impl Recognizer {
         }
         let cuts: Vec<Crop> = words.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
         let reads = self.read_cuts(img, &cuts)?;
+        let (words, reads) = self.join_numbers(img, crops, &lines, words, reads)?;
         let mut out: Vec<LineRead> =
             lines.into_iter().map(|l| LineRead { glyphs: Vec::new(), confidence: 0.0, ink: l.ink, core: l.core, rows: l.rows }).collect();
         for ((i, (a, b)), read) in words.into_iter().zip(reads) {
@@ -1140,6 +1174,59 @@ impl Recognizer {
             l.confidence = confidence(&l.glyphs);
         }
         Ok(out)
+    }
+
+    /// Neighbouring words of a line read as parts of one number ("1", "2/1", "0/2026" for
+    /// "12/10/2026": a "1" has wide side bearings, so the gaps beside it pass for gaps between
+    /// words) are cut out together and read again as one; the joined reading replaces the parts
+    /// when it too is a number.
+    fn join_numbers(
+        &self,
+        img: &Rgb,
+        crops: &[Crop],
+        lines: &[LineRead],
+        words: Vec<WordSpan>,
+        reads: Vec<LineRead>,
+    ) -> Result<(Vec<WordSpan>, Vec<LineRead>), String> {
+        let widths: Vec<usize> = lines.iter().map(|l| l.ink.len()).collect();
+        let groups = number_groups(&words, &reads, &widths);
+        if groups.iter().all(|g| g.len() < 2) {
+            return Ok((words, reads));
+        }
+        // Each run of two or more: the words' joined span and its cut.
+        let joined: Vec<Option<(WordSpan, Crop)>> = groups
+            .iter()
+            .map(|g| {
+                if g.len() < 2 {
+                    return None;
+                }
+                let (first, last) = (words.get(*g.first()?)?, words.get(*g.last()?)?);
+                let span = (first.0, (first.1.0, last.1.1));
+                Some((span, crops.get(span.0)?.sub(span.1.0, span.1.1)))
+            })
+            .collect();
+        let cuts: Vec<Crop> = joined.iter().flatten().map(|(_, c)| *c).collect();
+        let mut again = self.read_cuts(img, &cuts)?.into_iter();
+        let (mut out_words, mut out_reads) = (Vec::with_capacity(words.len()), Vec::with_capacity(reads.len()));
+        for (g, j) in groups.iter().zip(joined) {
+            let read = j.and_then(|(span, _)| Some((span, again.next()?)));
+            match read {
+                // One number: no space read inside it.
+                Some((w, r)) if numeric(&r) && !r.glyphs.iter().any(Glyph::is_space) => {
+                    out_words.push(w);
+                    out_reads.push(r);
+                }
+                _ => {
+                    for &k in g {
+                        if let (Some(w), Some(r)) = (words.get(k), reads.get(k)) {
+                            out_words.push(*w);
+                            out_reads.push(r.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok((out_words, out_reads))
     }
 
     /// Read each cut of `img` as a whole.
@@ -1563,6 +1650,20 @@ mod tests {
         let mut empty = LineRead::default();
         split_at_gaps(&mut empty);
         assert_eq!(empty, LineRead::default());
+    }
+
+    #[test]
+    fn parts_of_a_number_read_word_by_word_are_read_together() {
+        let read =
+            |t: &str| LineRead { glyphs: t.chars().map(|c| Glyph { text: c.into(), fu0: 0.0, fu1: 0.0, prob: 0.9 }).collect(), ..Default::default() };
+        // "1", "2/1", "0/2026", a Hebrew word: in a cut 480 px wide, 2 to 16 px apart.
+        let words = vec![(0, (0.0, 0.065)), (0, (0.069, 0.2)), (0, (0.206, 0.5)), (0, (0.52, 0.78)), (1, (0.0, 0.1))];
+        let reads = vec![read("1"), read("2/1"), read("0/2026"), read("ךיראת"), read("5")];
+        assert_eq!(number_groups(&words, &reads, &[480, 480]), vec![vec![0, 1, 2], vec![3], vec![4]]);
+        // Numbers far apart, or in another line, stay apart.
+        let far = vec![(0, (0.0, 0.1)), (0, (0.2, 0.3)), (1, (0.0, 0.1))];
+        assert_eq!(number_groups(&far, &[read("12"), read("34"), read("5")], &[480, 480]), vec![vec![0], vec![1], vec![2]]);
+        assert!(numeric(&read("1,250.75")) && !numeric(&read(".")) && !numeric(&read("12א")));
     }
 
     #[test]

@@ -546,12 +546,20 @@ pub(crate) fn merge_span(
         })
     };
     // Digits and punctuation from another model only fill gaps in the first reading, well clear
-    // of its letters (the ink between two wide Chinese characters is no gap).
+    // of its letters (the ink between two wide Chinese characters is no gap), or take the place
+    // of first-reading words that are junk when they are a number: letters of a script its model
+    // doesn't own (an Arabic model's "12/10/20262'7Nn,n" over a Hebrew date).
     let clear = if line.ink.is_empty() { 0.0 } else { 0.6 * crate::rec::HEIGHT as f32 / line.ink.len() as f32 };
     let near = |r: &Reading| {
         line.glyphs.iter().filter(|g| !g.text.trim().is_empty()).any(|g| (g.fu0 + g.fu1) / 2.0 > r.lo - clear && (g.fu0 + g.fu1) / 2.0 < r.hi + clear)
     };
-    let fills = |r: &Reading| r.writing.is_some() || (!first.iter().any(|f| overlaps(f, r)) && !near(r));
+    let junk = |f: &Reading| f.writing.is_some_and(|w| !owners(w, installed).contains(&model));
+    let fills = |r: &Reading| {
+        let under: Vec<&Reading> = first.iter().filter(|f| overlaps(f, r)).collect();
+        // A number, not a lone digit that passes for a letter ("1" for "і").
+        let number = text_of(&r.glyphs).chars().filter(char::is_ascii_digit).count() >= 2;
+        r.writing.is_some() || if under.is_empty() { !near(r) } else { number && under.iter().all(|f| junk(f)) }
+    };
     let others: Vec<Reading> = others.iter().filter(|r| !doubtful(r) && fills(r)).cloned().collect();
     if others.is_empty() {
         return None;
@@ -882,6 +890,23 @@ mod tests {
         let cjk = read(vec![g("研", 0.25, 0.99), g("修", 0.45, 0.99)]);
         let one = [cand(Script::Arabic, &[("1", 0.4, 0.97)])];
         assert!(merge_span(Script::Main, &cjk, (0.3, 0.42), &one, &installed, &[]).is_none());
+    }
+
+    #[test]
+    fn a_sure_number_takes_the_place_of_junk_in_a_script_the_first_model_does_not_own() {
+        let installed = [Script::Main, Script::Arabic, Script::Hebrew];
+        // An Arabic model read a Hebrew date line as Latin junk ("nn2y7nnv"), beside an Arabic word.
+        let mut glyphs: Vec<Glyph> = "nn2y7nnv".chars().enumerate().map(|(i, c)| g(&c.to_string(), 0.25 + i as f32 * 0.045, 0.6)).collect();
+        glyphs.push(g(" ", 0.65, 1.0));
+        glyphs.extend([g("ع", 0.7, 0.95), g("م", 0.75, 0.95)]);
+        let line = read(glyphs);
+        // The Hebrew pack read a date and a Hebrew word there.
+        let hebrew = [cand(Script::Hebrew, &[("2026", 0.1, 0.97), ("שלום", 0.5, 0.95)])];
+        let (merged, _) = merge_span(Script::Arabic, &line, (0.2, 0.62), &hebrew, &installed, &[]).unwrap();
+        assert!(text(&merged).contains("2026") && text(&merged).contains("שלום"), "{}", text(&merged));
+        // A lone digit that passes for a letter does not ("1" for a junk "i").
+        let lone = [cand(Script::Hebrew, &[("1", 0.1, 0.97)])];
+        assert!(merge_span(Script::Arabic, &line, (0.2, 0.62), &lone, &installed, &[]).is_none());
     }
 
     #[test]
