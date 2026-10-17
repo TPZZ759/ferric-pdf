@@ -1,0 +1,124 @@
+//! Regression tests for vertical text: fonts written vertically (`/WMode 1`, `Identity-V`) and
+//! columns of characters drawn one at a time.
+
+use super::fidelity_tests::{content, page_with, reopen};
+use super::*;
+
+/// A page whose `/F1` is a CID subset (no embedded program) with `encoding` (`Identity-V` or
+/// `Identity-H`) and `descendant` entries added to its CIDFont, whose codes 1 to 4 read 一丁丂七
+/// through a ToUnicode range (so only the codes the page shows are known to have glyphs).
+fn cid_page(content: &str, encoding: &str, descendant: &str) -> Document {
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0001> <0004> <4E00> endbfrange endcmap CMapName currentdict /CMap defineresource pop end end";
+    page_with(
+        content,
+        "<< /Font << /F1 5 0 R >> >>",
+        &[
+            format!("<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Mincho /Encoding /{encoding} /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>"),
+            format!(
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Mincho /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 {descendant} >>"
+            ),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+        ],
+    )
+}
+
+#[test]
+fn a_line_in_a_font_written_vertically_is_one_vertical_column() {
+    let doc = cid_page("BT /F1 20 Tf 1 0 0 1 300 700 Tm <0001000200030004> Tj ET", "Identity-V", "");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let l = &lines[0];
+    assert!(l.vertical && l.text == "一丁丂七", "{l:?}");
+    // Down from the text position by four default advances (one em each), half an em either side.
+    let r = l.rect;
+    assert!((r[0] - 290.0).abs() < 1e-6 && (r[2] - 310.0).abs() < 1e-6, "{r:?}");
+    assert!((r[3] - 700.0).abs() < 1e-6 && (r[1] - 620.0).abs() < 1e-6, "{r:?}");
+    assert!((l.angle + 90.0).abs() < 1e-6 && (l.length - 80.0).abs() < 1e-6);
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert!(blocks.len() == 1 && blocks[0].vertical);
+}
+
+#[test]
+fn vertical_metrics_and_spacing_set_the_column_s_length() {
+    // /W2 gives CID 2 a 600-unit advance; a TJ number moves on down the column; /DW2 the rest.
+    let doc = cid_page("BT /F1 10 Tf 1 0 0 1 100 500 Tm [<00010002> 200 <0003>] TJ ET", "Identity-V", "/DW2 [880 -900] /W2 [2 [-600 500 880]]");
+    let l = &text_lines(&doc, 0).unwrap()[0];
+    // 9 + 6 + 2 (the number) + 9 points down.
+    assert!((l.length - 26.0).abs() < 1e-6, "{l:?}");
+    assert!((l.rect[1] - 474.0).abs() < 1e-6, "{:?}", l.rect);
+}
+
+#[test]
+fn two_vertical_columns_side_by_side_stay_two_lines() {
+    let doc = cid_page("BT /F1 20 Tf 1 0 0 1 300 700 Tm <00010002> Tj 1 0 0 1 276 700 Tm <00030004> Tj ET", "Identity-V", "");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| (l.text.as_str(), l.vertical)).collect::<Vec<_>>(), [("一丁", true), ("丂七", true)]);
+}
+
+#[test]
+fn a_vertical_line_retyped_keeps_the_page_s_codes_and_spacing() {
+    let mut doc = cid_page("BT /F1 20 Tf 1 0 0 1 300 700 Tm [<0001> -50 <0002> -50 <0003> -50 <0004>] TJ ET", "Identity-V", "");
+    let before = text_lines(&doc, 0).unwrap()[0].rect;
+    let edit = replace_line(&mut doc, 0, 0, "七丂丁一").unwrap();
+    assert_eq!(edit.substituted, None);
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    // Glyph for glyph in its places: the same operator with the codes reversed, nothing else.
+    assert!(c.contains("[<0004> -50 <0003> -50 <0002> -50 <0001>] TJ"), "{c}");
+    assert!(!c.contains("PCEd") && c.matches("Tm").count() == 1, "{c}");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert!(lines.len() == 1 && lines[0].text == "七丂丁一" && lines[0].vertical);
+    assert!(lines[0].rect.iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-6));
+}
+
+#[test]
+fn a_vertical_paragraph_retyped_longer_is_patched_down_its_column() {
+    let mut doc = cid_page("BT /F1 20 Tf 1 0 0 1 300 700 Tm <00010002> Tj ET", "Identity-V", "");
+    replace_block(&mut doc, 0, 0, "一丁一").unwrap();
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    assert!(c.contains("<000100020001>") && !c.contains("PCEd"), "{c}");
+    let l = &text_lines(&doc, 0).unwrap()[0];
+    assert!(l.vertical && l.text == "一丁一" && (l.rect[1] - 640.0).abs() < 1e-6, "{l:?}");
+}
+
+#[test]
+fn a_column_drawn_a_character_at_a_time_is_retyped_in_the_page_s_own_codes() {
+    // As Korean jamo charts are drawn: each character on its own line, T* moving down.
+    let mut doc = cid_page("BT /F1 1 Tf 16 0 0 16 10 415 Tm <0001> Tj 0 -1.8 TD <0002> Tj T* <0003> Tj T* <0004> Tj ET", "Identity-H", "");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert!(lines.len() == 1 && lines[0].vertical && lines[0].text == "一丁丂七", "{lines:?}");
+    let edit = replace_block(&mut doc, 0, 0, "七丂丁一").unwrap();
+    assert_eq!(edit.substituted, None);
+    let doc = reopen(&doc);
+    let c = content(&doc);
+    // Every character stays where it was drawn, in the font's code for its new character.
+    assert_eq!(c.split_whitespace().collect::<Vec<_>>().join(" "), "BT /F1 1 Tf 16 0 0 16 10 415 Tm <0004> Tj 0 -1.8 TD <0003> Tj T* <0002> Tj T* <0001> Tj ET");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert!(lines.len() == 1 && lines[0].text == "七丂丁一", "{lines:?}");
+}
+
+#[test]
+fn a_column_drawn_a_character_at_a_time_rewritten_longer_keeps_its_step() {
+    let mut doc = cid_page("BT /F1 1 Tf 16 0 0 16 10 415 Tm <0001> Tj 0 -1.8 TD <0002> Tj T* <0003> Tj ET", "Identity-H", "");
+    replace_block(&mut doc, 0, 0, "一丁丂一").unwrap();
+    let doc = reopen(&doc);
+    let lines = text_lines(&doc, 0).unwrap();
+    assert!(lines.len() == 1 && lines[0].vertical && lines[0].text == "一丁丂一", "{lines:?}");
+    // Four characters 1.8 em (28.8 pt) apart, from the first one's baseline.
+    let c = content(&doc);
+    let ys: Vec<f64> = pdfcraft_content::parse(c.as_bytes()).ops.iter().filter(|o| o.is("Tm")).filter_map(|o| o.num(5)).collect();
+    assert!(ys.windows(2).filter(|w| (w[0] - w[1] - 28.8).abs() < 1e-6).count() >= 3, "{c}");
+    assert!(!c.contains("PCEd"), "{c}");
+}
+
+#[test]
+fn removing_a_vertical_run_keeps_the_text_after_it_in_place() {
+    // A paragraph cleared for the editor's background moves the text position down as its glyphs did.
+    let mut doc = cid_page("BT /F1 20 Tf 1 0 0 1 300 700 Tm <00010002> Tj <0003> Tj ET", "Identity-V", "");
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.len(), 1);
+    clear_block(&mut doc, 0, 0).unwrap();
+    let c = content(&reopen(&doc));
+    assert!(c.contains("2000") && !c.contains("-2000"), "{c}");
+}

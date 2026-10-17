@@ -89,7 +89,9 @@ impl Spacing {
                 }
                 let gap = geometry::continues(&frame, &s.frame, s.size.max(1e-6))?;
                 let kx = s.frame.kx;
-                (gap.abs() < s.size * 0.3 && kx > 1e-9).then(|| Prev { key: k, code, n: trailing - (gap / kx) * 1000.0 / size })
+                // A number moves vertical text down (further along), horizontal text back.
+                let sign = if s.vertical { -1.0 } else { 1.0 };
+                (gap.abs() < s.size * 0.3 && kx > 1e-9).then(|| Prev { key: k, code, n: trailing - sign * (gap / kx) * 1000.0 / size })
             });
             let pieces: Vec<Object> = match op.op.as_slice() {
                 b"TJ" => op.operands.first().and_then(Object::as_array).cloned().unwrap_or_default(),
@@ -112,7 +114,7 @@ impl Spacing {
                     other => {
                         let Some(n) = other.as_f64() else { continue };
                         // A gap that reads as a space ends the word.
-                        if -n / 1000.0 * size > s.state.size * 0.2 {
+                        if if s.vertical { n } else { -n } / 1000.0 * size > s.state.size * 0.2 {
                             prev = None;
                         } else if let Some(pv) = prev.as_mut() {
                             pv.n += n;

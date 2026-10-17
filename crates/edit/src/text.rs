@@ -27,6 +27,8 @@ mod patch;
 #[path = "text_regions.rs"]
 mod regions;
 mod spacing;
+#[cfg(test)]
+mod vertical_tests;
 use regions::{group_blocks, rewrite_styled_block};
 
 /// One line of existing text.
@@ -599,6 +601,8 @@ struct Shown {
     quad: [[f64; 2]; 3],
     /// Drawn invisibly (rendering mode 3 or 7).
     invisible: bool,
+    /// In a font written vertically (`/WMode 1`): `advance` and `frame` run down the page.
+    vertical: bool,
 }
 
 /// The graphics state carried from one of a page's content streams to the next: the streams
@@ -793,10 +797,15 @@ fn interpret(
                     _ => op.operands.last().cloned().into_iter().collect(),
                 };
                 let trm0 = tm.then(&ts.ctm);
+                let tm_start = tm;
                 let start = trm0.apply(0.0, ts.rise);
                 let mut text = String::new();
                 let mut decodable = true;
+                // How far the run goes along its direction (text space): to the right, or down
+                // for a font written vertically (whose glyphs reach `across` either side).
+                let vertical = m.vertical;
                 let mut x_text = 0.0;
+                let mut across: Option<(f64, f64)> = None;
                 // Where the glyphs start and end (adjustments before the first or after the last one
                 // move the text position, but nothing is drawn there).
                 let mut ink: Option<(f64, f64)> = None;
@@ -809,8 +818,17 @@ fn interpret(
                                     Some(t) => text.push_str(&t),
                                     None => decodable = false,
                                 }
-                                let w = m.width(code) * ts.size + ts.char_spacing + if m.is_space(code, len) { ts.word_spacing } else { 0.0 };
-                                x_text += w * ts.scale;
+                                let spacing = ts.char_spacing + if m.is_space(code, len) { ts.word_spacing } else { 0.0 };
+                                if vertical {
+                                    // Down by the vertical advance; spacing moves up the page
+                                    // (ISO 32000-2 §9.4.4: ty = w1 × Tfs + Tc + Tw).
+                                    x_text += m.vertical_advance(code) * ts.size - spacing;
+                                    let left = m.vertical_offset(code).0 * ts.size * ts.scale;
+                                    let right = left + m.width(code) * ts.size * ts.scale;
+                                    across = Some(across.map_or((left, right), |(a, b)| (a.min(left), b.max(right))));
+                                } else {
+                                    x_text += (m.width(code) * ts.size + spacing) * ts.scale;
+                                }
                             }
                             if !s.bytes.is_empty() {
                                 let (lo, hi) = (start.min(x_text), start.max(x_text));
@@ -819,7 +837,8 @@ fn interpret(
                         }
                         other => {
                             if let Some(n) = other.as_f64() {
-                                let dx = -n / 1000.0 * ts.size * ts.scale;
+                                // Vertical text moves down by a positive number (§9.4.3).
+                                let dx = if vertical { n / 1000.0 * ts.size } else { -n / 1000.0 * ts.size * ts.scale };
                                 // A large gap inside TJ reads as a space.
                                 if dx > ts.size * 0.2 && !text.ends_with(' ') {
                                     text.push(' ');
@@ -829,19 +848,29 @@ fn interpret(
                         }
                     }
                 }
-                tm = Matrix([1.0, 0.0, 0.0, 1.0, x_text, 0.0]).then(&tm);
+                tm = if vertical { Matrix([1.0, 0.0, 0.0, 1.0, 0.0, -x_text]) } else { Matrix([1.0, 0.0, 0.0, 1.0, x_text, 0.0]) }.then(&tm);
                 // The box: from descent to ascent along the run, where its glyphs are (a TJ that ends
                 // by moving back, to place what follows, draws nothing there).
                 let (x0, x1) = match ink {
                     Some((a, b)) if b > a + 1e-9 && x_text >= 0.0 => (a, b),
                     _ => (0.0, x_text),
                 };
-                let corners = [
-                    trm0.apply(x0, ts.rise + m.descent * ts.size),
-                    trm0.apply(x1, ts.rise + m.descent * ts.size),
-                    trm0.apply(x0, ts.rise + m.ascent * ts.size),
-                    trm0.apply(x1, ts.rise + m.ascent * ts.size),
-                ];
+                let (left, right) = across.unwrap_or((-0.5 * ts.size, 0.5 * ts.size));
+                let frame = if vertical {
+                    Frame::vertical(&trm0, ts.rise, x_text, left, right)
+                } else {
+                    Frame::new(&trm0, ts.rise, x_text, m.descent * ts.size, m.ascent * ts.size)
+                };
+                let corners = if vertical {
+                    [trm0.apply(left, ts.rise - x0), trm0.apply(left, ts.rise - x1), trm0.apply(right, ts.rise - x0), trm0.apply(right, ts.rise - x1)]
+                } else {
+                    [
+                        trm0.apply(x0, ts.rise + m.descent * ts.size),
+                        trm0.apply(x1, ts.rise + m.descent * ts.size),
+                        trm0.apply(x0, ts.rise + m.ascent * ts.size),
+                        trm0.apply(x1, ts.rise + m.ascent * ts.size),
+                    ]
+                };
                 let rect = corners
                     .iter()
                     .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]);
@@ -855,14 +884,15 @@ fn interpret(
                     op: i,
                     extra_ops: Vec::new(),
                     advance: x_text,
-                    tm: Matrix([tm.0[0], tm.0[1], tm.0[2], tm.0[3], tm.0[4] - x_text * tm.0[0], tm.0[5] - x_text * tm.0[1]]),
+                    vertical,
+                    tm: tm_start,
                     state: ts.clone(),
                     tlm,
                     bt_op: at_bt.0,
                     bt_state: at_bt.1.clone(),
                     text,
                     rect,
-                    frame: Frame::new(&trm0, ts.rise, x_text, m.descent * ts.size, m.ascent * ts.size),
+                    frame,
                     baseline: start.1,
                     start_x: start.0,
                     bt,
@@ -951,7 +981,7 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
                 color: fill_color(&s.state.fill),
                 decodable: s.decodable,
                 rtl: false,
-                vertical: false,
+                vertical: s.vertical,
                 face: s.face.clone(),
                 angle: s.frame.angle(),
                 advance_axis: s.frame.along,
@@ -1019,7 +1049,8 @@ fn join_vertical_runs(lines: Vec<TextLine>) -> Vec<TextLine> {
         let t = l.text.trim();
         let n = t.chars().count();
         let size = l.size.max(1.0);
-        (1..=2).contains(&n) && t.chars().all(vertical_char) && l.rect[2] - l.rect[0] < size * 1.6 * n as f64
+        // Lines in a font written vertically are vertical already.
+        !l.vertical && (1..=2).contains(&n) && t.chars().all(vertical_char) && l.rect[2] - l.rect[0] < size * 1.6 * n as f64
     };
     if lines.iter().filter(|l| piece(l)).count() < 3 {
         return lines;
@@ -1098,7 +1129,10 @@ fn join_rtl_runs(lines: Vec<TextLine>) -> Vec<TextLine> {
         return lines;
     }
     // Runs of one line may differ in font (an edit draws what the font lacks in another one).
-    let same_style = |a: &TextLine, b: &TextLine| a.stream == b.stream && (a.size - b.size).abs() < a.size.max(1.0) * 0.05 && a.color == b.color;
+    // Vertical lines side by side are columns, not runs of one line.
+    let same_style = |a: &TextLine, b: &TextLine| {
+        !a.vertical && !b.vertical && a.stream == b.stream && (a.size - b.size).abs() < a.size.max(1.0) * 0.05 && a.color == b.color
+    };
     // Rows: lines whose baselines are within a third of their size, each row left to right.
     let mut order: Vec<usize> = (0..lines.len()).collect();
     order.sort_by(|&a, &b| lines[b].origin.baseline.total_cmp(&lines[a].origin.baseline));
@@ -1227,7 +1261,7 @@ fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<(usize, Frame, f64)>, 
             color: fill_color(&s.state.fill),
             decodable: s.decodable,
             rtl: false,
-            vertical: false,
+            vertical: s.vertical,
             face: s.face.clone(),
             angle: s.frame.angle(),
             advance_axis: s.frame.along,
@@ -2196,17 +2230,23 @@ fn patched_line(
             for (name, f) in fonts_res.iter().take(256) {
                 let Some(dict) = doc.resolve(f).as_dict().cloned().filter(|_| name.as_slice() != s.font.as_slice()) else { continue };
                 let other = Metrics::from_dict(doc, &dict);
-                if pdfcraft_fonts::embedding::face_key(&other.base_font) != key {
+                if pdfcraft_fonts::embedding::face_key(&other.base_font) != key || other.vertical != m.vertical {
                     continue;
                 }
                 let Some(bytes) = own_encode(&other, word) else { continue };
                 let mut at = 0usize;
                 let mut glyphs = Vec::new();
                 for (code, len) in other.codes(&bytes) {
-                    glyphs.push((bytes.get(at..at + len)?.to_vec(), other.width(code)));
+                    let em = if other.vertical { other.vertical_advance(code) } else { other.width(code) };
+                    glyphs.push((bytes.get(at..at + len)?.to_vec(), em));
                     at += len;
                 }
-                return Some(patch::WordFont { name: String::from_utf8_lossy(name).into_owned(), size: s.state.size, glyphs });
+                let vertical = other.vertical;
+                return Some(patch::WordFont { vertical, name: String::from_utf8_lossy(name).into_owned(), size: s.state.size, glyphs });
+            }
+            // A horizontal fallback can't stand in a vertical run.
+            if s.vertical {
+                return None;
             }
             let face = crate::fallback::face_for(&m.base_font, Some(m), m.bold, m.italic, word)?;
             let made = outline_type3(doc, &mut fonts_out, &face, word, Some(m)).ok()?;
@@ -2214,7 +2254,7 @@ fn patched_line(
             let glyphs =
                 word.chars().map(|c| Some((vec![made.codes.get(&c)?.1], made.widths.iter().find(|w| w.0 == c)?.1))).collect::<Option<Vec<_>>>()?;
             substituted = Some(made.label.clone());
-            Some(patch::WordFont { name: name.clone(), size: s.state.size, glyphs })
+            Some(patch::WordFont { vertical: false, name: name.clone(), size: s.state.size, glyphs })
         };
         let mut all = Vec::with_capacity(copies.len() + 1);
         for line in std::iter::once(target).chain(copies.iter().filter_map(|i| lines.get(*i))) {
@@ -2650,7 +2690,8 @@ pub fn clear_block(doc: &mut Document, page: usize, block: usize) -> Result<(), 
         if s.state.render_mode >= 4 {
             return Err(EditError::Invalid("text used as a clipping path cannot be previewed for editing".into()));
         }
-        let denominator = s.state.size * s.state.scale;
+        // A number moves vertical text down, horizontal text back (§9.4.3).
+        let denominator = if s.vertical { -s.state.size } else { s.state.size * s.state.scale };
         let adjustment = if denominator != 0.0 { -1000.0 * s.advance / denominator } else { 0.0 };
         if !adjustment.is_finite() || (denominator == 0.0 && s.advance != 0.0) {
             return Err(EditError::Invalid("the paragraph's text advance cannot be previewed".into()));
@@ -2857,21 +2898,18 @@ fn edit_block(
                 _ => Ok(edit),
             }
         };
-        if !b.vertical
-            && let Some((index, line_text, limit)) = one_line_change(&lines, &b, &new, crop)
+        if let Some((index, line_text, limit)) = one_line_change(&lines, &b, &new, crop)
             && let Some(edit) = patched_line(doc, page, &lines, index, &line_text, Some(limit))?
         {
             return settle(doc, edit);
         }
         // Words replaced in place in several runs (two words of different runs swapped): each run
         // is patched with its own words, keeping its style; when one can't be, nothing changes.
-        if !b.vertical
-            && let Some(changes) = {
-                let streams = content_streams(doc, &page_dict(doc, page)?.dict);
-                let ops = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>()).parse().ops;
-                in_place_changes(&lines, &b, &new, crop, &ops).filter(|c| c.len() > 1)
-            }
-            && let Some(edit) = patched_lines(doc, page, &lines, &changes)?
+        if let Some(changes) = {
+            let streams = content_streams(doc, &page_dict(doc, page)?.dict);
+            let ops = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>()).parse().ops;
+            in_place_changes(&lines, &b, &new, crop, &ops).filter(|c| c.len() > 1)
+        } && let Some(edit) = patched_lines(doc, page, &lines, &changes)?
         {
             return settle(doc, edit);
         }
@@ -2924,6 +2962,13 @@ fn edit_block(
     let text = draft.split(paragraph_separator).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
     let o = &first.origin;
     let (font_name, old_size) = o.state.font.clone().ok_or_else(|| EditError::Invalid("the paragraph has no font".into()))?;
+    let vertical = members.iter().all(|l| l.vertical);
+    // The codes the page shows each character with in the paragraph's font: a subset font certainly
+    // has those glyphs, whatever its widths table or ToUnicode ranges leave out.
+    let first_codes: HashMap<char, Vec<u8>> = {
+        let shown = interpret(doc, &ops, &fonts_res, &mut HashMap::new(), &mut Carry::new(), None, false);
+        patch::used_codes(&ops, &shown).remove(font_name.as_bytes()).unwrap_or_default()
+    };
     let k = o.k.max(1e-6);
     // The paragraph's frame: its lines' extents along the first line's baseline (see `geometry`),
     // and the user-space length of a text-space unit along it. Widths, wrapping and alignment
@@ -2954,7 +2999,11 @@ fn edit_block(
     let shown_of = |s: &str| crate::bidi::display(s);
     let shown_text = shown_of(&text);
     let own_style = style.family.is_none() && style.bold.is_none();
-    let reuse = own_style && metrics.as_ref().is_some_and(|m| source_encodes(m, &shown_text));
+    // A vertical column may also show what the page shows in its font (a subset's codes).
+    let reuse = own_style
+        && metrics
+            .as_ref()
+            .is_some_and(|m| source_encodes(m, &shown_text) || vertical && shown_text.chars().all(|c| first_codes.contains_key(&c) || c == ' '));
     let space = metrics.as_ref().map_or(0.33, |m| source_space(doc, &fonts_res, m));
     // With the paragraph's own style, words its font can't show go to a fallback and the rest
     // keep the font; a chosen family or weight sets the whole paragraph in it.
@@ -3053,7 +3102,6 @@ fn edit_block(
             .sum();
         t * o_state.scale * kx
     };
-    let vertical = members.iter().all(|l| l.vertical);
     // The first line may start right of the others (indented, or after text in another run on its
     // line): it keeps its start, and the other lines start where they did.
     // Measured along the first line's own baseline (the paragraph may be turned).
@@ -3151,22 +3199,57 @@ fn edit_block(
     let mut current_font = state.font.as_ref().map(|(f, _)| f.clone());
     let mut underlines: Vec<(f64, f64, f64)> = Vec::new(); // (x0, x1, y) in text space
     if vertical {
-        // Down the column from where its first character was, one em a character, each centred
-        // across the column; the text matrix is set for every character.
+        // Down the column from where its first character was, each centred across the column;
+        // the text matrix is set for every character. A font written vertically places its
+        // glyphs itself (the text position is the top of the glyph's box, its centre across) and
+        // they go down by their vertical advances; other glyphs (a column of characters drawn one
+        // at a time, a fallback face) are set a step apart, the column's own step when it shows
+        // one, else an em.
         let base = o.tm;
+        let own_vertical = metrics.as_ref().is_some_and(|m| m.vertical);
+        let step = first
+            .words
+            .get(1)
+            .zip(Matrix(base).invert())
+            .map(|(w, inv)| {
+                let p = inv.apply(w.tm[4], w.tm[5]);
+                p.0.hypot(p.1)
+            })
+            .filter(|s| s.is_finite() && *s > size * 0.5 && *s < size * 4.0 && !own_vertical)
+            .unwrap_or(size);
+        let codes_of =
+            |m: &Metrics, c: char| -> Option<Vec<u8>> { first_codes.get(&c).cloned().or_else(|| own_encode(m, c.encode_utf8(&mut [0u8; 4]))) };
         let mut i = 0usize;
+        let mut down = 0.0;
         for (own, piece) in runs_of(&text) {
             for c in piece.chars() {
                 let mut buf = [0u8; 4];
                 let one: &str = c.encode_utf8(&mut buf);
                 let (shows, w) = match metrics.as_ref().filter(|_| own) {
-                    Some(m) => (
-                        vec![(font_name.clone(), own_encode(m, one).ok_or_else(|| EditError::Invalid(format!("\"{c}\" can't be shown")))?)],
-                        own_width(m, one),
-                    ),
+                    Some(m) => {
+                        let bytes = codes_of(m, c).ok_or_else(|| EditError::Invalid(format!("\"{c}\" can't be shown")))?;
+                        let w = m.codes(&bytes).iter().map(|(code, _)| m.width(*code) * size).sum::<f64>();
+                        (vec![(font_name.clone(), bytes)], w)
+                    }
                     None => (encode(one).ok_or_else(|| EditError::Invalid(format!("\"{c}\" can't be shown")))?, fallback_width(one)),
                 };
-                let (tx, ty) = ((size - w).max(0.0) / 2.0, -(i as f64) * size);
+                let in_own = own && metrics.is_some();
+                let (tx, ty) = if own_vertical && in_own {
+                    (0.0, -down)
+                } else if own_vertical {
+                    // A horizontal glyph in a vertical column: centred, its baseline where a
+                    // vertical font's default origin would put it.
+                    (-w / 2.0, -down - 0.88 * size)
+                } else {
+                    ((size - w).max(0.0) / 2.0, -(i as f64) * step)
+                };
+                down += match metrics.as_ref().filter(|m| in_own && m.vertical) {
+                    Some(m) => {
+                        let bytes = shows.first().map(|s| s.1.clone()).unwrap_or_default();
+                        m.codes(&bytes).iter().map(|(code, _)| m.vertical_advance(*code) * size).sum::<f64>() - o_state.char_spacing
+                    }
+                    None => size,
+                };
                 let m = [base[0], base[1], base[2], base[3], base[4] + base[0] * tx + base[2] * ty, base[5] + base[1] * tx + base[3] * ty];
                 // The matrix is kept to full precision: rounding a turned matrix would turn the text.
                 block_ops.push(Op::new("Tm", m.iter().map(|v| geometry::exact(*v)).collect()));
@@ -3278,11 +3361,8 @@ fn edit_block(
     let shown = interpret(doc, &ops, &fonts_res, &mut HashMap::new(), &mut Carry::new(), None, false);
     let mut placeholders: HashMap<usize, Vec<Op>> = HashMap::new();
     for s in shown.iter().filter(|s| drop.contains(&s.op)) {
-        let upright = !vertical
-            && fonts_res
-                .get(&s.font)
-                .and_then(|f| doc.resolve(f).as_dict().cloned())
-                .is_some_and(|f| matches!(vertical_encoding(doc, &f), Ok(false)));
+        // The writing mode must be known for the move to go the right way.
+        let upright = fonts_res.get(&s.font).and_then(|f| doc.resolve(f).as_dict().cloned()).is_some_and(|f| vertical_encoding(doc, &f).is_ok());
         if let Some(op) = ops.get(s.op) {
             placeholders.insert(s.op, advance_placeholder(op, s, upright));
         }
@@ -3410,7 +3490,8 @@ fn advance_placeholder(op: &Op, s: &Shown, horizontal: bool) -> Vec<Op> {
     if op.is("'") || op.is("\"") {
         v.push(Op::new("T*", vec![]));
     }
-    let d = s.state.size * s.state.scale;
+    // A number moves vertical text down, horizontal text back (§9.4.3).
+    let d = if s.vertical { -s.state.size } else { s.state.size * s.state.scale };
     let adjust = -s.advance * 1000.0 / d;
     if horizontal && d.abs() > 1e-9 && adjust.is_finite() && adjust.abs() > 1e-6 {
         v.push(Op::new("TJ", vec![Object::Array(vec![Object::Real(adjust)])]));

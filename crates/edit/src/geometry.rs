@@ -75,6 +75,27 @@ impl Frame {
         }
     }
 
+    /// The frame of a run written vertically (a font with `/WMode 1`, ISO 32000-2 §9.7.4.3): it
+    /// advances down text space's y axis, so the baseline runs along text-space −y and "up" is
+    /// text-space +x (the next column, set to the left, is below it in this frame, as the next
+    /// line of horizontal text is). `advance` is how far it goes down (text space) and `left`,
+    /// `right` how far its glyphs reach across, from the vertical origin (text space, usually
+    /// half an em either way).
+    pub(crate) fn vertical(trm: &Matrix, rise: f64, advance: f64, left: f64, right: f64) -> Frame {
+        let [a, b, c, d, ..] = trm.0.map(finite);
+        let origin = trm.apply(0.0, rise);
+        let (kx, ky) = (c.hypot(d), a.hypot(b));
+        Frame {
+            origin: (finite(origin.0), finite(origin.1)),
+            along: unit(-c, -d, [0.0, -1.0]),
+            up: unit(a, b, [1.0, 0.0]),
+            kx,
+            ky,
+            u: ordered(0.0, finite(advance * kx)),
+            v: ordered(finite(left * ky), finite(right * ky)),
+        }
+    }
+
     /// Coordinates `(along, up)` of the user-space point `p` relative to the frame's origin.
     pub(crate) fn coords(&self, p: (f64, f64)) -> (f64, f64) {
         let (dx, dy) = (p.0 - self.origin.0, p.1 - self.origin.1);

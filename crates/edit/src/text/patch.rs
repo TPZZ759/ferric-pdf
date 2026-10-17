@@ -84,22 +84,32 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// How far `bytes` move the text position along the run (down it, for a font written
+    /// vertically: spacing then moves it back up, as `interpret` reads it).
     fn advance(&self, bytes: &[u8]) -> f64 {
         let ts = &self.shown.state;
         let Some((_, m)) = &ts.font else { return 0.0 };
-        m.codes(bytes)
-            .iter()
-            .map(|(c, l)| (m.width(*c) * ts.size + ts.char_spacing + if m.is_space(*c, *l) { ts.word_spacing } else { 0.0 }) * ts.scale)
-            .sum()
+        let spacing = |c: u32, l: usize| ts.char_spacing + if m.is_space(c, l) { ts.word_spacing } else { 0.0 };
+        if self.shown.vertical {
+            return m.codes(bytes).iter().map(|(c, l)| m.vertical_advance(*c) * ts.size - spacing(*c, *l)).sum();
+        }
+        m.codes(bytes).iter().map(|(c, l)| (m.width(*c) * ts.size + spacing(*c, *l)) * ts.scale).sum()
+    }
+
+    /// The text-space unit of a `TJ` number along the run: a number moves horizontal text back,
+    /// vertical text on down the page (ISO 32000-2 §9.4.3).
+    fn number_unit(&self) -> f64 {
+        let ts = &self.shown.state;
+        if self.shown.vertical { -ts.size / 1000.0 } else { ts.size * ts.scale / 1000.0 }
     }
 
     fn number_advance(&self, n: f64) -> f64 {
-        -n / 1000.0 * self.shown.state.size * self.shown.state.scale
+        -n * self.number_unit()
     }
 
     /// The `TJ` number that moves the text position by `user` along the baseline (user space).
     fn number_for(&self, user: f64) -> Option<f64> {
-        let d = self.shown.state.size * self.shown.state.scale * self.shown.frame.kx;
+        let d = self.number_unit() * 1000.0 * self.shown.frame.kx;
         let n = -user * 1000.0 / d;
         (d.abs() > 1e-9 && n.is_finite()).then_some(n)
     }
@@ -329,6 +339,8 @@ pub(super) type Kerning = HashMap<Vec<u8>, Box<dyn Fn(u32, u32) -> f64>>;
 /// A word set in another font than its run's (that font lacks a glyph of it): the font's
 /// resource name and size, and each glyph's code bytes and advance in em.
 pub(super) struct WordFont {
+    /// Whether the font is written vertically (only such a font can stand in a vertical run).
+    pub(super) vertical: bool,
     pub(super) name: String,
     pub(super) size: f64,
     pub(super) glyphs: Vec<(Vec<u8>, f64)>,
@@ -353,8 +365,15 @@ pub(super) fn patch_line(
     cx: &Context,
     fallback: WordFallback,
 ) -> Result<Patch, &'static str> {
+    let by_op: HashMap<usize, &Shown> = shown.iter().map(|s| (s.op, s)).collect();
+    // A vertical line retyped with as many characters: each glyph keeps its place (a column of
+    // characters each placed on its own, the page's own spacing between them). Otherwise only a
+    // line in a font written vertically is patched, as horizontal lines are.
     if line.vertical {
-        return Err("vertical text");
+        let slots = patch_slots(line, new, ops, shown, &by_op);
+        if slots.is_ok() || !line.ops.iter().filter_map(|oi| by_op.get(oi)).all(|s| s.vertical) {
+            return slots;
+        }
     }
     // Right-to-left text is compared and patched as drawn (display order, see `bidi`). Scripts
     // whose letters join (Arabic) and Hebrew points need shaping: those lines are rewritten.
@@ -372,7 +391,6 @@ pub(super) fn patch_line(
     if new.chars().any(|c| c.is_whitespace() && c != ' ' && !line_text.contains(c)) {
         return Err("a space other than the plain one");
     }
-    let by_op: HashMap<usize, &Shown> = shown.iter().map(|s| (s.op, s)).collect();
     let units = line_units(line, ops, &by_op).ok_or("the line's operators can't be read")?;
     let old: String = units.iter().map(|u| u.text.as_str()).collect();
     if old != line_text {
@@ -601,7 +619,7 @@ fn patch_steps(
         let Some(s) = by_op.get(&u.op).copied() else { continue };
         let Some((_, m)) = s.state.font.as_ref() else { continue };
         if encode(m, used.get(&u.op), &u.text).is_none() {
-            let word = fallback(s, &u.text).ok_or("the run's font lacks a glyph")?;
+            let word = fallback(s, &u.text).filter(|w| w.vertical == s.vertical).ok_or("the run's font lacks a glyph")?;
             other_font.insert(si, word);
         }
     }
@@ -649,16 +667,21 @@ fn patch_steps(
                 push(Kind::Font(word.name.clone(), word.size), String::new(), 0.0);
                 for (n, (g, em)) in word.glyphs.iter().enumerate() {
                     if n > 0 && tracking.abs() >= 0.5 {
-                        push(Kind::Number(pdfcraft_content::num(tracking)), String::new(), -tracking / 1000.0 * word.size * ts.scale);
+                        push(
+                            Kind::Number(pdfcraft_content::num(tracking)),
+                            String::new(),
+                            run.number_advance(tracking) * word.size / ts.size.max(1e-9),
+                        );
                     }
-                    push(Kind::Glyph(g.clone()), String::new(), (em * word.size + ts.char_spacing) * ts.scale);
+                    let adv = if run.shown.vertical { em * word.size - ts.char_spacing } else { (em * word.size + ts.char_spacing) * ts.scale };
+                    push(Kind::Glyph(g.clone()), String::new(), adv);
                 }
                 push(Kind::Font(own, ts.size), String::new(), 0.0);
                 continue;
             }
             let bytes = encode(m, used.get(&u.op), &u.text).ok_or("the run's font lacks a glyph")?;
             let key = spacing::font_size(run.shown);
-            let kern = cx.kerning.get(&run.shown.font);
+            let kern = cx.kerning.get(&run.shown.font).filter(|_| !run.shown.vertical);
             let kern_tracking = kern.and_then(|k| cx.spacing.follows_kerning(&key, &|a, b| k(a, b)));
             let extra = squeeze.get(&u.op).copied().unwrap_or(0.0) + same_room.get(&si).copied().unwrap_or(0.0);
             let mut glyphs: Vec<Vec<u8>> = Vec::new();
@@ -831,6 +854,62 @@ fn patch_steps(
     Err("a run would grow into text placed after it")
 }
 
+/// Patch a column of characters each drawn where it is (a vertical line in a horizontal font, a
+/// character or two per operator): the new text has a character for each of the line's, spaces
+/// where it has them, and each glyph is replaced in place by the code the page (or the font)
+/// shows its new character with. Everything else stays: no glyph moves.
+fn patch_slots(line: &TextLine, new: &str, ops: &[Op], shown: &[Shown], by_op: &HashMap<usize, &Shown>) -> Result<Patch, &'static str> {
+    let units = line_units(line, ops, by_op).ok_or("the line's operators can't be read")?;
+    let old: String = units.iter().map(|u| u.text.as_str()).collect();
+    if old != line.text {
+        return Err("the line's text doesn't round-trip");
+    }
+    let (old_chars, new_chars): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    if old_chars.len() != new_chars.len() || old_chars.iter().zip(&new_chars).any(|(a, b)| a.is_whitespace() != b.is_whitespace()) {
+        return Err("a column drawn a character at a time keeps its number of characters");
+    }
+    if old_chars == new_chars {
+        return Ok(Patch::Same);
+    }
+    let mut by_font = used_codes(ops, shown);
+    // Each character of the line is one glyph (or a space a number reads as).
+    let mut at = 0usize;
+    let mut out: Vec<Unit> = Vec::with_capacity(units.len());
+    for u in &units {
+        let n = u.text.chars().count();
+        let mut unit = u.clone();
+        if let (Kind::Glyph(bytes), 1) = (&u.kind, n) {
+            let (Some(&was), Some(&now)) = (old_chars.get(at), new_chars.get(at)) else { return Err("bad text") };
+            if was != now {
+                let s = by_op.get(&u.op).ok_or("a run without its state")?;
+                let (_, m) = s.state.font.as_ref().ok_or("a run without a font")?;
+                let code = by_font.entry(s.font.clone()).or_default().get(&now).cloned();
+                let code = code.or_else(|| own_encode(m, now.encode_utf8(&mut [0u8; 4]))).ok_or("the run's font lacks a glyph")?;
+                let run = Run { shown: s };
+                // A glyph of another width would move the ones after it in its operator.
+                let later = units.iter().any(|x| x.op == u.op && x.src > u.src && matches!(x.kind, Kind::Glyph(_)));
+                if later && (run.advance(&code) - run.advance(bytes)).abs() > s.state.size.abs() * 0.02 {
+                    return Err("a glyph of another width would move its neighbours");
+                }
+                unit.kind = Kind::Glyph(code);
+            }
+        } else if n > 1 || matches!(u.kind, Kind::Glyph(_)) && n == 0 && u.locked {
+            return Err("a glyph that reads as several characters");
+        }
+        at += n;
+        out.push(unit);
+    }
+    let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
+    for &oi in line.ops.iter().filter(|oi| by_op.contains_key(oi)) {
+        let before: Vec<&Unit> = units.iter().filter(|u| u.op == oi && !matches!(u.kind, Kind::Join)).collect();
+        let now: Vec<&Unit> = out.iter().filter(|u| u.op == oi && !matches!(u.kind, Kind::Join)).collect();
+        if !same_units(&before, &now) {
+            edits.insert(oi, rebuild(ops.get(oi).ok_or("an operator went missing")?, &now));
+        }
+    }
+    Ok(Patch::Ops { edits, right: None })
+}
+
 /// Marked-content operator `op` (`BDC`) for a span whose words were all replaced: its `/ActualText`
 /// set to `actual` (the new words, when the span held exactly the replaced ones), else removed.
 /// `None` when nothing else is left to mark (no tag reference, no other property).
@@ -887,7 +966,7 @@ fn average_tracking(units: &[Unit], ranges: &[Range<usize>]) -> Option<f64> {
 
 /// For each font resource, the code the page already shows each single character with. A subset
 /// font certainly has those glyphs, whatever its widths table leaves out.
-fn used_codes(ops: &[Op], shown: &[Shown]) -> HashMap<Vec<u8>, HashMap<char, Vec<u8>>> {
+pub(super) fn used_codes(ops: &[Op], shown: &[Shown]) -> HashMap<Vec<u8>, HashMap<char, Vec<u8>>> {
     let mut out: HashMap<Vec<u8>, HashMap<char, Vec<u8>>> = HashMap::new();
     for s in shown {
         let (Some((_, m)), Some(op)) = (s.state.font.as_ref(), ops.get(s.op)) else { continue };
@@ -1009,7 +1088,7 @@ fn rebuild(op: &Op, units: &[&Unit]) -> Vec<Op> {
 /// the line matrix (`Td`, `TD`, `T*`, `'`, `"`) moves back by as much. `None` (changing nothing)
 /// when that can't be done.
 fn move_run(ops: &[Op], by_op: &HashMap<usize, &Shown>, b_op: usize, by: f64, edits: &mut HashMap<usize, Vec<Op>>) -> Option<()> {
-    let s = by_op.get(&b_op)?;
+    let s = by_op.get(&b_op).filter(|s| !s.vertical)?;
     let dx = by / s.frame.kx;
     if !dx.is_finite() || s.frame.kx < 1e-9 {
         return None;

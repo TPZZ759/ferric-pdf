@@ -68,6 +68,14 @@ pub struct Metrics {
     code_len: usize,
     /// Valid single-character explicit mappings, preindexed once for large full CJK fonts.
     explicit_reverse: HashMap<char, u32>,
+    /// Whether the font is written vertically (a composite font whose CMap has `/WMode 1`, as
+    /// `Identity-V` does, ISO 32000-2 §9.7.4.3): glyphs then advance down the page.
+    pub vertical: bool,
+    /// Vertical metrics (glyph units): `/DW2` (the vertical origin's y and the advance, default
+    /// `[880 -1000]`) and `/W2` per CID (advance, origin x, origin y), singles and ranges.
+    dw2: (f64, f64),
+    w2: HashMap<u32, (f64, f64, f64)>,
+    w2_ranges: Vec<(u32, u32, (f64, f64, f64))>,
 }
 
 fn nums(doc: &Document, o: Option<&Object>) -> Vec<f64> {
@@ -485,6 +493,77 @@ fn number(t: &Tok) -> Option<u32> {
     }
 }
 
+/// Most `/W2` entries read (a range counts once).
+const MAX_W2: usize = 65_536;
+
+/// Vertical metrics by CID and by CID range, (advance, origin x, origin y) in glyph units.
+type W2 = (HashMap<u32, (f64, f64, f64)>, Vec<(u32, u32, (f64, f64, f64))>);
+
+/// A CID font's `/W2` (ISO 32000-2 §9.7.4.3): `c [w1y v1x v1y …]` and `c1 c2 w1y v1x v1y`.
+fn read_w2(doc: &Document, w: &[Object]) -> W2 {
+    let (mut singles, mut ranges) = (HashMap::new(), Vec::new());
+    let num = |o: Option<&Object>| o.and_then(|o| doc.resolve(o).as_f64()).filter(|v| v.is_finite());
+    let cid = |v: f64| (v >= 0.0 && v <= f64::from(u32::MAX)).then_some(v as u32);
+    let mut i = 0usize;
+    while i < w.len() && singles.len() + ranges.len() < MAX_W2 {
+        let Some(c0) = num(w.get(i)).and_then(cid) else { break };
+        match w.get(i + 1).map(|o| doc.resolve(o)) {
+            Some(a) if a.as_array().is_some() => {
+                let list: Vec<f64> = a.as_array().into_iter().flatten().filter_map(|x| doc.resolve(x).as_f64()).collect();
+                for (k, [a, b, c]) in list.as_chunks::<3>().0.iter().enumerate().take(MAX_W2) {
+                    if let Ok(k) = u32::try_from(k) {
+                        singles.insert(c0.saturating_add(k), (*a, *b, *c));
+                    }
+                }
+                i += 2;
+            }
+            Some(_) => {
+                let (Some(c1), Some(a), Some(b), Some(c)) =
+                    (num(w.get(i + 1)).and_then(cid), num(w.get(i + 2)), num(w.get(i + 3)), num(w.get(i + 4)))
+                else {
+                    break;
+                };
+                ranges.push((c0, c1, (a, b, c)));
+                i += 5;
+            }
+            None => break,
+        }
+    }
+    (singles, ranges)
+}
+
+/// Whether a composite font's `/Encoding` writes vertically: a predefined CMap whose name ends in
+/// `-V` (`Identity-V`), an embedded one with `/WMode 1` (in its dictionary or its program), or one
+/// that uses such a CMap. A few levels of `/UseCMap` at most.
+fn vertical_cmap(doc: &Document, encoding: &Object) -> bool {
+    let mut next = Some(encoding.clone());
+    for _ in 0..8 {
+        let Some(o) = next.take() else { return false };
+        match &*doc.resolve(&o) {
+            Object::Name(n) => return n.ends_with(b"-V"),
+            Object::Stream(s) => {
+                if let Some(mode) = s.dict.get(b"WMode").and_then(|m| doc.resolve(m).as_int()) {
+                    return mode == 1;
+                }
+                if let Ok(data) = s.decoded_within(8 * 1024 * 1024) {
+                    let mut after_wmode = false;
+                    for t in Lexer::new(&data) {
+                        if let Tok::Word(w) = t {
+                            if after_wmode {
+                                return w == b"1";
+                            }
+                            after_wmode = w == b"/WMode";
+                        }
+                    }
+                }
+                next = s.dict.get(b"UseCMap").cloned();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Codespace ranges and CID mappings from an embedded CMap stream, at most
 /// [`MAX_CMAP_RANGES`] of each (every glyph searches them).
 #[allow(clippy::type_complexity)]
@@ -555,6 +634,10 @@ impl Metrics {
             italic_angle: 0.0,
             code_len: 1,
             explicit_reverse: (32..127u8).map(|c| (char::from(c), u32::from(c))).collect(),
+            vertical: false,
+            dw2: (880.0, -1000.0),
+            w2: HashMap::new(),
+            w2_ranges: Vec::new(),
         }
     }
 
@@ -620,6 +703,7 @@ impl Metrics {
                 }
                 m.cid_map = cids;
             }
+            m.vertical = font.get(b"Encoding").is_some_and(|e| vertical_cmap(doc, e));
             let desc = font
                 .get(b"DescendantFonts")
                 .map(|d| doc.resolve(d))
@@ -651,6 +735,15 @@ impl Metrics {
                         None => break,
                     }
                 }
+            }
+            if let Ok([vy, w1]) = <[f64; 2]>::try_from(nums(doc, desc.get(b"DW2")))
+                && vy.is_finite()
+                && w1.is_finite()
+            {
+                m.dw2 = (vy, w1);
+            }
+            if let Some(w) = desc.get(b"W2").map(|w| doc.resolve(w)).and_then(|w| w.as_array().cloned()) {
+                (m.w2, m.w2_ranges) = read_w2(doc, &w);
             }
             descriptor = dict(doc, desc.get(b"FontDescriptor"));
         } else {
@@ -797,6 +890,28 @@ impl Metrics {
             }
         }
         out
+    }
+
+    /// The `/W2` entry of `code`'s CID, if any: (advance, origin x, origin y) in glyph units.
+    fn w2_of(&self, code: u32) -> Option<(f64, f64, f64)> {
+        let cid = self.cid(code);
+        self.w2.get(&cid).copied().or_else(|| self.w2_ranges.iter().find(|(a, b, _)| cid >= *a && cid <= *b).map(|r| r.2))
+    }
+
+    /// A vertical font's advance of `code` down the page, in text space per unit of font size
+    /// (positive: `-w1y` of `/W2`, else of `/DW2`, ISO 32000-2 §9.7.4.3).
+    pub fn vertical_advance(&self, code: u32) -> f64 {
+        -self.w2_of(code).map_or(self.dw2.1, |v| v.0) * self.scale
+    }
+
+    /// A vertical font's position vector of `code` (text space per unit of font size): where the
+    /// glyph's horizontal origin is from the vertical origin the text position marks, as `(x, y)`
+    /// (`-v`; by default half the glyph's width to the left and `/DW2`'s y below).
+    pub fn vertical_offset(&self, code: u32) -> (f64, f64) {
+        match self.w2_of(code) {
+            Some((_, vx, vy)) => (-vx * self.scale, -vy * self.scale),
+            None => (-self.width(code) / 2.0, -self.dw2.0 * self.scale),
+        }
     }
 
     /// Word spacing applies to the single-byte code 32 (§9.3.3).
