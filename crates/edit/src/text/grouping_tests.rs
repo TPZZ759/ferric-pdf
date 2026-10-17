@@ -139,3 +139,69 @@ fn rows_of_two_tagged_blocks_are_two_paragraphs_whatever_their_tag() {
     let doc = pdf(&objs);
     assert_eq!(texts(&doc), ["First paragraph of text", "Second paragraph with a link and a second row."]);
 }
+
+#[test]
+fn a_run_in_heading_does_not_set_its_row_apart() {
+    // tracemonkey's "Categories and Subject Descriptors" (bold) runs into the paragraph's text,
+    // which goes on on the next row: one paragraph, as before its font was known to be bold.
+    let doc = page(
+        "BT /F2 9 Tf 50 700 Td (Categories and Subject Descriptors ) Tj /F1 9 Tf (D.3.4 [) Tj /F3 9 Tf (Programming Languages) Tj ET \
+         BT /F3 9 Tf 50 689 Td (Processors and compilers in a longer italic run) Tj /F1 9 Tf (]: more) Tj ET",
+    );
+    assert_eq!(texts(&doc).len(), 1, "{:?}", texts(&doc));
+    // A bold row of its own above body text is still a heading.
+    let doc = page(
+        "BT /F2 9 Tf 50 700 Td (Categories and Subject Descriptors) Tj ET \
+         BT /F1 9 Tf 50 689 Td (Processors and compilers in a longer run) Tj ET",
+    );
+    assert_eq!(texts(&doc).len(), 2, "{:?}", texts(&doc));
+}
+
+#[test]
+fn a_reference_s_rows_hang_under_its_text() {
+    // "[1] …" then a row indented under the reference's text: one paragraph per reference.
+    let doc = page(
+        "BT /F1 9 Tf 308 700 Td ([1] Huber, P. J. 1964. Robust estimation of a location) Tj ET \
+         BT /F1 9 Tf 322 689 Td (parameter. Ann. Math. Statist. 35, 73-101.) Tj ET \
+         BT /F1 9 Tf 308 678 Td ([2] van der Vaart, A. W. 1998. Asymptotic Statistics.) Tj ET \
+         BT /F1 9 Tf 322 667 Td (Cambridge University Press.) Tj ET",
+    );
+    assert_eq!(texts(&doc).len(), 2, "{:?}", texts(&doc));
+}
+
+#[test]
+fn a_superscript_touching_a_subscript_stays_on_the_row() {
+    // "and x" with a subscript i and a superscript 2 drawn right after it, each in its own text
+    // object (Chrome): one row, one paragraph.
+    let doc = page(
+        "BT /F1 12 Tf 50 700 Td (and x) Tj ET BT /F1 10 Tf 79.4 697 Td (i) Tj ET \
+         BT /F1 10 Tf 81.62 705 Td (2) Tj ET BT /F1 12 Tf 87.2 700 Td ( + y) Tj ET",
+    );
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.len(), 1, "{:?}", texts(&doc));
+    assert_eq!(blocks[0].rows.len(), 1);
+}
+
+#[test]
+fn rows_around_a_drop_cap_are_one_paragraph() {
+    // A floated drop cap three rows high: the rows beside it start right of it, those under it
+    // at its left; one paragraph (the letter is its own).
+    let doc = page(
+        "BT /F1 48 Tf 50 660 Td (T) Tj ET \
+         BT /F1 12 Tf 90 690 Td (he committee reviewed the quarterly) Tj ET \
+         BT /F1 12 Tf 90 676 Td (figures and found that revenue had) Tj ET \
+         BT /F1 12 Tf 90 662 Td (grown steadily, although operating) Tj ET \
+         BT /F1 12 Tf 50 648 Td (costs rose faster than expected after) Tj ET \
+         BT /F1 12 Tf 50 634 Td (a long discussion of the members.) Tj ET",
+    );
+    assert_eq!(texts(&doc).len(), 2, "{:?}", texts(&doc));
+    // A drop cap on the first row's baseline pushes that row down from the next: still one
+    // paragraph, not a paragraph break.
+    let doc = page(
+        "BT /F1 36 Tf 50 700 Td (T) Tj /F1 12 Tf (ypography is the art and technique) Tj ET \
+         BT /F1 12 Tf 50 676 Td (of arranging type to make written) Tj ET \
+         BT /F1 12 Tf 50 662 Td (language legible and readable when) Tj ET \
+         BT /F1 12 Tf 50 648 Td (displayed on the page.) Tj ET",
+    );
+    assert_eq!(texts(&doc).len(), 1, "{:?}", texts(&doc));
+}
