@@ -303,3 +303,38 @@ fn a_turned_paragraph_laid_out_again_keeps_its_direction_size_and_rows() {
         }
     }
 }
+
+#[test]
+fn right_to_left_words_of_two_table_cells_are_not_run_together() {
+    // Two header cells of an Arabic table (each its own TH), 6 pt apart: two lines, not one
+    // reading "الملالم" without a space; untagged, they are one line with a space between.
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def 1 begincodespacerange <00> <FF> endcodespacerange \
+                3 beginbfchar <01> <0627> <02> <0644> <03> <0645> endbfchar endcmap end end";
+    let cells = |tagged: bool| {
+        let (open0, open1, close) = if tagged { ("/TH << /MCID 0 >> BDC ", "/TH << /MCID 1 >> BDC ", " EMC") } else { ("", "", "") };
+        format!("{open0}BT /F9 12 Tf 200 700 Td <030201> Tj ET{close} {open1}BT /F9 12 Tf 182 700 Td <030201> Tj ET{close}")
+    };
+    for tagged in [true, false] {
+        let content = cells(tagged);
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 8 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F9 5 0 R >> >> /StructParents 0 >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+Arabic /FirstChar 1 /LastChar 3 /Widths [250 250 500] /ToUnicode 6 0 R >>".into(),
+        ];
+        objs.push(format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()));
+        objs.push("null".into());
+        objs.push("<< /Type /StructTreeRoot /ParentTree << /Nums [0 [9 0 R 10 0 R]] >> >>".into());
+        objs.push("<< /Type /StructElem /S /TH /P 8 0 R /K 0 >>".into());
+        objs.push("<< /Type /StructElem /S /TH /P 8 0 R /K 1 >>".into());
+        let doc = pdf(&objs);
+        let texts: Vec<String> = text_lines(&doc, 0).unwrap().into_iter().map(|l| l.text).collect();
+        if tagged {
+            assert_eq!(texts, ["\u{0627}\u{0644}\u{0645}", "\u{0627}\u{0644}\u{0645}"], "{texts:?}");
+        } else {
+            assert_eq!(texts.len(), 1, "{texts:?}");
+            assert_eq!(texts[0].split(' ').count(), 2, "{texts:?}");
+        }
+    }
+}

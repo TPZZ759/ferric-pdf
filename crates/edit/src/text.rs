@@ -1157,9 +1157,15 @@ fn join_rtl_runs(lines: Vec<TextLine>) -> Vec<TextLine> {
         return lines;
     }
     // Runs of one line may differ in font (an edit draws what the font lacks in another one).
-    // Vertical lines side by side are columns, not runs of one line.
+    // Vertical lines side by side are columns, not runs of one line; runs of two tagged blocks
+    // (table cells, say) are two lines, and their words are not run together.
     let same_style = |a: &TextLine, b: &TextLine| {
-        !a.vertical && !b.vertical && a.stream == b.stream && (a.size - b.size).abs() < a.size.max(1.0) * 0.05 && a.color == b.color
+        !a.vertical
+            && !b.vertical
+            && a.stream == b.stream
+            && a.scope == b.scope
+            && (a.size - b.size).abs() < a.size.max(1.0) * 0.05
+            && a.color == b.color
     };
     // Rows: lines whose baselines are within a third of their size, each row left to right.
     let mut order: Vec<usize> = (0..lines.len()).collect();
