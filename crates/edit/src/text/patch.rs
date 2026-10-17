@@ -366,6 +366,12 @@ pub(super) fn patch_line(
     let (line_text, new_visual) =
         if bidi { (crate::bidi::to_visual(&line.text), crate::bidi::to_visual(new)) } else { (line.text.clone(), new.to_owned()) };
     let new = new_visual.as_str();
+    // Below, any space matches any space and a new one is set as a plain space (a glyph or a gap).
+    // A different space the line doesn't have (an ideographic or a no-break space) would read back
+    // as a plain one and lose its width: that line is rewritten instead.
+    if new.chars().any(|c| c.is_whitespace() && c != ' ' && !line_text.contains(c)) {
+        return Err("a space other than the plain one");
+    }
     let by_op: HashMap<usize, &Shown> = shown.iter().map(|s| (s.op, s)).collect();
     let units = line_units(line, ops, &by_op).ok_or("the line's operators can't be read")?;
     let old: String = units.iter().map(|u| u.text.as_str()).collect();
