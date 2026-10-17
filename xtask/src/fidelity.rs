@@ -859,7 +859,10 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
                     Err(e) => rec.error = Some(format!("page_render: {e}")),
                 }
                 if let (Some(s), Some(source)) = (&split, &source_ops) {
-                    let saved = std::env::temp_dir().join(format!("pdfcraft-fidelity-{}-{}.pdf", std::process::id(), m.id));
+                    // Unique across the worker threads (each has its own request ids).
+                    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let saved = std::env::temp_dir().join(format!("pdfcraft-fidelity-{}-{n}.pdf", std::process::id()));
                     if m.tool("doc_save", json!({ "doc": doc, "path": saved.to_string_lossy() }))?.is_ok() {
                         if let Some(edited) = show_ops(&saved, page) {
                             let (n, re) = reemitted(&s.unedited, &lines, after.as_deref().unwrap_or_default(), source, &edited);
