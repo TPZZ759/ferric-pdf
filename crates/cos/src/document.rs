@@ -326,6 +326,20 @@ impl Document {
                 log.push("cross-reference data does not lead to a valid catalog; rebuilding from object headers".into());
             }
             doc.reconstruct(&mut log)?;
+        } else if !doc.pages_resolve() {
+            // The catalog is there but its page tree is not where the cross-reference data says.
+            // Rebuild from the object headers, and keep the rebuilt index only if it finds the
+            // page tree (a file whose page tree is truly gone keeps its own index).
+            let mut fixed = doc.clone();
+            fixed.cache = Arc::default();
+            fixed.objstms = Arc::default();
+            let mut fixed_log = Vec::new();
+            if fixed.reconstruct(&mut fixed_log).is_ok() && fixed.root_is_catalog() && fixed.pages_resolve() {
+                log.push("the cross-reference data does not lead to the page tree; rebuilding from object headers".into());
+                log.extend(fixed_log);
+                doc = fixed;
+                authenticated = false;
+            }
         }
         doc.repair_log = Arc::new(log);
         // Reconstruction may have found a different trailer: (re)authenticate against it.
@@ -337,7 +351,39 @@ impl Document {
         let max = doc.entries.keys().next_back().copied().unwrap_or(0);
         let size = doc.trailer.int(b"Size").unwrap_or(0).max(0) as u32;
         doc.next_num = max.max(size.saturating_sub(1)) + 1;
+        doc.restore_missing_page_tree();
         Ok(doc)
+    }
+
+    /// A catalog whose `/Pages` names an object that is not in the file (a fuzzed or truncated
+    /// file): viewers fall back to the page objects themselves, in object order. Do the same by
+    /// recreating the root page tree node under the missing object number, which the pages'
+    /// `/Parent` entries usually name already; the repair is logged and saved like an edit.
+    fn restore_missing_page_tree(&mut self) {
+        const MAX_PAGES: usize = 100_000;
+        let Some(root) = self.root() else { return };
+        let Some(Object::Ref(top)) = self.get(root).as_dict().and_then(|d| d.get(b"Pages")).cloned() else { return };
+        match self.try_get(top.num) {
+            Ok(o) if matches!(*o, Object::Null) => {}
+            Err(CosError::MissingObject(_)) => {}
+            _ => return,
+        }
+        let kids: Vec<Object> = self
+            .scan_objects()
+            .filter(|(r, o)| *r != top && o.as_dict().is_some_and(|d| d.name(b"Type") == Some(b"Page")))
+            .take(MAX_PAGES)
+            .map(|(r, _)| Object::Ref(r))
+            .collect();
+        if kids.is_empty() {
+            return;
+        }
+        let n = kids.len();
+        let mut pages = Dict::new();
+        pages.set(b"Type".to_vec(), Object::name("Pages"));
+        pages.set(b"Kids".to_vec(), Object::Array(kids));
+        pages.set(b"Count".to_vec(), Object::Int(n as i64));
+        self.set(top, pages);
+        self.note_repair(format!("the page tree (object {}) is missing; rebuilt it from the {n} page objects in the file", top.num));
     }
 
     fn authenticate(&mut self, enc: &Object, password: Option<&str>) -> Result<(), CosError> {
@@ -947,7 +993,19 @@ impl Document {
 
     fn root_is_catalog(&self) -> bool {
         let Some(r) = self.root() else { return false };
-        matches!(self.try_get(r.num).as_deref(), Ok(Object::Dict(d)) if d.name(b"Type") == Some(b"Catalog") || d.contains(b"Pages"))
+        matches!(self.try_get(r.num).as_deref(), Ok(Object::Dict(d)) if is_catalog(d))
+    }
+
+    /// Whether the catalog's `/Pages` reference (when it has one) leads to a dictionary. A stale
+    /// cross-reference offset, or a fuzzed file, can leave the page tree unreachable although its
+    /// object is in the file.
+    fn pages_resolve(&self) -> bool {
+        let Some(r) = self.root() else { return false };
+        let catalog = self.get(r);
+        match catalog.as_dict().and_then(|d| d.get(b"Pages")) {
+            Some(Object::Ref(p)) => matches!(self.try_get(p.num).as_deref(), Ok(Object::Dict(_))),
+            _ => true,
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -1167,16 +1225,47 @@ impl Document {
         }
         self.entries = Arc::new(entries);
         self.cache.lock().map_err(|_| CosError::Poisoned)?.clear();
-        // Trailer: the last `trailer` dictionary with a usable /Root, else the catalog itself.
+        // Trailer: the last `trailer` dictionary whose /Root is a catalog, else the catalog itself
+        // (keeping /Info, /ID and /Encrypt of a trailer whose /Root names some other dictionary).
         let mut trailer = None;
+        let mut other_root = None;
+        // A file with cross-reference streams has no `trailer` keyword: the newest XRef stream's
+        // dictionary carries /Root, /Info, /ID and /Encrypt instead.
+        let newest_xref_stream = self
+            .entries
+            .iter()
+            .filter_map(|(num, e)| match e {
+                XrefEntry::InFile { offset, .. } => Some((*offset, *num)),
+                _ => None,
+            })
+            .filter_map(|(offset, num)| match self.try_get(num).as_deref() {
+                Ok(Object::Stream(s)) if s.dict.name(b"Type") == Some(b"XRef") => Some((offset, s.dict.clone())),
+                _ => None,
+            })
+            .max_by_key(|(offset, _)| *offset);
+        if let Some((_, d)) = newest_xref_stream {
+            let mut t = Dict::new();
+            for k in [&b"Root"[..], b"Info", b"ID", b"Encrypt"] {
+                if let Some(v) = d.get(k) {
+                    t.set(k.to_vec(), v.clone());
+                }
+            }
+            match t.reference(b"Root").map(|r| self.try_get(r.num)) {
+                Some(Ok(o)) if o.as_dict().is_some_and(is_catalog) => trailer = Some(t),
+                Some(Ok(o)) if o.as_dict().is_some() => other_root = Some(t),
+                _ => {}
+            }
+        }
         let mut from = 0;
         while let Some(p) = find(&data, b"trailer", from, data.len()) {
             from = p + 7;
             let mut lx = Lexer::new(&data, from);
-            if let Ok(Object::Dict(d)) = lx.object()
-                && d.reference(b"Root").is_some_and(|r| matches!(self.try_get(r.num).as_deref(), Ok(Object::Dict(_))))
-            {
-                trailer = Some(d);
+            if let Ok(Object::Dict(d)) = lx.object() {
+                match d.reference(b"Root").map(|r| self.try_get(r.num)) {
+                    Some(Ok(o)) if o.as_dict().is_some_and(is_catalog) => trailer = Some(d),
+                    Some(Ok(o)) if o.as_dict().is_some() => other_root = Some(d),
+                    _ => {}
+                }
             }
         }
         let trailer = match trailer {
@@ -1188,7 +1277,10 @@ impl Document {
                     .copied()
                     .find(|n| matches!(self.try_get(*n).as_deref(), Ok(Object::Dict(d)) if d.name(b"Type") == Some(b"Catalog")));
                 let Some(c) = catalog else { return Err(CosError::Syntax { offset: 0, detail: "no document catalog found".into() }) };
-                let mut t = Dict::new();
+                let mut t = other_root.unwrap_or_default();
+                if t.reference(b"Root").is_some() {
+                    log.push(format!("the trailer's /Root is not a catalog; using the catalog in object {c}"));
+                }
                 t.set(b"Root".to_vec(), Object::Ref(ObjRef::new(c, self.generation(c))));
                 t
             }
@@ -1202,6 +1294,11 @@ impl Document {
         log.push(format!("rebuilt cross-reference index from {} object headers", self.entries.len()));
         Ok(())
     }
+}
+
+/// A document catalog: `/Type /Catalog`, or (leniently) a dictionary with `/Pages`.
+fn is_catalog(d: &Dict) -> bool {
+    d.name(b"Type") == Some(b"Catalog") || d.contains(b"Pages")
 }
 
 pub(crate) fn find(hay: &[u8], needle: &[u8], from: usize, to: usize) -> Option<usize> {
@@ -1670,5 +1767,84 @@ mod tests {
             let _ = tx.send(());
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("loading must not retry exponentially");
+    }
+
+    /// pdf.js issue 9418: the trailer's /Root names the /Info dictionary; the catalog is another
+    /// object. The rebuilt index must use the catalog (keeping /Info), or no page is editable.
+    #[test]
+    fn a_trailer_root_that_is_not_a_catalog_finds_the_catalog() {
+        let bytes = build(
+            &[
+                "<< /Producer (x) >>",
+                "<< /Type /Catalog /Pages 3 0 R >>",
+                "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 10 10] >>",
+            ],
+            "/Root 1 0 R /Info 1 0 R",
+        );
+        let doc = Document::open(Arc::new(bytes)).unwrap();
+        assert_eq!(doc.root(), Some(ObjRef::new(2, 0)), "{:?}", doc.repair_log());
+        assert_eq!(doc.trailer().reference(b"Info"), Some(ObjRef::new(1, 0)));
+        assert!(doc.repair_log().iter().any(|l| l.contains("not a catalog")), "{:?}", doc.repair_log());
+    }
+
+    /// PDFBOX-3148 (fuzzed): the catalog is fine but the cross-reference data lists the page
+    /// tree's object as free. Rebuilding from the object headers finds it.
+    #[test]
+    fn a_page_tree_the_xref_lists_as_free_is_rebuilt() {
+        let bytes = build(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
+            ],
+            "/Root 1 0 R",
+        );
+        let text = String::from_utf8(bytes).unwrap();
+        let xref = text.find("xref\n").unwrap();
+        let (head, tail) = text.split_at(xref);
+        let entry_2 = tail.lines().nth(4).unwrap().to_string();
+        let tail = tail.replacen(&entry_2, "0000000000 65535 f ", 1);
+        let doc = Document::open(Arc::new(format!("{head}{tail}").into_bytes())).unwrap();
+        let pages = doc.get(ObjRef::new(2, 0));
+        assert_eq!(pages.as_dict().and_then(|d| d.name(b"Type")), Some(b"Pages".as_slice()), "{:?}", doc.repair_log());
+        assert!(doc.repair_log().iter().any(|l| l.contains("page tree")), "{:?}", doc.repair_log());
+    }
+
+    /// poppler-395 (fuzzed): the catalog's /Pages names an object that is not in the file. The
+    /// page objects are still there; the root node is recreated under the missing number.
+    #[test]
+    fn a_missing_page_tree_is_rebuilt_from_the_page_objects() {
+        let bytes = build(
+            &[
+                "<< /Type /Catalog /Pages 9 0 R >>",
+                "<< /Type /Page /Parent 9 0 R /MediaBox [0 0 10 10] >>",
+                "<< /Type /Page /Parent 9 0 R /MediaBox [0 0 20 20] >>",
+            ],
+            "/Root 1 0 R",
+        );
+        let doc = Document::open(Arc::new(bytes)).unwrap();
+        let pages = doc.get(ObjRef::new(9, 0));
+        let d = pages.as_dict().expect("the page tree is recreated");
+        assert_eq!(d.int(b"Count"), Some(2));
+        assert_eq!(d.get(b"Kids"), Some(&Object::Array(vec![Object::Ref(ObjRef::new(2, 0)), Object::Ref(ObjRef::new(3, 0))])));
+        assert!(doc.repair_log().iter().any(|l| l.contains("page tree (object 9) is missing")), "{:?}", doc.repair_log());
+        // A catalog without /Pages, or whose page tree exists, is left alone.
+        let fine = build(&["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>"], "/Root 1 0 R");
+        let doc = Document::open(Arc::new(fine)).unwrap();
+        assert!(!doc.is_modified() && doc.repair_log().is_empty());
+    }
+
+    /// A file with cross-reference streams whose index is unusable: the rebuilt trailer takes
+    /// /Info and /ID (and /Encrypt) from the newest XRef stream, not just /Root.
+    #[test]
+    fn rebuilt_trailers_keep_the_xref_stream_entries() {
+        let mut bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n3 0 obj\n<< /Producer (x) >>\nendobj\n".to_vec();
+        bytes.extend_from_slice(b"4 0 obj\n<< /Type /XRef /Root 1 0 R /Info 3 0 R /ID [<01> <02>] /Size 5 /W [1 1 1] /Length 3 >>\nstream\n\x01\x00\x00\nendstream\nendobj\n");
+        bytes.extend_from_slice(b"startxref\n999999\n%%EOF\n");
+        let doc = Document::open(Arc::new(bytes)).unwrap();
+        assert_eq!(doc.root(), Some(ObjRef::new(1, 0)));
+        assert_eq!(doc.trailer().reference(b"Info"), Some(ObjRef::new(3, 0)), "{:?}", doc.trailer());
+        assert!(doc.trailer().get(b"ID").is_some());
     }
 }
