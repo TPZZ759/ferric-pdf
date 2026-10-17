@@ -541,7 +541,30 @@ fn styled_rewrite(
     }
     // A paragraph keeps its width; a one-row paragraph (upright, left to right) may grow to the
     // page's margin instead of wrapping into a second row, as a one-line one does.
-    let own_width = block.rect[2] - block.rect[0];
+    // Turned (rotated, mirrored) paragraphs are laid out in their first run's frame: along its
+    // baseline and up from it, not in page x and y.
+    let turned = !first.upright();
+    let frame = first.origin.frame;
+    // A row's box: in user space for upright text, in the frame (along, up) for turned text.
+    let row_box = |row: &[usize]| -> Option<[f64; 4]> {
+        if !turned {
+            return row_rect(row, lines);
+        }
+        row.iter()
+            .filter_map(|i| lines.get(*i))
+            .map(|l| {
+                let f = l.origin.frame;
+                let (a0, u0) = frame.coords(f.point(f.u[0], 0.0));
+                let (a1, _) = frame.coords(f.point(f.u[1], 0.0));
+                [a0.min(a1), u0 - l.size * 0.25, a0.max(a1), u0 + l.size * 0.75]
+            })
+            .reduce(union)
+    };
+    let block_box = if turned { block.rows.iter().filter_map(|r| row_box(r)).reduce(union).unwrap_or(block.rect) } else { block.rect };
+    // A run's start: user space, or the frame's (along, up).
+    let start_of = |l: &TextLine| if turned { frame.coords(l.origin.frame.origin) } else { (l.origin.x, l.origin.baseline) };
+    let place = |a: f64, u: f64| if turned { frame.point(a, u) } else { (a, u) };
+    let own_width = block_box[2] - block_box[0];
     let own_width = if block.rows.len() == 1 && first.upright() && !block.rtl && style.offset.is_none() {
         own_width.max(geometry::room_to_grow(&first.origin.frame, false, [0.0, 0.0], page_dict(doc, page)?.crop(doc)))
     } else {
@@ -969,19 +992,19 @@ fn styled_rewrite(
         glyph_resources.insert(*key, resource);
     }
     let n = pdfcraft_content::num;
-    let centre = (block.rect[0] + block.rect[2]) / 2.0;
-    let lefts: Vec<_> = block.rows.iter().filter_map(|r| row_rect(r, lines).map(|r| r[0])).collect();
+    let centre = (block_box[0] + block_box[2]) / 2.0;
+    let lefts: Vec<_> = block.rows.iter().filter_map(|r| row_box(r).map(|r| r[0])).collect();
     let left_span = lefts.iter().copied().fold(f64::NEG_INFINITY, f64::max) - lefts.iter().copied().fold(f64::INFINITY, f64::min);
     let centered = block.rows.len() > 1
         && left_span > first.size * 0.5
-        && block.rows.iter().all(|row| row_rect(row, lines).is_some_and(|r| ((r[0] + r[2]) / 2.0 - centre).abs() < first.size));
+        && block.rows.iter().all(|row| row_box(row).is_some_and(|r| ((r[0] + r[2]) / 2.0 - centre).abs() < first.size));
     let source_leading = block
         .rows
         .windows(2)
         .filter_map(|rows| {
             let a = rows[0].first().and_then(|i| lines.get(*i))?;
             let b = rows[1].first().and_then(|i| lines.get(*i))?;
-            Some((a.origin.baseline - b.origin.baseline).abs())
+            Some((start_of(a).1 - start_of(b).1).abs())
         })
         .rfind(|v| *v > 0.0)
         .unwrap_or(first.size * 1.5);
@@ -1011,14 +1034,14 @@ fn styled_rewrite(
     // (inside its marked-content sequence, so tagged structure keeps its text), in that run's space.
     let mut chunks: std::collections::BTreeMap<usize, Vec<Chunk>> = std::collections::BTreeMap::new();
     let mut paths: std::collections::BTreeMap<usize, Vec<Op>> = std::collections::BTreeMap::new();
-    let mut baseline = first.origin.baseline;
+    let mut baseline = start_of(first).1;
     for (row_index, row) in rows.iter().enumerate() {
         let anchor = block.rows.get(row_index).and_then(|r| r.first()).and_then(|i| lines.get(*i));
         if style.line_spacing.is_none()
             && style.size.is_none()
             && let Some(anchor) = anchor
         {
-            baseline = anchor.origin.baseline;
+            baseline = start_of(anchor).1;
         }
         let anchor = anchor.unwrap_or(first);
         let step = if style.line_spacing.is_none() && style.size.is_none() {
@@ -1035,8 +1058,8 @@ fn styled_rewrite(
         let squeeze = if squeeze_rows && natural > width + 0.5 { (width / natural).clamp(0.8, 1.0) } else { 1.0 };
         let w = natural * squeeze;
         let align = style.align.unwrap_or(if centered { crate::added::Align::Center } else { crate::added::Align::Left });
-        let original_rect = block.rows.get(row_index).and_then(|row| row_rect(row, lines)).unwrap_or(block.rect);
-        let left = if style.width.is_none() && style.align.is_none() { original_rect[0] } else { block.rect[0] };
+        let original_rect = block.rows.get(row_index).and_then(|row| row_box(row)).unwrap_or(block_box);
+        let left = if style.width.is_none() && style.align.is_none() { original_rect[0] } else { block_box[0] };
         let available = if style.width.is_none() && style.align.is_none() { original_rect[2] - original_rect[0] } else { width };
         let mut x = left
             + match align {
@@ -1079,7 +1102,8 @@ fn styled_rewrite(
             }
             let mut tm = Matrix(source.origin.tm).then(&Matrix(source.origin.ctm)).then(&inverse).0;
             // The move asked for (`offset`), folded into the text matrix.
-            let (ax, ay) = back.apply(x - source.origin.x + dx, baseline - source.origin.baseline + dy);
+            let (px, py) = place(x, baseline);
+            let (ax, ay) = back.apply(px - source.origin.x + dx, py - source.origin.baseline + dy);
             tm[4] += ax;
             tm[5] += ay;
             let list = chunks.entry(target_index).or_default();
@@ -1118,9 +1142,10 @@ fn styled_rewrite(
             if underlines.get(&item.1).copied().or(style.underline) == Some(true) {
                 let [r, g, b] = overrides.get(&item.1).and_then(|r| r.color).or(style.color).unwrap_or(source.color);
                 let underline_size = size_of(source, item.1) * source.origin.k;
-                let (x0, y0) = back.apply(x - target.origin.ctm[4] + dx, baseline - target.origin.ctm[5] - underline_size * 0.12 + dy);
-                let (x1, y1) =
-                    back.apply(x + segment_width - target.origin.ctm[4] + dx, baseline - target.origin.ctm[5] - underline_size * 0.12 + dy);
+                let (ux0, uy0) = place(x, baseline - underline_size * 0.12);
+                let (ux1, uy1) = place(x + segment_width, baseline - underline_size * 0.12);
+                let (x0, y0) = back.apply(ux0 - target.origin.ctm[4] + dx, uy0 - target.origin.ctm[5] + dy);
+                let (x1, y1) = back.apply(ux1 - target.origin.ctm[4] + dx, uy1 - target.origin.ctm[5] + dy);
                 paths.entry(target_index).or_default().extend([
                     Op::new("RG", vec![n(r), n(g), n(b)]),
                     Op::new("w", vec![n(underline_size * 0.06 / target.origin.ctm[2].hypot(target.origin.ctm[3]).max(1e-6))]),
@@ -1150,6 +1175,42 @@ fn styled_rewrite(
         let text = chunks.remove(&index).unwrap_or_default();
         let lines_drawn = paths.remove(&index).unwrap_or_default();
         let o = &target.origin;
+        // Clipping text (render modes 4 to 7) adds to the clip only at the end of its text object,
+        // and two text objects' clips intersect: it is written inside the run's own text object,
+        // never wrapped in `q`/`Q` (which would undo the clip it sets).
+        let clipping = text.iter().any(|c| {
+            matches!(c, Chunk::Text(state, ..) if state.iter().any(|op| op.is("Tr") && op.operands.first().and_then(Object::as_int).is_some_and(|m| (4..=7).contains(&m))))
+        });
+        let inside = |text: Vec<Chunk>| -> Vec<Op> {
+            let mut group = Vec::new();
+            for chunk in text {
+                match chunk {
+                    Chunk::Text(state, tm, show) => {
+                        group.extend(state);
+                        group.push(Op::new("Tm", tm.iter().map(|v| n(*v)).collect()));
+                        group.extend(show);
+                    }
+                    Chunk::Marked(op) => group.push(op),
+                }
+            }
+            group.extend(o.state.ops());
+            group.push(Op::new("Tm", o.tlm.iter().map(|v| n(*v)).collect()));
+            group
+        };
+        if clipping
+            && kept_lines.contains(&index)
+            && let Some(last) = target.ops.iter().max().copied()
+            && let Some(et) = ops.iter().skip(last).position(|op| op.is("ET")).map(|k| last + k)
+        {
+            inserts.entry(et).or_default().extend(inside(text));
+            if !lines_drawn.is_empty() {
+                let mut outside = vec![Op::new("q", vec![])];
+                outside.extend(lines_drawn);
+                outside.push(Op::new("Q", vec![]));
+                inserts.entry(o.bt_op).or_default().extend(outside);
+            }
+            continue;
+        }
         // Text that continues a kept run (typed after it, wrapped onto a new row) follows it in
         // the content, so it reads in order: after the run's text object, in its marked content.
         if kept_lines.contains(&index)
@@ -1181,23 +1242,11 @@ fn styled_rewrite(
         let shown =
             before.iter().enumerate().any(|(i, op)| matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") && !drop.contains(&(o.bt_op + i)));
         let mut group = Vec::new();
-        if marked {
-            // The run's marked content opens inside its text object: write the text there (a
-            // marked-content sequence may not span text objects), then put the text state and
-            // the line matrix back as they were.
-            for chunk in text {
-                match chunk {
-                    Chunk::Text(state, tm, show) => {
-                        group.extend(state);
-                        group.push(Op::new("Tm", tm.iter().map(|v| n(*v)).collect()));
-                        group.extend(show);
-                    }
-                    Chunk::Marked(op) => group.push(op),
-                }
-            }
-            group.extend(o.state.ops());
-            group.push(Op::new("Tm", o.tlm.iter().map(|v| n(*v)).collect()));
-            inserts.entry(start).or_default().extend(group);
+        if marked || clipping {
+            // The run's marked content opens inside its text object (a marked-content sequence
+            // may not span text objects), or the text clips: write the text there, then put the
+            // text state and the line matrix back as they were.
+            inserts.entry(start).or_default().extend(inside(text));
             if !lines_drawn.is_empty() {
                 let mut outside = vec![Op::new("q", vec![])];
                 outside.extend(lines_drawn);

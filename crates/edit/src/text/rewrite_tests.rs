@@ -222,3 +222,84 @@ fn letters_of_a_cid_subset_at_its_default_width_are_its_own() {
     let m = Metrics::from_dict(&doc, &font);
     assert_eq!(own_encode(&m, "an"), Some(vec![0, 0x44, 0, 0x51]));
 }
+
+/// The page's content after an edit, as text.
+fn content(doc: &Document) -> String {
+    let p = page_dict(doc, 0).unwrap();
+    String::from_utf8_lossy(&content_streams(doc, &p.dict).into_iter().flat_map(|(_, d)| d).collect::<Vec<u8>>()).into_owned()
+}
+
+/// Whether the clip that clipping text (`Tr` 4 to 7) showing `word` adds is still in effect
+/// where the page fills (`f`) after it: no `Q` between closes a `q` opened before its text.
+fn clip_reaches_fill(doc: &Document, word: &str) -> bool {
+    let p = page_dict(doc, 0).unwrap();
+    let data: Vec<u8> = content_streams(doc, &p.dict).into_iter().flat_map(|(_, d)| d).collect();
+    let (mut depth, mut mode, mut clip_depth) = (0i32, 0i64, None);
+    for op in pdfcraft_content::parse(&data).ops {
+        match op.op.as_slice() {
+            b"q" => depth += 1,
+            b"Q" => {
+                depth -= 1;
+                if clip_depth.is_some_and(|d| depth < d) {
+                    return false;
+                }
+            }
+            b"Tr" => mode = op.operands.first().and_then(Object::as_int).unwrap_or(0),
+            b"Tj" | b"TJ"
+                if (4..=7).contains(&mode)
+                    && op.operands.iter().any(|o| match o {
+                        Object::String(s) => String::from_utf8_lossy(&s.bytes).contains(word),
+                        Object::Array(a) => a.iter().any(|x| matches!(x, Object::String(s) if String::from_utf8_lossy(&s.bytes).contains(word))),
+                        _ => false,
+                    }) =>
+            {
+                clip_depth = Some(depth)
+            }
+            b"f" if clip_depth.is_some() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[test]
+fn clipping_text_rewritten_still_clips_what_follows() {
+    let source = "q BT 7 Tr /F1 48 Tf 50 600 Td (CLIP) Tj ET 0 0 1 rg 0 0 600 800 re f Q";
+    for draft in ["CLIPS", "CLIP\nTWO"] {
+        let mut doc = page(source);
+        assert!(clip_reaches_fill(&doc, "CLIP"));
+        rewrite_block(&mut doc, 0, 0, Some(draft), &BlockStyle::default()).unwrap();
+        assert!(clip_reaches_fill(&doc, if draft == "CLIPS" { "CLIPS" } else { "TWO" }), "{draft:?}: {}", content(&doc));
+    }
+}
+
+#[test]
+fn a_clipping_paragraph_laid_out_again_still_clips_what_follows() {
+    // Too long to patch in place: the paragraph is laid out again (one style).
+    let mut doc = page("q BT 7 Tr /F1 48 Tf 50 600 Td (CLIP) Tj 0 -50 Td (MORE) Tj ET 0 0 1 rg 0 0 600 800 re f Q");
+    rewrite_block(&mut doc, 0, 0, Some("CLIPPING WORDS AND MANY MORE WORDS"), &BlockStyle::default()).unwrap();
+    assert!(clip_reaches_fill(&doc, "CLIPPING"), "{}", content(&doc));
+}
+
+#[test]
+fn a_turned_paragraph_laid_out_again_keeps_its_direction_size_and_rows() {
+    // Reading down the page (−90°) and up it (90°), two rows each.
+    for (m, angle) in [("0 -1 1 0 100 700", -90.0), ("0 1 -1 0 300 300", 90.0)] {
+        let source = format!("BT /F1 12 Tf {m} Tm (turned text in a row) Tj 0 -14 Td (and its second row) Tj ET");
+        for draft in ["turned text in a row\nand its second row\nand a third", "turned words in a much longer row than before and its second row"] {
+            let mut doc = page(&source);
+            let before = text_lines(&doc, 0).unwrap();
+            assert!(before.iter().all(|l| (l.angle - angle).abs() < 0.01), "{:?}", before.iter().map(|l| l.angle).collect::<Vec<_>>());
+            rewrite_block(&mut doc, 0, 0, Some(draft), &BlockStyle::default()).unwrap();
+            let after = text_lines(&doc, 0).unwrap();
+            let blocks = text_blocks(&doc, 0).unwrap();
+            assert_eq!(blocks.len(), 1, "{draft:?} {angle}: {:?}", blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
+            assert_eq!(blocks[0].text.split_whitespace().collect::<Vec<_>>(), draft.split_whitespace().collect::<Vec<_>>());
+            for l in &after {
+                assert!((l.angle - angle).abs() < 0.01 && (l.size - 12.0).abs() < 0.01, "{draft:?}: {:?} {} {}", l.text, l.angle, l.size);
+            }
+            // Every row is one line (not split into fragments).
+            assert_eq!(after.len(), blocks[0].rows.len(), "{:?}", after.iter().map(|l| &l.text).collect::<Vec<_>>());
+        }
+    }
+}

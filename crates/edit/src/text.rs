@@ -3836,10 +3836,39 @@ fn edit_block(
         .iter()
         .enumerate()
         .any(|(i, op)| matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") && !drop.contains(&(o.bt_op + i)));
+    // Clipping text (render modes 4 to 7) adds to the clip at the end of its text object, and
+    // two text objects' clips intersect: the paragraph is written inside its own text object,
+    // where it was, never in a `q`/`Q` of its own (which would undo its clip).
+    let clips = (4..=7).contains(&o_state.render) && !vertical;
+    if clips {
+        let open = block_ops.iter().position(|op| op.is("BT"));
+        let close = block_ops.iter().rposition(|op| op.is("ET"));
+        if let (Some(open), Some(close)) = (open, close)
+            && open < close
+        {
+            let mut inner: Vec<Op> = block_ops.drain(..).skip(open + 1).take(close - open - 1).collect();
+            if let Some((ax, ay)) = movement
+                && let Some(tm) = inner.iter_mut().find(|op| op.is("Tm"))
+            {
+                let mut m = o.tm;
+                m[4] += ax;
+                m[5] += ay;
+                *tm = Op::new("Tm", m.iter().map(|v| geometry::exact(*v)).collect());
+            }
+            inner.extend(o.state.ops());
+            inner.push(Op::new("Tm", o.tlm.iter().map(|v| geometry::exact(*v)).collect()));
+            if let Some(adjust) = o.state.font.as_ref().and_then(|(_, size)| tm_adjust(o.tlm, o.tm, size * o.state.scale)) {
+                inner.push(Op::new("TJ", vec![Object::Array(vec![Object::Real(adjust)])]));
+            }
+            block_ops = inner;
+        }
+    }
     // What the text after the paragraph expects: the state at its BT (or where it was split).
     let after = if split { &o.state } else { &o.bt_state };
-    block_ops.extend(after.ops().into_iter().filter(|op| !op.is("Tf") || after.font.is_some()));
-    if split {
+    if !clips {
+        block_ops.extend(after.ops().into_iter().filter(|op| !op.is("Tf") || after.font.is_some()));
+    }
+    if split && !clips {
         block_ops.insert(0, Op::new("ET", vec![]));
         block_ops.push(Op::new("BT", vec![]));
         block_ops.push(Op::new("Tm", o.tlm.iter().map(|v| geometry::exact(*v)).collect()));
@@ -3860,7 +3889,7 @@ fn edit_block(
             placeholders.insert(s.op, advance_placeholder(op, s, upright));
         }
     }
-    let at = if split { start } else { o.bt_op };
+    let at = if split || clips { start } else { o.bt_op };
     let new_data = splice(&pieces, &ops, |i| {
         let mut insert = if i == at { std::mem::take(&mut block_ops) } else { Vec::new() };
         if drop.contains(&i) {
