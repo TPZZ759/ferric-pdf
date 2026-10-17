@@ -656,6 +656,11 @@ impl Ocr {
         if options.mixed_scripts {
             self.mix(img, &crops, &mut reads, script, &main, auto && !sure)?;
         }
+        // Spaces blur, compression or low resolution closed up, where the paper between the
+        // words is still there.
+        for r in &mut reads {
+            rec::split_at_gaps(r);
+        }
         let (mut rtl_lines, mut ltr_lines) = (0usize, 0usize);
         let lines: Vec<Line> = reads
             .iter()

@@ -361,17 +361,115 @@ pub(crate) struct LineRead {
     pub confidence: f32,
     /// How dark each column of the cut is, 0 (paper) to 1 (the line's darkest ink).
     pub ink: Vec<f32>,
+    /// The same over the middle of the cut's height only, where the gaps between words are
+    /// clear of the lines above and below (empty when not measured).
+    pub core: Vec<f32>,
 }
 
 /// Darkness across a cut, column by column: how far below the paper each column's darkest pixel
 /// is, as a fraction of the line's contrast (all 0 when the line has hardly any).
-fn column_ink(cols: &[f32], paper: f32) -> Vec<f32> {
-    let darkest = cols.iter().copied().fold(paper, f32::min);
+/// `darkest` is the line's darkest ink.
+fn column_ink(cols: &[f32], paper: f32, darkest: f32) -> Vec<f32> {
     let contrast = paper - darkest;
     if contrast < 40.0 {
         return vec![0.0; cols.len()];
     }
     cols.iter().map(|&c| ((paper - c) / contrast).clamp(0.0, 1.0)).collect()
+}
+
+/// The rows of a cut ([`HEIGHT`] high) whose ink [`LineRead::core`] measures.
+const CORE_FROM: usize = HEIGHT / 10;
+const CORE_TO: usize = HEIGHT - HEIGHT / 10;
+
+/// A column of [`LineRead::core`] this light is paper.
+const PAPER: f32 = 0.2;
+/// Paper between two characters is a gap between words when at least this wide (a fraction of the
+/// cut's height)…
+const WORD_GAP_MIN: f32 = 0.2;
+/// …and as wide as this share of the line's typical space (the median paper at the spaces the
+/// model read)…
+const WORD_GAP_SPACE: f32 = 0.7;
+/// …and this many times the paper typically between the letters it read together.
+const WORD_GAP_LETTERS: f32 = 1.8;
+
+/// Put a space where two characters read with none between them have paper between them as wide
+/// as the line's gaps between words: blurred, compressed or low-resolution scans close the gaps
+/// the model reads as spaces ("Westudy", "English日本語", Arabic words run together), while the
+/// paper between the words stays. Lines where the model read no space give no measure and are
+/// left alone, as are characters of scripts written without spaces (Chinese, Japanese, Thai),
+/// digits next to digits (tabular figures have wide side bearings), and places before closing
+/// or after opening punctuation and currency signs.
+pub(crate) fn split_at_gaps(line: &mut LineRead) {
+    let width = line.core.len();
+    if width == 0 || line.glyphs.len() < 2 {
+        return;
+    }
+    let min_gap = WORD_GAP_MIN * HEIGHT as f32;
+    let w = width as f32;
+    // The widest run of paper between two points (fractions of the cut): its length and middle.
+    let blank_run = |a: f32, b: f32| -> (usize, f32) {
+        let (x0, x1) = (((a * w).max(0.0) as usize).min(width), ((b * w).max(0.0) as usize).min(width));
+        let (mut best, mut mid, mut run) = (0usize, 0.0f32, 0usize);
+        for x in x0..x1 {
+            if line.core.get(x).is_some_and(|d| *d < PAPER) {
+                run += 1;
+                if run > best {
+                    best = run;
+                    mid = (x as f32 + 1.0 - run as f32 / 2.0) / w;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        (best, mid)
+    };
+    let shown: Vec<usize> = (0..line.glyphs.len()).filter(|&i| line.glyphs.get(i).is_some_and(|g| !g.is_space())).collect();
+    // The paper at the spaces the model read, between the letters it read together, and the
+    // places worth a space.
+    let mut spaces: Vec<usize> = Vec::new();
+    let mut letters: Vec<usize> = Vec::new();
+    let mut pairs: Vec<(usize, f32, f32)> = Vec::new();
+    for pair in shown.windows(2) {
+        let (Some(&i), Some(&j)) = (pair.first(), pair.get(1)) else { continue };
+        let (Some(a), Some(b)) = (line.glyphs.get(i), line.glyphs.get(j)) else { continue };
+        let (len, mid) = blank_run(a.centre(), b.centre());
+        if j > i + 1 {
+            spaces.push(len);
+            continue;
+        }
+        letters.push(len);
+        let both = |f: &dyn Fn(char) -> bool| a.text.chars().any(f) && b.text.chars().any(f);
+        let script = |s: crate::mixed::Writing| move |c: char| crate::mixed::writing(c) == Some(s);
+        if both(&script(crate::mixed::Writing::Cjk)) || both(&script(crate::mixed::Writing::Thai)) || both(&|c: char| c.is_numeric()) {
+            continue;
+        }
+        // Never before closing punctuation, after opening punctuation or a currency sign.
+        if b.text.starts_with([',', '.', ';', ':', '!', '?', ')', ']', '}', '%', '\'', '’', '»', '、', '。', '，'])
+            || a.text.ends_with(['(', '[', '{', '«', '‘', '$', '£', '€', '¥', '₹', '₩', '₽', '฿', '#', '@'])
+        {
+            continue;
+        }
+        if len as f32 >= min_gap {
+            pairs.push((i, len as f32, mid));
+        }
+    }
+    spaces.sort_unstable();
+    letters.sort_unstable();
+    // A line without spaces read gives no measure of a space.
+    let Some(&typical) = spaces.get(spaces.len() / 2) else { return };
+    let letter = letters.get(letters.len() / 2).copied().unwrap_or(0) as f32;
+    let after: Vec<(usize, f32)> =
+        pairs.into_iter().filter(|p| p.1 >= WORD_GAP_SPACE * typical as f32 && p.1 >= WORD_GAP_LETTERS * letter).map(|p| (p.0, p.2)).collect();
+    if after.is_empty() {
+        return;
+    }
+    let old = std::mem::take(&mut line.glyphs);
+    for (i, g) in old.into_iter().enumerate() {
+        line.glyphs.push(g);
+        if let Some(&(_, mid)) = after.iter().find(|p| p.0 == i) {
+            line.glyphs.push(Glyph { text: " ".into(), fu0: mid, fu1: mid, prob: 1.0 });
+        }
+    }
 }
 
 /// Unread ink wider than this (a fraction of the line height, about a digit's width) is worth a
@@ -469,7 +567,7 @@ pub(crate) fn join_parts(parts: &[Part]) -> LineRead {
         glyphs.extend(read.glyphs.iter().map(|g| Glyph { text: g.text.clone(), fu0: a + g.fu0 * k, fu1: a + g.fu1 * k, prob: g.prob }));
         glyphs.push(edge(*b));
     }
-    LineRead { confidence: confidence(&glyphs), glyphs, ink: Vec::new() }
+    LineRead { confidence: confidence(&glyphs), glyphs, ink: Vec::new(), core: Vec::new() }
 }
 
 /// Characters a script's model and the main model both read, in which a second opinion is
@@ -597,7 +695,7 @@ pub(crate) fn settle(primary: &LineRead, second: &LineRead) -> Settled {
     let mut glyphs: Vec<Glyph> = primary.glyphs.iter().zip(&drop).filter(|(_, d)| !**d).map(|(g, _)| g.clone()).chain(add).collect();
     glyphs.sort_by(|a, b| a.fu0.total_cmp(&b.fu0));
     let confidence = confidence(&glyphs);
-    Settled::Script(LineRead { glyphs, confidence, ink: primary.ink.clone() })
+    Settled::Script(LineRead { glyphs, confidence, ink: primary.ink.clone(), core: primary.core.clone() })
 }
 
 /// Lines read with less mean confidence than [`MIN_CONFIDENCE`] are dropped (noise, pictures,
@@ -669,7 +767,7 @@ impl Recognizer {
         }
         let cuts: Vec<Crop> = words.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
         let reads = self.read_cuts(img, &cuts)?;
-        let mut out: Vec<LineRead> = lines.into_iter().map(|l| LineRead { glyphs: Vec::new(), confidence: 0.0, ink: l.ink }).collect();
+        let mut out: Vec<LineRead> = lines.into_iter().map(|l| LineRead { glyphs: Vec::new(), confidence: 0.0, ink: l.ink, core: l.core }).collect();
         for ((i, (a, b)), read) in words.into_iter().zip(reads) {
             let shown: Vec<&Glyph> = read.glyphs.iter().filter(|g| !g.is_space()).collect();
             if shown.is_empty() {
@@ -707,9 +805,10 @@ impl Recognizer {
             // Padding is 0 after normalisation (mid grey), as the model was trained.
             let mut data = vec![0f32; n * 3 * plane];
             // Per line: how dark each column is (for the unread-ink test).
-            let mut inks: Vec<Vec<f32>> = Vec::with_capacity(n);
+            let mut inks: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(n);
             for (b, crop) in chunk.iter().filter_map(|&i| crops.get(i)).enumerate() {
                 let mut cols = vec![255f32; crop.width];
+                let mut core = vec![255f32; crop.width];
                 let mut hist = [0u32; 256];
                 for y in 0..HEIGHT {
                     let fv = (y as f32 + 0.5) / HEIGHT as f32;
@@ -718,6 +817,11 @@ impl Recognizer {
                         let [r, g, bl] = img.sample(px, py);
                         let luma = 0.299 * r + 0.587 * g + 0.114 * bl;
                         if let Some(c) = cols.get_mut(x) {
+                            *c = c.min(luma);
+                        }
+                        if (CORE_FROM..CORE_TO).contains(&y)
+                            && let Some(c) = core.get_mut(x)
+                        {
                             *c = c.min(luma);
                         }
                         if let Some(h) = hist.get_mut(luma.clamp(0.0, 255.0) as usize) {
@@ -740,7 +844,8 @@ impl Recognizer {
                         seen as f64 >= 0.9 * total as f64
                     })
                     .unwrap_or(255) as f32;
-                inks.push(column_ink(&cols, paper));
+                let darkest = cols.iter().copied().fold(paper, f32::min);
+                inks.push((column_ink(&cols, paper, darkest), column_ink(&core, paper, darkest)));
             }
             let input = NdTensor::try_from_data([n, 3, HEIGHT, padded], data).map_err(|e| format!("{e:?}"))?;
             let output = self.model.run_one(input.view().into(), None).map_err(|e| e.to_string())?;
@@ -754,9 +859,9 @@ impl Recognizer {
                 let Some(crop) = crops.get(i) else { continue };
                 let Some(probs) = all.get(b * steps * classes..(b + 1) * steps * classes) else { continue };
                 let glyphs = glyphs(&ctc_decode(probs, steps, classes, &self.dict), crop.width, steps, padded);
-                let ink = inks.get(b).cloned().unwrap_or_default();
+                let (ink, core) = inks.get(b).cloned().unwrap_or_default();
                 if let Some(slot) = out.get_mut(i) {
-                    *slot = LineRead { confidence: confidence(&glyphs), glyphs, ink };
+                    *slot = LineRead { confidence: confidence(&glyphs), glyphs, ink, core };
                 }
             }
         }
@@ -865,7 +970,7 @@ mod tests {
     }
 
     fn read(glyphs: Vec<Glyph>, ink: Vec<f32>) -> LineRead {
-        LineRead { confidence: confidence(&glyphs), glyphs, ink }
+        LineRead { confidence: confidence(&glyphs), glyphs, ink, core: Vec::new() }
     }
 
     fn text(l: &LineRead) -> String {
@@ -963,6 +1068,59 @@ mod tests {
         let digits = join_parts(&[((0.0, 1.0), read(line(&[("4", 0.0, 0.99), ("5", 10.0, 0.99)], 600.0), Vec::new()))]);
         assert!(matches!(settle(&empty, &digits), Settled::Main(l) if text(&l) == "45"));
         assert_eq!(settle(&empty, &join_parts(&[])), Settled::Script(empty.clone()));
+    }
+
+    /// A line of characters at pixel positions over a 400-pixel cut whose ink (`core`) is dark
+    /// under each character (12 pixels from its position) and paper elsewhere.
+    fn inked(chars: &[(&str, usize)]) -> LineRead {
+        let w = 400usize;
+        let mut core = vec![0.0f32; w];
+        let glyphs: Vec<Glyph> = chars
+            .iter()
+            .map(|&(t, x)| {
+                if t != " " {
+                    core[x..x + 12].iter_mut().for_each(|d| *d = 1.0);
+                }
+                Glyph { text: t.into(), fu0: x as f32 / w as f32, fu1: (x + 12) as f32 / w as f32, prob: 0.95 }
+            })
+            .collect();
+        LineRead { confidence: confidence(&glyphs), glyphs, ink: core.clone(), core }
+    }
+
+    #[test]
+    fn closed_up_spaces_come_back_where_the_paper_between_words_is() {
+        // "We study the": the model read the space before "the" (16 px of paper) but not the
+        // one in "Westudy" (17 px of paper); letters 2 px apart.
+        let mut chars: Vec<(&str, usize)> = vec![("W", 0), ("e", 14)];
+        let x = 14 + 12 + 17;
+        chars.extend(["s", "t", "u", "d", "y"].into_iter().enumerate().map(|(i, t)| (t, x + i * 14)));
+        let x = x + 5 * 14 - 2 + 16;
+        chars.push((" ", x - 8));
+        chars.extend([("t", x), ("h", x + 14), ("e", x + 28)]);
+        let mut line = inked(&chars);
+        split_at_gaps(&mut line);
+        assert_eq!(text(&line), "We study the");
+        // Digits next to digits stay together (tabular figures), and so do Chinese characters.
+        for (a, b) in [("1", "2"), ("研", "修")] {
+            let mut line = inked(&[(a, 0), (b, 30), (" ", 50), ("x", 60)]);
+            split_at_gaps(&mut line);
+            assert_eq!(text(&line), format!("{a}{b} x"));
+        }
+        // No space before a full stop, and none on a line where the model read no space.
+        let mut line = inked(&[("a", 0), (".", 30), (" ", 50), ("x", 60)]);
+        split_at_gaps(&mut line);
+        assert_eq!(text(&line), "a. x");
+        let mut line = inked(&[("a", 0), ("b", 30)]);
+        split_at_gaps(&mut line);
+        assert_eq!(text(&line), "ab");
+        // Paper narrower than the line's spaces is no space.
+        let mut line = inked(&[("a", 0), ("b", 22), (" ", 40), ("x", 70)]);
+        split_at_gaps(&mut line);
+        assert_eq!(text(&line), "ab x");
+        // Nothing measured: nothing changes.
+        let mut empty = LineRead::default();
+        split_at_gaps(&mut empty);
+        assert_eq!(empty, LineRead::default());
     }
 
     #[test]
