@@ -679,7 +679,7 @@ pub(crate) fn spaced_dashes(line: &mut LineRead) {
 }
 
 /// The words of `glyphs` (runs between spaces), as index ranges.
-fn word_ranges(glyphs: &[Glyph]) -> Vec<(usize, usize)> {
+pub(crate) fn word_ranges(glyphs: &[Glyph]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     for i in 0..=glyphs.len() {
@@ -1395,6 +1395,18 @@ impl Recognizer {
         let latin = |s: &str| crate::mixed::writing_of([s]) == Some(crate::mixed::Writing::Latin) || s.chars().any(|c| c.is_ascii_digit());
         let latinless = std::iter::once(true).chain(dict.iter().map(|s| !latin(s))).chain(std::iter::once(true)).collect();
         Recognizer { model, dict, latinless, words: false }
+    }
+
+    /// Which output classes `keep` lets through (the blank always; the space never), for
+    /// [`Recognizer::read_allowed`].
+    pub fn mask(&self, keep: impl Fn(&str) -> bool) -> Vec<bool> {
+        std::iter::once(true).chain(self.dict.iter().map(|s| keep(s))).chain(std::iter::once(false)).collect()
+    }
+
+    /// Read each cut of `img` as a whole, with only the classes `allowed` lets through
+    /// ([`Recognizer::mask`]; a word-by-word model too).
+    pub fn read_allowed(&self, img: &Rgb, crops: &[Crop], allowed: &[bool]) -> Result<Vec<LineRead>, String> {
+        self.read_cuts(img, crops, Some(allowed))
     }
 
     /// Read each cut of `img` with no Latin letters or digits allowed: a Cyrillic or Greek pack

@@ -817,7 +817,7 @@ fn whole<'a>(
 
 /// `line` with the glyphs in `span` replaced by `words` (positions as fractions of the line), set
 /// off by spaces.
-fn rebuild(line: &LineRead, span: (f32, f32), words: &[Vec<Glyph>]) -> LineRead {
+pub(crate) fn rebuild(line: &LineRead, span: (f32, f32), words: &[Vec<Glyph>]) -> LineRead {
     let (a, b) = span;
     let mut glyphs: Vec<Glyph> = line.glyphs.iter().filter(|g| !(a..=b).contains(&((g.fu0 + g.fu1) / 2.0))).cloned().collect();
     let edge = |fu: f32| Glyph { text: " ".into(), fu0: fu, fu1: fu, prob: 1.0 };

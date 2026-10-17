@@ -16,6 +16,7 @@
 
 mod det;
 mod image;
+mod lists;
 mod mixed;
 mod order;
 mod prep;
@@ -522,10 +523,20 @@ fn median_height(boxes: &[rten_imageproc::RotatedRect]) -> f32 {
 const SMALL_PRINT: f32 = 16.0;
 /// A part of a line: the line's number and the part's span (fractions along its cut).
 type Part = (usize, (f32, f32));
+/// A list of letters ([`Ocr::list_letters`]): its line, its letters' spans and its script.
+type ListJob = (usize, Vec<(f32, f32)>, mixed::Writing);
+/// A stretch of a line with runs of one letter ([`Ocr::accent_runs`]): its line, its span and the
+/// letters of each run in it.
+type RunJob = (usize, (f32, f32), Vec<Vec<(f32, f32)>>);
+/// Words, each its glyphs.
+type Words = Vec<Vec<rec::Glyph>>;
 
 /// Doubtful parts of lines every other model reads, a round at a time, before the rest are read
 /// only by those that won some ([`Ocr::merge_parts`]).
 const MIX_SAMPLE: usize = 4;
+/// How much paper (a fraction of the line height) a letter read alone gets the second time
+/// ([`Ocr::read_alone`]).
+const ALONE_PAD: f32 = 0.1;
 /// How much surer a list must read letter by letter to replace the line as mixed ([`Ocr::letters`]).
 const LIST_MARGIN: f32 = 0.02;
 /// At most this many rounds of samples ([`Ocr::merge_parts`]).
@@ -697,6 +708,7 @@ impl Ocr {
             let eager = auto && !sure && matches!(script, Script::Main | Script::Greek | Script::Cyrillic | Script::EastSlavic);
             self.mix(img, &crops, &mut reads, &lists, script, &main, eager)?;
         }
+        self.list_letters(img, &crops, &mut reads, &main)?;
         // Spaces blur, compression or low resolution closed up, where the paper between the
         // words is still there.
         for r in &mut reads {
@@ -739,6 +751,199 @@ impl Ocr {
             }
         }
         Ok(Page { lines, script: Some(script), skew, orientation })
+    }
+
+    /// Letters read alone by `r` with only the classes `mask` allows: each letter (a line and its
+    /// span) read twice, with the paper its span has around it and with a little more (a letter
+    /// whose accent blurred reads better in one or the other), and the surer glyph of the two kept.
+    fn read_alone(
+        r: &rec::Recognizer,
+        img: &image::Rgb,
+        crops: &[rec::Crop],
+        lines: &[rec::LineRead],
+        letters: &[Part],
+        mask: &[bool],
+    ) -> Result<Vec<Option<(String, f32)>>, OcrError> {
+        // Both cuts of each letter whose line has one.
+        let cuts: Vec<Option<(rec::Crop, rec::Crop)>> = letters
+            .iter()
+            .map(|&(i, (a, b))| {
+                let pad = lines.get(i).map_or(0.0, |l| ALONE_PAD * rec::HEIGHT as f32 / l.ink.len().max(1) as f32);
+                crops.get(i).map(|c| (c.sub(a, b), c.sub(a - pad, b + pad)))
+            })
+            .collect();
+        let tight: Vec<rec::Crop> = cuts.iter().flatten().map(|c| c.0).collect();
+        let loose: Vec<rec::Crop> = cuts.iter().flatten().map(|c| c.1).collect();
+        let best = |l: &rec::LineRead| {
+            l.glyphs.iter().filter(|g| !g.text.trim().is_empty()).max_by(|x, y| x.prob.total_cmp(&y.prob)).map(|g| (g.text.clone(), g.prob))
+        };
+        let a = r.read_allowed(img, &tight, mask).map_err(OcrError::Recognize)?;
+        let b = r.read_allowed(img, &loose, mask).map_err(OcrError::Recognize)?;
+        let mut reads = a.iter().zip(&b).map(|(x, y)| match (best(x), best(y)) {
+            (Some(x), Some(y)) => Some(if y.1 > x.1 { y } else { x }),
+            (x, y) => x.or(y),
+        });
+        Ok(cuts.iter().map(|c| c.as_ref().and_then(|_| reads.next().flatten())).collect())
+    }
+
+    /// Lists of single letters settled letter by letter ([`lists`]): each letter of a list a word of
+    /// its own, read once more alone by the model of the line's script in that script's letters.
+    fn list_letters(&self, img: &image::Rgb, crops: &[rec::Crop], lines: &mut [rec::LineRead], main: &Arc<rec::Recognizer>) -> Result<(), OcrError> {
+        let installed = self.installed();
+        // Each list: its line, its letters' spans, its script.
+        let jobs: Vec<ListJob> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                let spans = lists::read_as_list(l, &rec::letter_list(l));
+                if spans.is_empty() {
+                    return None;
+                }
+                Some((i, spans, lists::script(l)?))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        // Each letter read alone, a script at a time.
+        let mut alone: HashMap<(usize, usize), (String, f32)> = HashMap::new();
+        for w in [mixed::Writing::Latin, mixed::Writing::Greek, mixed::Writing::Cyrillic] {
+            let letters: Vec<(usize, usize, (f32, f32))> =
+                jobs.iter().filter(|j| j.2 == w).flat_map(|(i, spans, _)| spans.iter().enumerate().map(move |(k, s)| (*i, k, *s))).collect();
+            let Some(&model) = mixed::owners(w, &installed).first() else { continue };
+            if letters.is_empty() {
+                continue;
+            }
+            let r = if model == Script::Main { main.clone() } else { self.recognizer(model)? };
+            let mask = r.mask(|s| lists::allowed(s, w));
+            let parts: Vec<Part> = letters.iter().map(|&(i, _, span)| (i, span)).collect();
+            let reads = Self::read_alone(&r, img, crops, lines, &parts, &mask)?;
+            for ((i, k, _), read) in letters.iter().zip(reads) {
+                if let Some(read) = read {
+                    alone.insert((*i, *k), read);
+                }
+            }
+        }
+        for (i, spans, w) in &jobs {
+            let Some(line) = lines.get_mut(*i) else { continue };
+            for (k, &(a, b)) in spans.iter().enumerate() {
+                let current: Vec<rec::Glyph> = line.glyphs.iter().filter(|g| (a..=b).contains(&((g.fu0 + g.fu1) / 2.0))).cloned().collect();
+                let read = alone.get(&(*i, k));
+                let mid = (a + b) / 2.0;
+                let word = match lists::choose(&current, read.map(|(t, p)| (t.as_str(), *p)), *w) {
+                    Some(t) => {
+                        let prob = read.filter(|r| r.0 == t).map_or(0.9, |r| r.1);
+                        vec![rec::Glyph { text: t, fu0: mid - 1e-3, fu1: mid + 1e-3, prob }]
+                    }
+                    None => current.into_iter().filter(|g| !g.text.trim().is_empty()).collect(),
+                };
+                // A word of its own (a list letter run together with the next is cut apart).
+                *line = mixed::rebuild(line, (a, b), &[word]);
+            }
+        }
+        self.accent_runs(img, crops, lines, main)
+    }
+
+    /// Runs of one Latin letter with different accents ("ÀÁÂÃÄÅ", [`lists::accent_run`]) read
+    /// letter by letter: the ink of such a word and the unread ink next to it, cut into runs at the
+    /// gaps in it ([`lists::letter_groups`]: a line model may read two runs side by side as one
+    /// word, a run as one of its letters, or skip one), and each letter read alone by the main
+    /// model in Latin letters ([`lists::settle_run`]).
+    fn accent_runs(&self, img: &image::Rgb, crops: &[rec::Crop], lines: &mut [rec::LineRead], main: &Arc<rec::Recognizer>) -> Result<(), OcrError> {
+        // Each stretch of a line with such words: its line, its span and its runs' letters.
+        let mut jobs: Vec<RunJob> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let words = rec::word_ranges(&l.glyphs);
+            let unread = rec::unread_ink(l);
+            // Where a model places a glyph varies by about a third of the line height.
+            let tol = 0.3 * rec::HEIGHT as f32 / l.ink.len().max(1) as f32;
+            let mut regions: Vec<(f32, f32)> = Vec::new();
+            for (k, &(a, b)) in words.iter().enumerate() {
+                let glyphs = l.glyphs.get(a..b).unwrap_or(&[]);
+                let text: String = glyphs.iter().map(|g| g.text.as_str()).collect();
+                let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else { continue };
+                if !lists::accent_run(&text) {
+                    continue;
+                }
+                // The word's ink, and ink nothing was read in next to it (the rest of a run read as
+                // one of its letters, a run skipped), but not past the letters read either side.
+                let left = k.checked_sub(1).and_then(|p| words.get(p)).and_then(|&(_, e)| l.glyphs.get(e.checked_sub(1)?)).map_or(0.0, |g| g.fu1);
+                let right = words.get(k + 1).and_then(|&(s, _)| l.glyphs.get(s)).map_or(1.0, |g| g.fu0);
+                let mut r = ((first.fu0 - tol).max(left), (last.fu1 + tol).min(right));
+                for u in &unread {
+                    if u.0 <= r.1 && u.1 >= r.0 {
+                        r = (r.0.min(u.0).max(left), r.1.max(u.1).min(right));
+                    }
+                }
+                match regions.last_mut() {
+                    Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+                    _ => regions.push(r),
+                }
+            }
+            for region in regions {
+                let groups = lists::letter_groups(l, region);
+                if groups.iter().any(|g| g.len() >= 2) {
+                    jobs.push((i, region, groups));
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let mask = main.mask(|s| lists::allowed(s, mixed::Writing::Latin));
+        let parts: Vec<Part> =
+            jobs.iter().flat_map(|(i, _, groups)| groups.iter().filter(|g| g.len() >= 2).flatten().map(move |s| (*i, *s))).collect();
+        let mut reads = Self::read_alone(main, img, crops, lines, &parts, &mask)?.into_iter();
+        let mut settled: Vec<(usize, (f32, f32), Words)> = Vec::new();
+        for (i, region, groups) in &jobs {
+            let Some(line) = lines.get(*i) else { continue };
+            let inside = |(x0, x1): (f32, f32)| -> Vec<rec::Glyph> {
+                line.glyphs.iter().filter(|g| !g.text.trim().is_empty() && (x0..=x1).contains(&((g.fu0 + g.fu1) / 2.0))).cloned().collect()
+            };
+            let spans: Vec<(f32, f32)> = groups.iter().map(|g| (g.first().map_or(0.0, |s| s.0), g.last().map_or(0.0, |s| s.1))).collect();
+            // What was read between the runs stays.
+            let mut words: Vec<Vec<rec::Glyph>> = inside(*region)
+                .into_iter()
+                .filter(|g| !spans.iter().any(|(a, b)| (*a..=*b).contains(&((g.fu0 + g.fu1) / 2.0))))
+                .map(|g| vec![g])
+                .collect();
+            let mut changed = false;
+            for (blobs, &span) in groups.iter().zip(&spans) {
+                let current = inside(span);
+                if blobs.len() < 2 {
+                    words.push(current);
+                    continue;
+                }
+                let alone: Vec<Option<(String, f32)>> = blobs.iter().map(|_| reads.next().flatten()).collect();
+                let Some(new) = lists::settle_run(&current, &alone) else {
+                    words.push(current);
+                    continue;
+                };
+                changed = true;
+                let mut word: Vec<rec::Glyph> = new
+                    .into_iter()
+                    .zip(blobs.iter().zip(&alone))
+                    .map(|(t, ((a, b), read))| {
+                        let mid = (a + b) / 2.0;
+                        rec::Glyph { text: t, fu0: mid - 1e-3, fu1: mid + 1e-3, prob: read.as_ref().map_or(0.9, |r| r.1) }
+                    })
+                    .collect();
+                // Punctuation read with the run stays.
+                word.extend(current.into_iter().filter(|g| !g.text.chars().any(char::is_alphabetic)));
+                word.sort_by(|x, y| x.fu0.total_cmp(&y.fu0));
+                words.push(word);
+            }
+            if changed {
+                words.sort_by(|x, y| x.first().map_or(0.0, |g| g.fu0).total_cmp(&y.first().map_or(0.0, |g| g.fu0)));
+                settled.push((*i, *region, words));
+            }
+        }
+        for (i, span, words) in settled {
+            if let Some(line) = lines.get_mut(i) {
+                *line = mixed::rebuild(line, span, &words);
+            }
+        }
+        Ok(())
     }
 
     /// The models installed: the main one and the script packs.
