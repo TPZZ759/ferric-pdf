@@ -41,3 +41,9 @@ translation included, so one image drawn at 40 places got 40 hints and cache ent
 near the top edge got a hint below its size); `draw_image_with_alpha_mask` minifies a mask larger
 than its device area before staging the RGB copy. Test: pdfcraft-render
 `raster::tests::huge_bit_masks_drawn_many_times_render_quickly` (26.7 s before, 0.14 s after).
+
+Object stream index (pdf.js bug 1978317: 65,542 objects in one object stream; every object read
+parsed the whole index again, so extracting the page's text took 44 s and rendering it 65 s):
+hayro-syntax `Data::objstm_index` keeps each object stream's parsed (number, offset) index, and the
+offset sum is checked. Test: pdfcraft-render
+`raster::tests::objects_of_one_huge_object_stream_are_read_in_linear_time` (27 s before, 0.05 s after).
