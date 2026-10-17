@@ -3159,6 +3159,25 @@ const SOFT_HYPHEN: char = '\u{ad}';
 
 /// What a line of a paragraph shows: its soft hyphens left out, and a hyphen at its end when it
 /// breaks at one.
+/// `word` without the soft hyphens that can't be hyphenation points: at its start or end, or
+/// next to a space (pdf.js issue 7855 has one before a no-break space and one ending a word; a
+/// line that wrapped after it was drawn ending in a hyphen, which the line's fonts couldn't show).
+fn inner_soft_hyphens(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            **c != SOFT_HYPHEN || {
+                let before = i.checked_sub(1).and_then(|j| chars.get(j));
+                let after = chars.get(i + 1);
+                before.is_some_and(|b| !b.is_whitespace() && *b != SOFT_HYPHEN) && after.is_some_and(|a| !a.is_whitespace())
+            }
+        })
+        .map(|(_, c)| *c)
+        .collect()
+}
+
 fn visible_soft(line: &str) -> String {
     if !line.contains(SOFT_HYPHEN) {
         return line.to_string();
@@ -3441,7 +3460,7 @@ fn edit_block(
     let streams = content_streams(doc, &p.dict);
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
-    let text = draft.split(paragraph_separator).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    let text = draft.split(paragraph_separator).filter(|word| !word.is_empty()).map(inner_soft_hyphens).collect::<Vec<_>>().join(" ");
     let o = &first.origin;
     let (font_name, old_size) = o.state.font.clone().ok_or_else(|| EditError::Invalid("the paragraph has no font".into()))?;
     let vertical = members.iter().all(|l| l.vertical);
