@@ -379,6 +379,8 @@ struct Reading {
     prob: f32,
     writing: Option<Writing>,
     first: bool,
+    /// Confirmed by another model's plain letters ([`merge_span`]): `prob` is the surer one's.
+    confirmed: bool,
 }
 
 /// The words (runs between spaces) of `glyphs`, mapped by `at` from the part to the line.
@@ -390,9 +392,19 @@ fn readings(model: Script, glyphs: &[Glyph], first: bool, at: impl Fn(f32) -> f3
         let (lo, hi) = (head.fu0, tail.fu1.max(head.fu0));
         let prob = glyphs.iter().map(|g| g.prob).sum::<f32>() / glyphs.len() as f32;
         let writing = writing_of(glyphs.iter().map(|g| g.text.as_str()));
-        out.push(Reading { model, glyphs, lo, hi, prob, writing, first });
+        out.push(Reading { model, glyphs, lo, hi, prob, writing, first, confirmed: false });
     }
     out
+}
+
+/// The mean probability of a reading's letters (of its glyphs when it has none; its own when
+/// another model confirmed it).
+fn letter_prob(r: &Reading) -> f32 {
+    if r.confirmed {
+        return r.prob;
+    }
+    let letters: Vec<f32> = r.glyphs.iter().filter(|g| g.text.chars().any(|c| writing(c).is_some())).map(|g| g.prob).collect();
+    if letters.is_empty() { r.prob } else { letters.iter().sum::<f32>() / letters.len() as f32 }
 }
 
 /// Another reading in a different script this close in probability makes a word too doubtful to
@@ -468,6 +480,7 @@ pub(crate) fn merge_span(
     for &(i, p) in &confirmed {
         if let Some(m) = raw.get_mut(i) {
             m.prob = m.prob.max(p);
+            m.confirmed = true;
         }
     }
     let others: Vec<Reading> = raw.into_iter().enumerate().filter(|(j, r)| !dropped.contains(j) && eligible(r)).map(|(_, r)| r).collect();
@@ -481,7 +494,12 @@ pub(crate) fn merge_span(
     }
     // Where a model reads a character varies by about a third of the line's height.
     let tol = if line.ink.is_empty() { 0.0 } else { 0.3 * crate::rec::HEIGHT as f32 / line.ink.len() as f32 };
-    let overlaps = |x: &Reading, y: &Reading| x.lo < y.hi + tol && y.lo < x.hi + tol;
+    // Words of one reading never overlap (however close: the Hebrew pack reads word by word);
+    // another reading's word overlaps them within that tolerance.
+    let overlaps = |x: &Reading, y: &Reading| {
+        let t = if x.model == y.model && x.first == y.first { 0.0 } else { tol };
+        x.lo < y.hi + t && y.lo < x.hi + t
+    };
     if let Some(c) = whole(model, &inside, candidates, installed, &context) {
         let mut glyphs: Vec<Glyph> =
             c.read.glyphs.iter().map(|g| Glyph { text: g.text.clone(), fu0: a + g.fu0 * k, fu1: a + g.fu1 * k, prob: g.prob }).collect();
@@ -517,10 +535,13 @@ pub(crate) fn merge_span(
             if major == Some(rw) && look_alike_word(&text_of(&o.glyphs), rw, 1) {
                 return false;
             }
+            // The two disagree on letters: how surely each read its letters (digits read surely
+            // around junk letters make no rival: "20267'つxn,n" over a Hebrew word).
+            let (op, rp) = (letter_prob(o), letter_prob(r));
             match (context.contains(&rw), context.contains(&ow)) {
                 (true, false) => false,
-                (true, true) => o.prob > r.prob,
-                _ => o.prob >= r.prob - AMBIGUOUS,
+                (true, true) => op > rp,
+                _ => op >= rp - AMBIGUOUS,
             }
         })
     };
@@ -568,7 +589,7 @@ pub(crate) fn merge_span(
                 }
             }
         }
-        (r.hi - r.lo).max(1e-3) * (r.prob - 0.5 + bonus).max(1e-3)
+        (r.hi - r.lo).max(1e-3) * (r.prob.min(letter_prob(r)) - 0.5 + bonus).max(1e-3)
     };
     // Weighted interval scheduling: the set of words that don't overlap with the most weight.
     let mut all: Vec<Reading> = first.into_iter().chain(others.iter().cloned()).collect();
@@ -914,6 +935,23 @@ mod tests {
         let (parts, scripts) = look_alike_parts(&mixed, &[Writing::Cyrillic]);
         assert!(parts.len() == 1 && scripts == [Writing::Cyrillic], "{parts:?} {scripts:?}");
         assert!(look_alike_parts(&mixed, &[]).0.is_empty());
+    }
+
+    #[test]
+    fn close_words_of_one_reading_both_count_and_sure_digits_make_no_rival() {
+        let installed = [Script::Main, Script::Arabic, Script::Hebrew];
+        // A Hebrew line read by the Arabic model as junk; the main model reads it as one junk word
+        // of sure digits and unsure letters, the Hebrew pack as two words close together.
+        let line = read(vec![g("7", 0.1, 0.8), g("N", 0.3, 0.8), g("n", 0.5, 0.6), g("μ", 0.7, 0.8)]);
+        let span = (0.0, 1.0);
+        let mut main = cand(Script::Main, &[("2026xnnv", 0.0, 0.9)]);
+        for (k, g) in main.read.glyphs.iter_mut().enumerate() {
+            g.prob = if k < 4 { 1.0 } else { 0.55 };
+        }
+        // Two Hebrew words a hair apart (closer than a model's placement varies).
+        let hebrew = cand(Script::Hebrew, &[("אבגד", 0.0, 0.95), ("הוזח", 0.205, 0.95)]);
+        let (m, used) = merge_span(Script::Arabic, &line, span, &[main, hebrew], &installed, &[]).unwrap();
+        assert_eq!((text(&m).as_str(), used), ("אבגד הוזח", vec![Script::Hebrew]));
     }
 
     #[test]
