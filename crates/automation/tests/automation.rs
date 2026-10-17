@@ -5305,7 +5305,7 @@ fn mixed_visual_region_edit_preview_save_reopen_and_undo_through_tools() {
     fonts.set(b"F2".to_vec(), Object::Ref(bold));
     resources.set(b"Font".to_vec(), Object::Dict(fonts));
     let stream = cos.add(Object::Stream(Stream::flate(Dict::new(),
-        b"BT /F2 1 Tf 18 0 0 18 20 240 Tm (Heading) Tj ET BT /F1 12 Tf 0 g 20 217 Td (Body ) Tj /F2 12 Tf 0 0.2 0.5 rg (bold) Tj /F1 12 Tf 0 g ( text) Tj ET")));
+        b"BT /F1 1 Tf 12 0 0 12 20 235 Tm (Heading) Tj ET BT /F1 12 Tf 0 g 20 217 Td (Body ) Tj /F2 12 Tf 0 0.2 0.5 rg (bold) Tj /F1 12 Tf 0 g ( text) Tj ET")));
     cos.update_dict(page.obj, |d| {
         d.set(b"Resources".to_vec(), Object::Dict(resources));
         d.set(b"Contents".to_vec(), Object::Ref(stream));

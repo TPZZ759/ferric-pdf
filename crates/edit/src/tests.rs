@@ -3464,12 +3464,12 @@ fn a_word_of_a_turned_line_is_patched_in_its_own_frame() {
 
 fn mixed_region_page() -> Document {
     let mut doc = text_page(
-        "BT /F2 1 Tf 18 0 0 18 123 700 Tm (TITLE) Tj ET \
+        "BT /F2 12 Tf 132 700 Td (TITLE) Tj ET \
          BT /F2 1 Tf 12 0 0 12 117.6 676 Tm (two lines) Tj ET \
          BT /F2 1 Tf 12 0 0 12 135.6 652 Tm (last) Tj ET \
-         BT 0 0.2 0.5 rg /F2 10 Tf 72 600 Td (About) Tj ET \
+         BT 0 0.2 0.5 rg /F2 10 Tf 72 600 Td (About) Tj /F1 10 Tf 0 g ( the page) Tj ET \
          BT 0 g /F1 10 Tf 72 582 Td (Plain ) Tj /F2 10 Tf 0 0.2 0.5 rg (bold) Tj /F1 10 Tf 0 g ( text.) Tj ET \
-         BT 0.2 0.4 0.7 rg /F3 8 Tf 72 566 Td (Italic footer) Tj ET \
+         BT 0.2 0.4 0.7 rg /F3 10 Tf 72 566 Td (Italic) Tj /F1 10 Tf 0 g ( footer row) Tj ET \
          BT 0 g /F1 10 Tf 400 600 Td (Other column) Tj ET",
     );
     for (obj, base) in [(5, "Courier"), (6, "Courier-Bold")] {
@@ -3502,9 +3502,9 @@ fn mixed_styles_and_matrix_sizes_form_visual_regions_without_merging_columns() {
     assert_eq!(blocks.len(), 3);
     assert_eq!(blocks[0].editor_text, "TITLE\ntwo lines\nlast");
     assert_eq!(blocks[0].rows.len(), 3);
-    assert_eq!(blocks[1].editor_text, "About\nPlain bold text.\nItalic footer");
+    assert_eq!(blocks[1].editor_text, "About the page\nPlain bold text.\nItalic footer row");
     assert_eq!(blocks[1].rows.len(), 3);
-    assert_eq!(blocks[1].lines.len(), 5);
+    assert_eq!(blocks[1].lines.len(), 7);
     assert_eq!(blocks[2].text, "Other column");
 }
 
@@ -3530,9 +3530,9 @@ fn rich_region_edits_preserve_styles_positions_and_delete_all_runs_after_reopen(
     let reopened = reopen(&doc);
     let blocks = text::text_blocks(&reopened, 0).unwrap();
     assert_eq!(blocks.len(), 3);
-    assert_eq!(blocks[1].editor_text, "About\nOther bold text.\nItalic footer");
+    assert_eq!(blocks[1].editor_text, "About the page\nOther bold text.\nItalic footer row");
     let lines = text::text_lines(&reopened, 0).unwrap();
-    for word in ["About", "bold", "Italic footer"] {
+    for word in ["About", "bold", "Italic"] {
         let source = before.iter().find(|l| l.text == word).unwrap();
         let after = lines.iter().find(|l| l.text == word).unwrap();
         assert_eq!(
@@ -3597,7 +3597,7 @@ fn disjoint_style_ranges_preserve_unselected_runs_and_validate_utf8_atomically()
     let bold = lines.iter().find(|l| l.text == "bold").unwrap();
     assert_eq!(bold.base_font, "Courier-Oblique");
     let original = mixed_region_page();
-    for word in ["About", "Italic footer"] {
+    for word in ["About", "Italic"] {
         let prior = text::text_lines(&original, 0).unwrap().into_iter().find(|l| l.text == word).unwrap();
         let after = lines.iter().find(|l| l.text == word).unwrap();
         assert_eq!((after.size, after.color, &after.font, after.baseline()), (prior.size, prior.color, &prior.font, prior.baseline()));

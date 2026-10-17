@@ -45,6 +45,145 @@ fn same_style(a: &TextLine, b: &TextLine) -> bool {
         && (a.size - b.size).abs() < 0.01
 }
 
+/// Whether visual row `k` continues the paragraph of row `k - 1` (always `false` for the first).
+/// Rows of one paragraph share a plane, a structure block and an alignment, and are a line pitch
+/// apart. With `mixed`, a paragraph may mix styles inside its rows, but a change of the rows'
+/// main size, weight or slant (a heading above body text), spacing wider than the paragraph's
+/// own line pitch, a first-line indent and a list marker each start a new paragraph.
+fn row_joins(rows: &[Vec<usize>], lines: &[TextLine], mixed: bool) -> Vec<bool> {
+    let first_of = |k: usize| rows.get(k).and_then(|r| r.first()).and_then(|i| lines.get(*i));
+    let mut joins = vec![false; rows.len()];
+    let mut gaps = vec![f64::NAN; rows.len()];
+    // The left edge of the list item the current paragraph is (when it starts with a marker): its
+    // rows after the first hang under the item's text.
+    let mut item_left = rows.first().filter(|r| starts_item(r, lines)).and_then(|r| row_rect(r, lines)).map(|r| r[0]);
+    for k in 1..rows.len() {
+        let (Some(prev_row), Some(row)) = (rows.get(k - 1), rows.get(k)) else { continue };
+        let (Some(prev), Some(first)) = (first_of(k - 1), first_of(k)) else { continue };
+        let (Some(pr), Some(rect)) = (row_rect(prev_row, lines), row_rect(row, lines)) else { continue };
+        let gap = geometry::line_gap(&prev.origin.frame, &first.origin.frame);
+        let tol = prev.size.max(first.size).max(1.0);
+        // Upright rows compare their boxes; turned ones their edges along their own baseline.
+        let aligned = if prev.upright() && first.upright() {
+            (pr[0] - rect[0]).abs() < tol || ((pr[0] + pr[2] - rect[0] - rect[2]) / 2.0).abs() < tol || (pr[2] - rect[2]).abs() < tol
+        } else {
+            geometry::aligned(&prev.origin.frame, &first.origin.frame, tol)
+        };
+        let hangs = item_left.is_some_and(|left| prev.upright() && first.upright() && rect[0] > left && rect[0] - left < tol * 3.0);
+        let aligned = aligned || hangs;
+        // Recognised lines of a scan: each line has its own size (its box), and a scan's
+        // line spacing wobbles a little.
+        let join = if prev.scanned || first.scanned {
+            prev.scanned
+                && first.scanned
+                && prev.stream == first.stream
+                && (prev.size - first.size).abs() < prev.size.max(first.size) * 0.25
+                && (pr[0] - rect[0]).abs() < first.size.max(1.0) * 1.5
+                && gap > first.size * 0.7
+                && gap < first.size * 2.2
+        } else {
+            // Right-to-left lines an edit wrote may start in a fallback font; a vertical line is
+            // a paragraph of its own.
+            !prev.vertical
+                && !first.vertical
+                && (mixed || same_style(prev, first) || prev.rtl && first.rtl && prev.color == first.color && (prev.size - first.size).abs() < 0.01)
+                && same_plane(prev, first)
+                && aligned
+                && first.size.min(prev.size) >= first.size.max(prev.size) * 0.4
+                && gap > first.size.min(prev.size) * 0.8
+                && gap < first.size.max(prev.size) * 2.5
+                && (!mixed || same_main_style(prev_row, row, lines))
+                && !starts_item(row, lines)
+                && !indented(pr, rect, prev, first)
+        };
+        if let Some(j) = joins.get_mut(k) {
+            *j = join;
+        }
+        if join && let Some(g) = gaps.get_mut(k) {
+            *g = gap;
+        }
+        if !join {
+            item_left = starts_item(row, lines).then_some(rect[0]);
+        }
+    }
+    // Spacing: a gap clearly wider than the line pitch on either side of it separates two
+    // paragraphs (the space a page puts between them), even when their style is the same.
+    let wider = |g: f64, other: f64, size: f64| g.is_finite() && other.is_finite() && g > other * 1.2 + size * 0.1;
+    let mut split = vec![false; rows.len()];
+    for k in 1..rows.len() {
+        let (Some(&g), Some(line)) = (gaps.get(k), first_of(k)) else { continue };
+        if line.scanned || !g.is_finite() {
+            continue;
+        }
+        let before = gaps.get(k - 1).copied().unwrap_or(f64::NAN);
+        let after = gaps.get(k + 1).copied().unwrap_or(f64::NAN);
+        if (wider(g, before, line.size) || wider(g, after, line.size))
+            && let Some(s) = split.get_mut(k)
+        {
+            *s = true;
+        }
+    }
+    for (j, s) in joins.iter_mut().zip(split) {
+        *j &= !s;
+    }
+    joins
+}
+
+/// A row's main style: the size, weight and slant most of its characters are set in.
+fn main_style(row: &[usize], lines: &[TextLine]) -> Option<(f64, bool, bool)> {
+    let mut counts: Vec<((f64, bool, bool), usize)> = Vec::new();
+    for line in row.iter().filter_map(|i| lines.get(*i)) {
+        let n = line.text.chars().filter(|c| !c.is_whitespace()).count();
+        let key = (line.size, line.bold, line.italic);
+        match counts.iter_mut().find(|(k, _)| (k.0 - key.0).abs() < 0.01 && k.1 == key.1 && k.2 == key.2) {
+            Some((_, c)) => *c += n,
+            None => counts.push((key, n)),
+        }
+    }
+    let mut best: Option<((f64, bool, bool), usize)> = None;
+    for (key, n) in counts {
+        if best.is_none_or(|(_, b)| n > b) {
+            best = Some((key, n));
+        }
+    }
+    best.map(|(k, _)| k)
+}
+
+/// Whether two rows are set in the same main style (see [`main_style`]).
+fn same_main_style(a: &[usize], b: &[usize], lines: &[TextLine]) -> bool {
+    match (main_style(a, lines), main_style(b, lines)) {
+        (Some(x), Some(y)) => (x.0 - y.0).abs() <= x.0.max(y.0) * 0.05 && x.1 == y.1 && x.2 == y.2,
+        _ => true,
+    }
+}
+
+/// Whether a row starts a list item: a bullet, or a number or letter followed by `.` or `)`.
+fn starts_item(row: &[usize], lines: &[TextLine]) -> bool {
+    let Some(text) = row.first().and_then(|i| lines.get(*i)).map(|l| l.text.trim_start()) else { return false };
+    let Some(c) = text.chars().next() else { return false };
+    if matches!(c, '•' | '◦' | '▪' | '▫' | '■' | '□' | '●' | '○' | '►' | '▸' | '‣' | '⁃' | '∙' | '✓' | '✔' | '\u{F0B7}' | '\u{F0A7}')
+    {
+        return true;
+    }
+    let marker: String = text.chars().take_while(char::is_ascii_alphanumeric).collect();
+    let rest = text.get(marker.len()..).unwrap_or_default();
+    let numbered = !marker.is_empty()
+        && (marker.len() <= 3 && marker.chars().all(|c| c.is_ascii_digit()) || marker.len() == 1 && marker.chars().all(|c| c.is_ascii_lowercase()));
+    numbered && (rest.starts_with(". ") || rest.starts_with(") ") || rest.starts_with(".\t") || rest == "." || rest == ")")
+}
+
+/// Whether upright row `rect` starts a paragraph with a first-line indent under `prev_rect`: it
+/// starts well right of the full-width row above (the previous paragraph's last row).
+fn indented(prev_rect: [f64; 4], rect: [f64; 4], prev: &TextLine, first: &TextLine) -> bool {
+    if !prev.upright() || !first.upright() || prev.rtl || first.rtl {
+        return false;
+    }
+    let indent = rect[0] - prev_rect[0];
+    let size = prev.size.max(first.size);
+    // Justified rows share their right edge; a centred row isn't indented.
+    indent > size * 0.8 && indent < size * 6.0 && (rect[2] - prev_rect[2]).abs() < size * 0.5
+}
+
 fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
     let mut rows: Vec<Vec<usize>> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -53,12 +192,16 @@ fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
             // `across` is how far off its baseline the run starts, `gap` how far after its end.
             let (along, across) = prev.origin.frame.coords(line.origin.frame.origin);
             let gap = along - prev.origin.frame.u[1];
+            // A superscript or subscript (a smaller run raised or lowered by its own matrix, as
+            // Chrome and Word draw them) stays on its row.
+            let (small, large) = (prev.size.min(line.size), prev.size.max(line.size));
+            let off_baseline = if mixed && small < large * 0.85 { large * 0.45 } else { small * 0.2 };
             // A vertical line is a paragraph of its own.
             !prev.vertical
                 && !line.vertical
                 && (mixed || same_style(prev, line))
                 && same_plane(prev, line)
-                && across.abs() < prev.size.min(line.size) * 0.2
+                && across.abs() < off_baseline
                 && gap >= -prev.size.min(line.size) * 0.2
                 && gap < prev.size.max(line.size) * 1.5
                 // Separate same-style text objects that merely touch or overlap, with no space
@@ -76,44 +219,12 @@ fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
             rows.push(vec![i]);
         }
     }
+    let joins = row_joins(&rows, lines, mixed);
     let mut blocks: Vec<TextBlock> = Vec::new();
-    for row in rows {
+    for (row_index, row) in rows.into_iter().enumerate() {
         let Some(first) = row.first().and_then(|i| lines.get(*i)) else { continue };
         let Some(rect) = row_rect(&row, lines) else { continue };
-        let joins = blocks.last().is_some_and(|block| {
-            let Some(prev_row) = block.rows.last() else { return false };
-            let Some(prev) = prev_row.first().and_then(|i| lines.get(*i)) else { return false };
-            let Some(pr) = row_rect(prev_row, lines) else { return false };
-            let gap = geometry::line_gap(&prev.origin.frame, &first.origin.frame);
-            let tol = prev.size.max(first.size).max(1.0);
-            // Upright rows compare their boxes; turned ones their edges along their own baseline.
-            let aligned = if prev.upright() && first.upright() {
-                (pr[0] - rect[0]).abs() < tol || ((pr[0] + pr[2] - rect[0] - rect[2]) / 2.0).abs() < tol || (pr[2] - rect[2]).abs() < tol
-            } else {
-                geometry::aligned(&prev.origin.frame, &first.origin.frame, tol)
-            };
-            // Recognised lines of a scan: each line has its own size (its box), and a scan's
-            // line spacing wobbles a little.
-            if prev.scanned || first.scanned {
-                return prev.scanned
-                    && first.scanned
-                    && prev.stream == first.stream
-                    && (prev.size - first.size).abs() < prev.size.max(first.size) * 0.25
-                    && (pr[0] - rect[0]).abs() < first.size.max(1.0) * 1.5
-                    && gap > first.size * 0.7
-                    && gap < first.size * 2.2;
-            }
-            // Right-to-left lines an edit wrote may start in a fallback font; a vertical line is
-            // a paragraph of its own.
-            !prev.vertical
-                && !first.vertical
-                && (mixed || same_style(prev, first) || prev.rtl && first.rtl && prev.color == first.color && (prev.size - first.size).abs() < 0.01)
-                && same_plane(prev, first)
-                && aligned
-                && first.size.min(prev.size) >= first.size.max(prev.size) * 0.4
-                && gap > first.size.min(prev.size) * 0.8
-                && gap < first.size.max(prev.size) * 2.5
-        });
+        let joins = !blocks.is_empty() && joins.get(row_index).copied().unwrap_or(false);
         if !joins {
             blocks.push(TextBlock {
                 text: String::new(),

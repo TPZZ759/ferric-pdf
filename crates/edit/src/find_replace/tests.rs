@@ -384,9 +384,10 @@ fn a_row_that_ends_in_a_space_does_not_break_a_phrase_across_the_line() {
 
 #[test]
 fn a_phrase_across_a_break_in_joined_paragraphs_does_not_reflow_the_others() {
-    // Two paragraphs the grouping joins into one block (rows 14 pt apart, then a 26 pt gap): laying
-    // the block out again would run them together, so the match is edited line by line.
-    let two = "BT /F1 12 Tf 72 700 Td (The quick brown) Tj 0 -14 Td (fox jumps over) Tj 0 -26 Td (A second paragraph) Tj 0 -14 Td (with its own lines.) Tj ET";
+    // Two paragraphs the grouping joins into one block (rows 14 pt apart, then a 17.8 pt gap, too
+    // close to the pitch to tell them apart): laying the block out again would run them together,
+    // so the match is edited line by line.
+    let two = "BT /F1 12 Tf 72 700 Td (The quick brown) Tj 0 -14 Td (fox jumps over) Tj 0 -17.8 Td (A second paragraph) Tj 0 -14 Td (with its own lines.) Tj ET";
     let mut doc = doc_of(&[two], &[], "", "");
     assert_eq!(crate::text_blocks(&doc, 0).unwrap().len(), 1, "joined into one block");
     let before = crate::text_lines(&doc, 0).unwrap();

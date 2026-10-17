@@ -23,10 +23,13 @@ use crate::geometry::{self, Frame};
 
 #[cfg(test)]
 mod fidelity_tests;
+#[cfg(test)]
+mod grouping_tests;
 mod patch;
 #[path = "text_regions.rs"]
 mod regions;
 mod spacing;
+mod structure;
 #[cfg(test)]
 mod writing_tests;
 use regions::{group_blocks, rewrite_styled_block};
@@ -612,6 +615,8 @@ struct Carry {
     ts: Ts,
     stack: Vec<Ts>,
     marked: Vec<Option<usize>>,
+    /// Marked-content id → its block-level structure element ([`structure::mcid_blocks`]).
+    blocks: Rc<HashMap<i64, u32>>,
 }
 
 impl Carry {
@@ -631,7 +636,7 @@ impl Carry {
             rise: 0.0,
             render_mode: 0,
         };
-        Carry { ts, stack: Vec::new(), marked: Vec::new() }
+        Carry { ts, stack: Vec::new(), marked: Vec::new(), blocks: Rc::default() }
     }
 }
 
@@ -662,7 +667,24 @@ fn interpret(
                     // Marked text paragraphs/headings are authoritative boundaries. Ignore
                     // artifacts and inner spans, which inherit their enclosing region.
                     let region = matches!(op.name(0), Some(b"P" | b"H" | b"H1" | b"H2" | b"H3" | b"H4" | b"H5" | b"H6" | b"LI" | b"TD" | b"TH"));
-                    marked.push(if region { Some(i) } else { marked.last().copied().flatten() });
+                    // Tagged content names its block in the structure tree (Chrome tags every
+                    // block `/NonStruct`): that element is the region, whatever the tag.
+                    let block = op
+                        .operands
+                        .get(1)
+                        .and_then(Object::as_dict)
+                        .and_then(|d| d.get(b"MCID"))
+                        .and_then(Object::as_int)
+                        .and_then(|mcid| carry.blocks.get(&mcid))
+                        .and_then(|b| usize::try_from(*b).ok())
+                        .map(|b| usize::MAX - b);
+                    marked.push(if block.is_some() {
+                        block
+                    } else if region {
+                        Some(i)
+                    } else {
+                        marked.last().copied().flatten()
+                    });
                     let logical = op.operands.get(1).and_then(Object::as_dict).and_then(|d| d.get(b"ActualText")).and_then(|s| match s {
                         Object::String(s) if s.bytes.len() <= 4_000_000 => Some(s.to_text()),
                         _ => None,
@@ -925,6 +947,7 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
     let mut cache = HashMap::new();
     let mut lines: Vec<TextLine> = Vec::new();
     let mut carry = Carry::new();
+    carry.blocks = Rc::new(structure::mcid_blocks(doc, &p.dict));
     // The streams are one stream in pieces (§7.8.2), split between any two tokens: parse them
     // joined, so an operator whose operands end one piece still has them.
     let pieces = Pieces::join(&content_streams(doc, &p.dict).into_iter().map(|(_, d)| d).collect::<Vec<_>>());
@@ -1382,7 +1405,7 @@ fn reading_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditError
         let Some(form) = form_call(w.doc, resources, name, ts.ctm, &w.path, &mut w.visits) else { return };
         let ops = parse(&form.data).ops;
         // The form starts with the graphics state at its `Do`, its own matrix applied.
-        let mut carry = Carry { ts: Ts { ctm: form.ctm, ..ts }, stack: Vec::new(), marked: Vec::new() };
+        let mut carry = Carry { ts: Ts { ctm: form.ctm, ..ts }, stack: Vec::new(), marked: Vec::new(), blocks: Rc::default() };
         let stream = w.next_stream;
         w.next_stream = w.next_stream.saturating_add(1);
         if let Some(r) = form.obj {

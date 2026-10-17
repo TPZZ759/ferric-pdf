@@ -3314,9 +3314,9 @@ fn host_dirty_hears_when_unsaved_work_appears_and_goes() {
 #[test]
 fn one_editor_contains_mixed_styles_and_visual_rows() {
     let bytes = source_font_fixture_with_text(
-        "BT 0 0.2 0.5 rg /F1 1 Tf 18 0 0 18 20 240 Tm (Heading) Tj ET \
+        "BT 0 0.2 0.5 rg /F1 1 Tf 12 0 0 12 20 235 Tm (Heading) Tj /F2 1 Tf 0 g ( and its words) Tj ET \
          BT 0 g /F2 12 Tf 20 215 Td (Plain ) Tj /F1 12 Tf 0 0.2 0.5 rg (bold) Tj /F2 12 Tf 0 g ( words) Tj ET \
-         BT /F2 10 Tf 20 195 Td (Last row) Tj ET",
+         BT /F2 12 Tf 20 195 Td (Last row) Tj ET",
     );
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
@@ -3335,20 +3335,21 @@ fn one_editor_contains_mixed_styles_and_visual_rows() {
     h.run_steps(1);
     h.drop_at(point);
     h.run_steps(6);
-    assert_eq!(h.state().views[0].line_editor.as_ref().unwrap().text, "Heading\nPlain bold words\nLast row");
+    assert_eq!(h.state().views[0].line_editor.as_ref().unwrap().text, "Heading and its words\nPlain bold words\nLast row");
     let galley = h
         .output()
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
-            egui::Shape::Text(t) if t.galley.text().starts_with("Heading\n") => Some(&t.galley),
+            egui::Shape::Text(t) if t.galley.text().starts_with("Heading and its words\n") => Some(&t.galley),
             _ => None,
         })
         .expect("one galley contains the whole region");
     assert_eq!(galley.rows.len(), 3);
     assert!(galley.job.sections.iter().any(|s| s.format.color == egui::Color32::BLACK));
     assert!(galley.job.sections.iter().any(|s| s.format.color == egui::Color32::from_rgb(0, 51, 128)));
-    assert!(galley.job.sections.iter().any(|s| s.format.font_id.size > galley.job.sections.last().unwrap().format.font_id.size));
+    // Rows of one main size: a heading in another size is a paragraph of its own.
+    assert!(galley.job.sections.len() >= 3);
     let original_text = h.state().views[0].line_editor.as_ref().unwrap().text.clone();
     h.state_mut().views[0].line_editor.as_mut().unwrap().text.push_str("\nAdditional row\nAnother row");
     h.run_steps(3);
@@ -3492,7 +3493,7 @@ fn inline_editor_preserves_source_font_and_previews_live_bounds() {
     use pdfcraft_cos::{Dict, Document, Object, Stream, write_incremental};
     use skrifa::MetadataProvider as _;
     let mut cos = Document::open(std::sync::Arc::new(source_font_fixture_with_text(
-        "BT /F1 18 Tf 20 220 Td (Stable source text) Tj ET BT /F1 12 Tf 20 194 Td (The second row stays here) Tj ET",
+        "BT /F1 18 Tf 20 220 Td (Stable source text) Tj ET BT /F1 18 Tf 20 194 Td (Second row) Tj ET",
     )))
     .unwrap();
     let bytes = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
