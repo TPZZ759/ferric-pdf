@@ -2460,8 +2460,12 @@ fn editing_a_double_drawn_line_replaces_every_copy() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(4);
     let s = h.state();
-    assert_eq!(s.session.get(s.views[0].id).unwrap().text_lines(0).len(), 1, "one line");
-    assert_eq!(texts_of(s, 0), ["Replaced"], "no copy of the old text shows under it");
+    // The copies group apart and an edit changes both alike (so the bold look stays); what must
+    // not happen is a copy keeping the old text under the new.
+    let lines: Vec<String> = s.session.get(s.views[0].id).unwrap().text_lines(0).into_iter().map(|l| l.text).collect();
+    assert_eq!(lines, ["Replaced"; 2], "both copies read the new text");
+    let shown = texts_of(s, 0);
+    assert!(shown.iter().all(|t| t.contains("Replaced") && !t.contains("Page 1")), "no copy of the old text shows under it: {shown:?}");
 }
 
 #[test]

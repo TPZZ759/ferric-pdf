@@ -724,6 +724,72 @@ fn descriptor_text_page() -> Document {
     Document::open(Arc::new(out)).unwrap()
 }
 
+/// How the bundled craft-fonts faces are drawn into an edited page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Route {
+    /// Type 3 outlines (`PCJp`, `PCJp1`, ...): the last resort, and what Acrobat-less readers always show.
+    Type3,
+    /// An embedded TrueType subset (`PCEdGlyphs`, ...): what an edit does wherever one can be built.
+    Embedded,
+}
+
+/// Both routes, for the tests of properties that must hold for either.
+const ROUTES: [Route; 2] = [Route::Type3, Route::Embedded];
+
+/// Makes the bundled craft-fonts faces draw the text by `route`, machine-independent: neither an
+/// installed face nor a look-alike (which `text::replace_line` tries first when it finds one) draws it.
+/// The route is kept until the guard drops.
+fn bundled_faces(route: Route) -> Option<impl Drop> {
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    (route == Route::Type3).then(crate::fallback::force_type3_on_this_thread)
+}
+
+/// The page's generated fallback fonts by `route`, by resource name.
+fn route_fonts(doc: &Document, route: Route) -> Vec<(Vec<u8>, Dict)> {
+    let prefix: &[u8] = if route == Route::Type3 { b"PCJp" } else { b"PCEdGlyphs" };
+    let p = pdfcraft_model::pages(doc).swap_remove(0);
+    let res = doc.resolve(p.dict.get(b"Resources").unwrap());
+    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
+    fonts
+        .as_dict()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name.starts_with(prefix))
+        .map(|(name, font)| (name.clone(), doc.resolve(font).as_dict().unwrap().clone()))
+        .collect()
+}
+
+/// What each generated font of `route` draws with, in resource order: a Type 3 font's glyph
+/// procedures, an embedded font's TrueType program.
+fn route_outlines(doc: &Document, route: Route) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (_, font) in route_fonts(doc, route) {
+        if route == Route::Embedded {
+            out.push(pdfcraft_fonts::pdf::embedded_sfnt(doc, &font).expect("an embedded font has its program"));
+            continue;
+        }
+        let procs = doc.resolve(font.get(b"CharProcs").unwrap());
+        for (_, object) in procs.as_dict().unwrap().iter() {
+            match &*doc.resolve(object) {
+                pdfcraft_cos::Object::Stream(s) => out.push(s.decoded().unwrap()),
+                other => panic!("expected a glyph stream, got {other:?}"),
+            }
+        }
+    }
+    out
+}
+
+/// How many glyphs a generated font of `route` holds.
+fn route_glyph_count(doc: &Document, font: &Dict, route: Route) -> usize {
+    match route {
+        Route::Type3 => doc.resolve(font.get(b"CharProcs").unwrap()).as_dict().unwrap().len(),
+        Route::Embedded => {
+            assert_eq!(font.get(b"FirstChar").and_then(|o| o.as_int()), Some(1), "codes start at 1");
+            usize::try_from(font.get(b"LastChar").and_then(|o| o.as_int()).unwrap()).unwrap()
+        }
+    }
+}
+
 /// The Japanese fallback face comes from craft-fonts, an optional build input.
 fn without_craft_fonts(test: &str) -> bool {
     if pdfcraft_fonts::document_japanese_font().is_some() {
@@ -735,8 +801,8 @@ fn without_craft_fonts(test: &str) -> bool {
 
 #[test]
 fn japanese_line_uses_unicode_type3_fallback() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
+    // The Type 3 route of the bundled faces (the embedded one is the next test).
+    let _route = bundled_faces(Route::Type3);
     if without_craft_fonts("japanese_line_uses_unicode_type3_fallback") {
         return;
     }
@@ -751,6 +817,33 @@ fn japanese_line_uses_unicode_type3_fallback() {
     assert_eq!(text::text_lines(&reopened, 0).unwrap()[0].text, replacement);
 }
 
+/// The same edit, drawn by an embedded TrueType subset of the bundled face: real glyphs of a real
+/// font, no Type 3, and it reads back as typed.
+#[test]
+fn japanese_line_uses_an_embedded_subset_of_the_bundled_face() {
+    let _route = bundled_faces(Route::Embedded);
+    if without_craft_fonts("japanese_line_uses_an_embedded_subset_of_the_bundled_face") {
+        return;
+    }
+    for paragraph in [false, true] {
+        let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+        let replacement = "25362738こんにちは、お元気ですか？ 2.3444";
+        let result = if paragraph { text::replace_block(&mut doc, 0, 0, replacement) } else { text::replace_line(&mut doc, 0, 0, replacement) };
+        assert_eq!(result.unwrap().substituted.as_deref(), Some("BIZ UDPGothic (bundled)"));
+        let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+        assert!(content.contains("/PCEdGlyphs") && !content.contains("/PCJp"), "{content}");
+        let reopened = reopen(&doc);
+        assert_eq!(text::text_lines(&reopened, 0).unwrap()[0].text, replacement);
+        assert_eq!(text::text_blocks(&reopened, 0).unwrap()[0].text, replacement);
+        assert!(route_fonts(&reopened, Route::Type3).is_empty(), "no Type 3 font");
+        let fonts = route_fonts(&reopened, Route::Embedded);
+        assert_eq!(fonts.len(), 1, "one font holds the whole line");
+        let font = &fonts[0].1;
+        assert_eq!(font.name(b"Subtype"), Some(&b"TrueType"[..]));
+        assert_eq!(pdfcraft_fonts::subset::audit(&reopened, font), Vec::<String>::new(), "the PDF/A checks");
+    }
+}
+
 fn styled_text_page(base: &str) -> Document {
     let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Original) Tj ET");
     let r = pdfcraft_cos::ObjRef::new(5, 0);
@@ -760,109 +853,101 @@ fn styled_text_page(base: &str) -> Document {
     doc
 }
 
-fn fallback_paths(doc: &Document) -> Vec<Vec<u8>> {
-    let p = pdfcraft_model::pages(doc).swap_remove(0);
-    let res = doc.resolve(p.dict.get(b"Resources").unwrap());
-    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
-    let font = doc.resolve(fonts.as_dict().unwrap().get(b"PCJp").unwrap());
-    let procs = doc.resolve(font.as_dict().unwrap().get(b"CharProcs").unwrap());
-    procs
-        .as_dict()
-        .unwrap()
-        .iter()
-        .map(|(_, object)| match &*doc.resolve(object) {
-            pdfcraft_cos::Object::Stream(s) => s.decoded().unwrap(),
-            other => panic!("expected a glyph stream, got {other:?}"),
-        })
-        .collect()
-}
-
 #[test]
 fn japanese_line_fallback_uses_real_source_family_and_weight() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
-    if without_craft_fonts("japanese_line_fallback_uses_real_source_family_and_weight") {
-        return;
-    }
-    let mut sans = styled_text_page("Helvetica");
-    let mut bold = descriptor_text_page();
-    let mut serif = styled_text_page("ABCDEF+ShipporiMincho-Regular");
-    let replacement = "見本商会　御中";
-    text::replace_line(&mut sans, 0, 0, replacement).unwrap();
-    text::replace_line(&mut bold, 0, 0, replacement).unwrap();
-    text::replace_line(&mut serif, 0, 0, replacement).unwrap();
-    assert_ne!(fallback_paths(&sans), fallback_paths(&serif), "sans source must not use Mincho outlines");
-    if pdfcraft_fonts::CRAFT_FONTS.iter().any(|f| f.family == "BIZ UDPGothic" && f.style == "Bold") {
-        assert_ne!(fallback_paths(&sans), fallback_paths(&bold), "bold must change the actual glyph paths");
-    }
-    for doc in [&sans, &bold, &serif] {
-        assert_eq!(text::text_lines(&reopen(doc), 0).unwrap()[0].text, replacement);
+    for route in ROUTES {
+        let _route = bundled_faces(route);
+        if without_craft_fonts("japanese_line_fallback_uses_real_source_family_and_weight") {
+            return;
+        }
+        let mut sans = styled_text_page("Helvetica");
+        let mut bold = descriptor_text_page();
+        let mut serif = styled_text_page("ABCDEF+ShipporiMincho-Regular");
+        let replacement = "見本商会　御中";
+        text::replace_line(&mut sans, 0, 0, replacement).unwrap();
+        text::replace_line(&mut bold, 0, 0, replacement).unwrap();
+        text::replace_line(&mut serif, 0, 0, replacement).unwrap();
+        assert!(!route_outlines(&sans, route).is_empty(), "{route:?}: the {route:?} route drew it");
+        assert_ne!(route_outlines(&sans, route), route_outlines(&serif, route), "{route:?}: sans source must not use Mincho outlines");
+        if pdfcraft_fonts::CRAFT_FONTS.iter().any(|f| f.family == "BIZ UDPGothic" && f.style == "Bold") {
+            assert_ne!(route_outlines(&sans, route), route_outlines(&bold, route), "{route:?}: bold must change the actual glyph paths");
+        }
+        for doc in [&sans, &bold, &serif] {
+            assert_eq!(text::text_lines(&reopen(doc), 0).unwrap()[0].text, replacement, "{route:?}");
+        }
     }
 }
 
 #[test]
 fn japanese_paragraph_fallback_honors_requested_family_and_weight() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
-    if without_craft_fonts("japanese_paragraph_fallback_honors_requested_family_and_weight") {
-        return;
-    }
-    let replacement = "見本商会　御中";
-    let mut regular = styled_text_page("Helvetica");
-    let mut bold = styled_text_page("Helvetica");
-    let mut serif = styled_text_page("Helvetica");
-    text::replace_block(&mut regular, 0, 0, replacement).unwrap();
-    text::rewrite_block(
-        &mut bold,
-        0,
-        0,
-        Some(replacement),
-        &text::BlockStyle { family: Some((added::Family::Helvetica, true, false)), ..Default::default() },
-    )
-    .unwrap();
-    text::rewrite_block(
-        &mut serif,
-        0,
-        0,
-        Some(replacement),
-        &text::BlockStyle { family: Some((added::Family::Times, false, false)), ..Default::default() },
-    )
-    .unwrap();
-    assert_ne!(fallback_paths(&regular), fallback_paths(&serif), "requested serif must change actual outlines");
-    if pdfcraft_fonts::CRAFT_FONTS.iter().any(|f| f.family == "BIZ UDPGothic" && f.style == "Bold") {
-        assert_ne!(fallback_paths(&regular), fallback_paths(&bold), "requested bold must change actual outlines");
-        let mut source_bold = styled_text_page("Helvetica-Bold");
-        text::replace_block(&mut source_bold, 0, 0, replacement).unwrap();
-        assert_eq!(fallback_paths(&bold), fallback_paths(&source_bold));
-    }
-    for doc in [&regular, &bold, &serif] {
-        assert_eq!(text::text_blocks(&reopen(doc), 0).unwrap()[0].text, replacement);
+    for route in ROUTES {
+        let _route = bundled_faces(route);
+        if without_craft_fonts("japanese_paragraph_fallback_honors_requested_family_and_weight") {
+            return;
+        }
+        let replacement = "見本商会　御中";
+        let mut regular = styled_text_page("Helvetica");
+        let mut bold = styled_text_page("Helvetica");
+        let mut serif = styled_text_page("Helvetica");
+        text::replace_block(&mut regular, 0, 0, replacement).unwrap();
+        text::rewrite_block(
+            &mut bold,
+            0,
+            0,
+            Some(replacement),
+            &text::BlockStyle { family: Some((added::Family::Helvetica, true, false)), ..Default::default() },
+        )
+        .unwrap();
+        text::rewrite_block(
+            &mut serif,
+            0,
+            0,
+            Some(replacement),
+            &text::BlockStyle { family: Some((added::Family::Times, false, false)), ..Default::default() },
+        )
+        .unwrap();
+        assert!(!route_outlines(&regular, route).is_empty(), "{route:?}: the {route:?} route drew it");
+        assert_ne!(route_outlines(&regular, route), route_outlines(&serif, route), "{route:?}: requested serif must change actual outlines");
+        if pdfcraft_fonts::CRAFT_FONTS.iter().any(|f| f.family == "BIZ UDPGothic" && f.style == "Bold") {
+            assert_ne!(route_outlines(&regular, route), route_outlines(&bold, route), "{route:?}: requested bold must change actual outlines");
+            let mut source_bold = styled_text_page("Helvetica-Bold");
+            text::replace_block(&mut source_bold, 0, 0, replacement).unwrap();
+            assert_eq!(route_outlines(&bold, route), route_outlines(&source_bold, route), "{route:?}");
+        }
+        for doc in [&regular, &bold, &serif] {
+            assert_eq!(text::text_blocks(&reopen(doc), 0).unwrap()[0].text, replacement, "{route:?}");
+        }
     }
 }
 
 #[test]
 fn japanese_fallback_reports_the_face_after_save_and_reopen() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
-    if without_craft_fonts("japanese_fallback_reports_the_face_after_save_and_reopen") {
-        return;
-    }
-    // F2 is (a subset of) Arial: a regular sans face, so the fallback is the regular Gothic.
-    let face = pdfcraft_fonts::document_japanese_font_for_style(false, false).unwrap();
-    let expected = format!("{}-{}", face.family, face.style).replace(' ', "");
-    for paragraph in [false, true] {
-        let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-        let replacement = "見本商会　御中";
-        if paragraph {
-            text::replace_block(&mut doc, 0, 0, replacement).unwrap();
-        } else {
-            text::replace_line(&mut doc, 0, 0, replacement).unwrap();
+    for route in ROUTES {
+        let _route = bundled_faces(route);
+        if without_craft_fonts("japanese_fallback_reports_the_face_after_save_and_reopen") {
+            return;
         }
-        for d in [&doc, &reopen(&doc)] {
-            let lines = text::text_lines(d, 0).unwrap();
-            assert_eq!(lines[0].text, replacement);
-            assert_eq!(lines[0].base_font, expected, "report the real fallback face, not an empty BaseFont");
-            assert_eq!(text::text_blocks(d, 0).unwrap()[0].base_font, expected);
+        // F2 is (a subset of) Arial: a regular sans face, so the fallback is the regular Gothic.
+        let face = pdfcraft_fonts::document_japanese_font_for_style(false, false).unwrap();
+        let expected = format!("{}-{}", face.family, face.style).replace(' ', "");
+        for paragraph in [false, true] {
+            let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+            let replacement = "見本商会　御中";
+            if paragraph {
+                text::replace_block(&mut doc, 0, 0, replacement).unwrap();
+            } else {
+                text::replace_line(&mut doc, 0, 0, replacement).unwrap();
+            }
+            for d in [&doc, &reopen(&doc)] {
+                let lines = text::text_lines(d, 0).unwrap();
+                assert_eq!(lines[0].text, replacement, "{route:?}");
+                let blocks = text::text_blocks(d, 0).unwrap();
+                for base in [&lines[0].base_font, &blocks[0].base_font] {
+                    // An embedded font carries a subset tag (`ABCDEF+`) in front of the face's name.
+                    let name = if route == Route::Embedded { base.rsplit('+').next().unwrap_or(base) } else { base.as_str() };
+                    assert_eq!(name, expected, "{route:?}: report the real fallback face, not an empty BaseFont ({base:?})");
+                }
+            }
         }
     }
 }
@@ -913,152 +998,144 @@ fn covered_japanese_chars(n: usize) -> String {
         .collect()
 }
 
-/// The page's Type 3 fallback fonts (`PCJp`, `PCJp1`, ...) by resource name.
-fn fallback_fonts(doc: &Document) -> Vec<(Vec<u8>, Dict)> {
-    let p = pdfcraft_model::pages(doc).swap_remove(0);
-    let res = doc.resolve(p.dict.get(b"Resources").unwrap());
-    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
-    fonts
-        .as_dict()
-        .unwrap()
-        .iter()
-        .filter(|(name, _)| name.starts_with(b"PCJp"))
-        .map(|(name, font)| (name.clone(), doc.resolve(font).as_dict().unwrap().clone()))
-        .collect()
-}
-
-/// More unique fallback glyphs than one Type 3 font holds (240) are split across several generated
+/// More unique fallback glyphs than one generated font is given (240) are split across several
 /// fonts, each within that limit, and the text still reads back as one line.
 #[test]
 fn japanese_replacement_over_240_unique_glyphs_is_split_across_fallback_fonts() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
-    // The craft-fonts Type 3 faces, not an installed face or a look-alike (machine-independent).
-    pdfcraft_fonts::faces::override_on_this_thread(None);
-    let replacement = covered_japanese_chars(300);
-    let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    if without_craft_fonts("japanese_replacement_over_240_unique_glyphs_is_split_across_fallback_fonts") {
-        // Without craft-fonts the long text gets the clear error, not the old limit message.
-        let err = text::replace_line(&mut doc, 0, 0, &replacement).unwrap_err().to_string();
-        assert!(err.contains("CRAFT_FONTS_DIR"), "{err}");
-        return;
+    for route in ROUTES {
+        let _route = bundled_faces(route);
+        let per_font = 240;
+        let replacement = covered_japanese_chars(300);
+        let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+        if without_craft_fonts("japanese_replacement_over_240_unique_glyphs_is_split_across_fallback_fonts") {
+            // Without craft-fonts the long text gets the clear error, not the old limit message.
+            let err = text::replace_line(&mut doc, 0, 0, &replacement).unwrap_err().to_string();
+            assert!(err.contains("CRAFT_FONTS_DIR"), "{err}");
+            return;
+        }
+        text::replace_line(&mut doc, 0, 0, &replacement).unwrap();
+        let reopened = reopen(&doc);
+        let lines = text::text_lines(&reopened, 0).unwrap();
+        assert_eq!(lines.len(), 1, "{route:?}: one line: {:?}", lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert_eq!(lines[0].text, replacement, "{route:?}");
+        let fonts = route_fonts(&reopened, route);
+        assert_eq!(fonts.len(), 2, "{route:?}: 300 glyphs take a {per_font}-glyph font and a {}-glyph font", 300 - per_font);
+        let mut glyphs = 0;
+        for (name, font) in &fonts {
+            let count = route_glyph_count(&reopened, font, route);
+            let last = font.get(b"LastChar").and_then(|o| o.as_int()).unwrap_or(i64::MAX);
+            assert!(count <= per_font && last <= per_font as i64, "{route:?} {name:?}: {count} glyphs, LastChar {last}");
+            glyphs += count;
+        }
+        assert_eq!(glyphs, 300, "{route:?}");
     }
-    text::replace_line(&mut doc, 0, 0, &replacement).unwrap();
-    let reopened = reopen(&doc);
-    let lines = text::text_lines(&reopened, 0).unwrap();
-    assert_eq!(lines.len(), 1, "one line: {:?}", lines.iter().map(|l| &l.text).collect::<Vec<_>>());
-    assert_eq!(lines[0].text, replacement);
-    let fonts = fallback_fonts(&reopened);
-    assert_eq!(fonts.len(), 2, "300 glyphs take a 240-glyph font and a 60-glyph font");
-    let mut glyphs = 0;
-    for (name, font) in &fonts {
-        let procs = reopened.resolve(font.get(b"CharProcs").unwrap());
-        let count = procs.as_dict().unwrap().len();
-        let last = font.get(b"LastChar").and_then(|o| o.as_int()).unwrap_or(i64::MAX);
-        assert!(count <= 240 && last <= 240, "{name:?}: {count} glyphs, LastChar {last}");
-        glyphs += count;
-    }
-    assert_eq!(glyphs, 300);
 }
 
 /// A replacement whose last glyph no face draws (in a later font) changes nothing: neither the
 /// document nor a snapshot taken before the edit, which is what undo restores.
 #[test]
 fn japanese_replacement_missing_a_glyph_after_240_changes_nothing() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
-    if without_craft_fonts("japanese_replacement_missing_a_glyph_after_240_changes_nothing") {
-        return;
+    for route in ROUTES {
+        let _route = bundled_faces(route);
+        if without_craft_fonts("japanese_replacement_missing_a_glyph_after_240_changes_nothing") {
+            return;
+        }
+        // The first CJK character that no face draws: the 242nd unique character, in a second font
+        // at the usual limit and in the third at 100 a font.
+        let faces = pdfcraft_fonts::document_japanese_fonts_for_style(false, false);
+        let missing = (0x4E00u32..0x9FFF)
+            .filter_map(char::from_u32)
+            .find(|ch| faces.iter().all(|face| pdfcraft_fonts::japanese_glyph_from(face, *ch).is_err()))
+            .expect("some CJK character is outside every face");
+        let replacement = format!("{}{missing}", covered_japanese_chars(241));
+        for limit in [240, 100] {
+            let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+            let saved = write_incremental(&doc, &SaveOptions::default()).unwrap();
+            let snapshot = doc.clone();
+            let err = text::replace_line_with_limit(&mut doc, 0, 0, &replacement, limit).unwrap_err().to_string();
+            assert!(err.contains(&format!("U+{:04X}", missing as u32)), "{route:?} at {limit}: {err}");
+            assert_eq!(write_incremental(&doc, &SaveOptions::default()).unwrap(), saved, "{route:?} at {limit}: the document changed");
+            assert_eq!(write_incremental(&snapshot, &SaveOptions::default()).unwrap(), saved, "{route:?} at {limit}");
+        }
     }
-    // The first CJK character that no face draws: the 242nd unique character, in a second font.
-    let faces = pdfcraft_fonts::document_japanese_fonts_for_style(false, false);
-    let missing = (0x4E00u32..0x9FFF)
-        .filter_map(char::from_u32)
-        .find(|ch| faces.iter().all(|face| pdfcraft_fonts::japanese_glyph_from(face, *ch).is_err()))
-        .expect("some CJK character is outside every face");
-    let replacement = format!("{}{missing}", covered_japanese_chars(241));
-    let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    let saved = write_incremental(&doc, &SaveOptions::default()).unwrap();
-    let snapshot = doc.clone();
-    let err = text::replace_line(&mut doc, 0, 0, &replacement).unwrap_err().to_string();
-    assert!(err.contains(&format!("U+{:04X}", missing as u32)), "{err}");
-    assert_eq!(write_incremental(&doc, &SaveOptions::default()).unwrap(), saved);
-    assert_eq!(write_incremental(&snapshot, &SaveOptions::default()).unwrap(), saved);
 }
 
 /// Runs that change font move nothing: with two glyphs per font the text reads back the same, in the
 /// same box as with one font, and the font is switched only where the text moves to another font.
 #[test]
 fn japanese_fallback_split_across_fonts_keeps_order_and_positions() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
-    if without_craft_fonts("japanese_fallback_split_across_fonts_keeps_order_and_positions") {
-        return;
+    for route in ROUTES {
+        let _route = bundled_faces(route);
+        if without_craft_fonts("japanese_fallback_split_across_fonts_keeps_order_and_positions") {
+            return;
+        }
+        // 見 and 商 are in the first font, 御 in the second: runs [見商], [御], [見], three switches.
+        let replacement = "見商御見";
+        let mut whole = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+        let mut split = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+        text::replace_line_with_limit(&mut whole, 0, 0, replacement, 240).unwrap();
+        text::replace_line_with_limit(&mut split, 0, 0, replacement, 2).unwrap();
+        let (whole, split) = (reopen(&whole), reopen(&split));
+        assert_eq!(route_fonts(&whole, route).len(), 1, "{route:?}");
+        assert_eq!(route_fonts(&split, route).len(), 2, "{route:?}");
+        let (one, many) = (text::text_lines(&whole, 0).unwrap(), text::text_lines(&split, 0).unwrap());
+        assert_eq!(many.len(), 1, "{route:?}: one line: {:?}", many.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert_eq!(many[0].text, replacement, "{route:?}");
+        for (a, b) in one[0].rect.iter().zip(many[0].rect.iter()) {
+            assert!((a - b).abs() < 1e-6, "{route:?}: box {:?} vs {:?}", one[0].rect, many[0].rect);
+        }
+        // One `Tf` per run plus the page's own switch to F2 and the switch back after the text.
+        let content = String::from_utf8_lossy(&page_content_bytes(&split, 0)).into_owned();
+        assert_eq!(content.matches(" Tf").count(), 5, "{route:?}: {content}");
+        let content = String::from_utf8_lossy(&page_content_bytes(&whole, 0)).into_owned();
+        assert_eq!(content.matches(" Tf").count(), 3, "{route:?}: {content}");
     }
-    // 見 and 商 are in the first font, 御 in the second: runs [見商], [御], [見], three switches.
-    let replacement = "見商御見";
-    let mut whole = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    let mut split = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    text::replace_line_with_limit(&mut whole, 0, 0, replacement, 240).unwrap();
-    text::replace_line_with_limit(&mut split, 0, 0, replacement, 2).unwrap();
-    let (whole, split) = (reopen(&whole), reopen(&split));
-    assert_eq!(fallback_fonts(&whole).len(), 1);
-    assert_eq!(fallback_fonts(&split).len(), 2);
-    let (one, many) = (text::text_lines(&whole, 0).unwrap(), text::text_lines(&split, 0).unwrap());
-    assert_eq!(many.len(), 1, "one line: {:?}", many.iter().map(|l| &l.text).collect::<Vec<_>>());
-    assert_eq!(many[0].text, replacement);
-    for (a, b) in one[0].rect.iter().zip(many[0].rect.iter()) {
-        assert!((a - b).abs() < 1e-6, "box {:?} vs {:?}", one[0].rect, many[0].rect);
-    }
-    // One `Tf` per run plus the page's own switch to F2 and the switch back after the text.
-    let content = String::from_utf8_lossy(&page_content_bytes(&split, 0)).into_owned();
-    assert_eq!(content.matches(" Tf").count(), 5, "{content}");
-    let content = String::from_utf8_lossy(&page_content_bytes(&whole, 0)).into_owned();
-    assert_eq!(content.matches(" Tf").count(), 3, "{content}");
 }
 
 /// Only a change of font gets a `Tf`: alternating characters with one glyph per font switch at every
 /// character, and a run of one font's characters switches nowhere.
 #[test]
 fn japanese_fallback_switches_font_only_between_runs() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
-    if without_craft_fonts("japanese_fallback_switches_font_only_between_runs") {
-        return;
+    for route in ROUTES {
+        let _route = bundled_faces(route);
+        if without_craft_fonts("japanese_fallback_switches_font_only_between_runs") {
+            return;
+        }
+        let alternating = "見商".repeat(500);
+        let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+        text::replace_line_with_limit(&mut doc, 0, 0, &alternating, 1).unwrap();
+        let reopened = reopen(&doc);
+        assert_eq!(text::text_lines(&reopened, 0).unwrap()[0].text, alternating, "{route:?}");
+        let content = String::from_utf8_lossy(&page_content_bytes(&reopened, 0)).into_owned();
+        assert_eq!(content.matches(" Tf").count(), 1000 + 2, "{route:?}: 1000 runs, the F2 switch before and after");
+        let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+        text::replace_line_with_limit(&mut doc, 0, 0, "見見見", 1).unwrap();
+        let content = String::from_utf8_lossy(&page_content_bytes(&reopen(&doc), 0)).into_owned();
+        assert_eq!(content.matches(" Tf").count(), 1 + 1 + 1, "{route:?}: {content}");
     }
-    let alternating = "見商".repeat(500);
-    let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    text::replace_line_with_limit(&mut doc, 0, 0, &alternating, 1).unwrap();
-    let reopened = reopen(&doc);
-    assert_eq!(text::text_lines(&reopened, 0).unwrap()[0].text, alternating);
-    let content = String::from_utf8_lossy(&page_content_bytes(&reopened, 0)).into_owned();
-    assert_eq!(content.matches(" Tf").count(), 1000 + 2, "1000 runs, the F2 switch before and after");
-    let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    text::replace_line_with_limit(&mut doc, 0, 0, "見見見", 1).unwrap();
-    let content = String::from_utf8_lossy(&page_content_bytes(&reopen(&doc), 0)).into_owned();
-    assert_eq!(content.matches(" Tf").count(), 1 + 1 + 1, "{content}");
 }
 
 /// A paragraph set in several fallback fonts reads back as one block with the same text, and it
 /// wraps across lines.
 #[test]
 fn japanese_paragraph_split_across_fonts_reads_back_as_one_block() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
-    if without_craft_fonts("japanese_paragraph_split_across_fonts_reads_back_as_one_block") {
-        return;
+    for route in ROUTES {
+        let _route = bundled_faces(route);
+        if without_craft_fonts("japanese_paragraph_split_across_fonts_reads_back_as_one_block") {
+            return;
+        }
+        // Spaces are glyphs too, so two glyphs per font needs several fonts; the narrow box wraps the text.
+        let replacement = "見 商 御 見 商";
+        let style = text::BlockStyle { width: Some(40.0), ..Default::default() };
+        let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+        text::rewrite_block_with_limit(&mut doc, 0, 0, Some(replacement), &style, 2).unwrap();
+        let reopened = reopen(&doc);
+        assert!(route_fonts(&reopened, route).len() >= 2, "{route:?}");
+        let blocks = text::text_blocks(&reopened, 0).unwrap();
+        assert_eq!(blocks.len(), 1, "{route:?}: one paragraph: {:?}", blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
+        assert_eq!(blocks[0].text, replacement, "{route:?}");
+        assert!(blocks[0].lines.len() > 1, "{route:?}: wrapped to {} line(s)", blocks[0].lines.len());
     }
-    // Spaces are glyphs too, so two glyphs per font needs several fonts; the narrow box wraps the text.
-    let replacement = "見 商 御 見 商";
-    let style = text::BlockStyle { width: Some(40.0), ..Default::default() };
-    let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    text::rewrite_block_with_limit(&mut doc, 0, 0, Some(replacement), &style, 2).unwrap();
-    let reopened = reopen(&doc);
-    assert!(fallback_fonts(&reopened).len() >= 2);
-    let blocks = text::text_blocks(&reopened, 0).unwrap();
-    assert_eq!(blocks.len(), 1, "one paragraph: {:?}", blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
-    assert_eq!(blocks[0].text, replacement);
-    assert!(blocks[0].lines.len() > 1, "wrapped to {} line(s)", blocks[0].lines.len());
 }
 
 /// A paragraph whose move or width is refused (not finite, or drawn in a space it cannot be moved in)
@@ -1092,8 +1169,7 @@ fn japanese_paragraph_refused_before_its_fallback_fonts_are_written() {
 /// has the wrong operand count.
 #[test]
 fn type3_fallback_glyphs_declare_a_well_formed_d1() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
+    let _route = bundled_faces(Route::Type3);
     if without_craft_fonts("type3_fallback_glyphs_declare_a_well_formed_d1") {
         return;
     }
@@ -1102,7 +1178,7 @@ fn type3_fallback_glyphs_declare_a_well_formed_d1() {
     for replacement in ["見本商会 御中", "София 2027"] {
         let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
         text::replace_line(&mut doc, 0, 0, replacement).unwrap();
-        glyphs.extend(fallback_paths(&reopen(&doc)));
+        glyphs.extend(route_outlines(&reopen(&doc), Route::Type3));
     }
     assert!(!glyphs.is_empty());
     for glyph in glyphs {
@@ -1121,39 +1197,85 @@ fn type3_fallback_glyphs_declare_a_well_formed_d1() {
     }
 }
 
+/// The embedded fonts' counterpart of the `d1` check: the program passes the PDF/A checks, every
+/// glyph (the respaced Cyrillic included) lies inside the font's box, and `/Widths` agrees with the
+/// program's advances, so a viewer that trusts either draws the same text.
+#[test]
+fn embedded_fallback_glyphs_are_well_formed() {
+    use skrifa::MetadataProvider as _;
+    use skrifa::raw::TableProvider as _;
+    let _route = bundled_faces(Route::Embedded);
+    if without_craft_fonts("embedded_fallback_glyphs_are_well_formed") {
+        return;
+    }
+    let mut checked = 0;
+    for replacement in ["見本商会 御中", "София 2027"] {
+        let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+        text::replace_line(&mut doc, 0, 0, replacement).unwrap();
+        let doc = reopen(&doc);
+        for (name, font) in route_fonts(&doc, Route::Embedded) {
+            assert_eq!(pdfcraft_fonts::subset::audit(&doc, &font), Vec::<String>::new(), "{name:?}: the PDF/A checks");
+            let program = pdfcraft_fonts::pdf::embedded_sfnt(&doc, &font).expect("the program is embedded");
+            let sfnt = skrifa::FontRef::new(&program).unwrap();
+            let head = sfnt.head().unwrap();
+            let upem = f64::from(head.units_per_em());
+            let metrics = sfnt.glyph_metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+            let widths: Vec<f64> = font.get(b"Widths").unwrap().as_array().unwrap().iter().filter_map(|w| w.as_f64()).collect();
+            assert_eq!(widths.len(), route_glyph_count(&doc, &font, Route::Embedded), "a width per code");
+            for (i, width) in widths.iter().enumerate() {
+                let gid = skrifa::GlyphId::new(i as u32 + 1);
+                let advance = f64::from(metrics.advance_width(gid).unwrap());
+                assert!((advance * 1000.0 / upem - width).abs() <= 1.0, "{name:?} code {}: advance {advance}/{upem} vs /Widths {width}", i + 1);
+                if let Some(b) = metrics.bounds(gid) {
+                    let (x0, y0, x1, y1) = (f64::from(b.x_min), f64::from(b.y_min), f64::from(b.x_max), f64::from(b.y_max));
+                    assert!(
+                        x0 >= f64::from(head.x_min()) - 1.0
+                            && y0 >= f64::from(head.y_min()) - 1.0
+                            && x1 <= f64::from(head.x_max()) + 1.0
+                            && y1 <= f64::from(head.y_max()) + 1.0,
+                        "{name:?} code {}: glyph box {:?} outside the font's",
+                        i + 1,
+                        b
+                    );
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 10, "{checked} glyphs checked");
+}
+
 /// Shippori Mincho, the serif fallback, has no Cyrillic: Bulgarian replacement text in a serif
 /// line takes a fallback face that has every letter instead of failing on the first one.
 #[test]
 fn cyrillic_replacement_in_a_serif_line_uses_a_face_with_the_letters() {
-    // The Type 3 route of the bundled faces (the embedded one has its own tests).
-    let _type3 = crate::fallback::force_type3_on_this_thread();
-    if without_craft_fonts("cyrillic_replacement_in_a_serif_line_uses_a_face_with_the_letters") {
-        return;
-    }
-    let replacement = "София 2027";
-    for paragraph in [false, true] {
-        let mut doc = styled_text_page("ABCDEF+Garamond");
-        if paragraph {
-            text::replace_block(&mut doc, 0, 0, replacement).unwrap();
-        } else {
-            text::replace_line(&mut doc, 0, 0, replacement).unwrap();
+    for route in ROUTES {
+        let _route = bundled_faces(route);
+        if without_craft_fonts("cyrillic_replacement_in_a_serif_line_uses_a_face_with_the_letters") {
+            return;
         }
-        let lines = text::text_lines(&reopen(&doc), 0).unwrap();
-        assert_eq!(lines[0].text, replacement);
-        // Letters are spaced by their shape, not one em each (the faces' full-width Cyrillic).
-        let widths = fallback_widths(&doc);
-        assert!(widths.iter().all(|w| *w > 300.0 && *w < 900.0), "{widths:?}");
-        assert!(widths.windows(2).any(|w| w[0] != w[1]), "proportional: {widths:?}");
+        let replacement = "София 2027";
+        for paragraph in [false, true] {
+            let mut doc = styled_text_page("ABCDEF+Garamond");
+            if paragraph {
+                text::replace_block(&mut doc, 0, 0, replacement).unwrap();
+            } else {
+                text::replace_line(&mut doc, 0, 0, replacement).unwrap();
+            }
+            let lines = text::text_lines(&reopen(&doc), 0).unwrap();
+            assert_eq!(lines[0].text, replacement, "{route:?}");
+            // Letters are spaced by their shape, not one em each (the faces' full-width Cyrillic).
+            let widths = fallback_widths(&doc, route);
+            assert!(widths.iter().all(|w| *w > 300.0 && *w < 900.0), "{route:?}: {widths:?}");
+            assert!(widths.windows(2).any(|w| w[0] != w[1]), "{route:?}: proportional: {widths:?}");
+        }
     }
 }
 
-/// The `/Widths` of the page's Type 3 fallback font, for its Cyrillic letters.
-fn fallback_widths(doc: &Document) -> Vec<f64> {
-    let p = pdfcraft_model::pages(doc).swap_remove(0);
-    let res = doc.resolve(p.dict.get(b"Resources").unwrap());
-    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
-    let font = doc.resolve(fonts.as_dict().unwrap().get(b"PCJp").unwrap());
-    let font = font.as_dict().unwrap();
+/// The `/Widths` of the page's first generated fallback font, for its Cyrillic letters.
+fn fallback_widths(doc: &Document, route: Route) -> Vec<f64> {
+    let fonts = route_fonts(doc, route);
+    let (_, font) = fonts.first().expect("a generated font");
     let widths = doc.resolve(font.get(b"Widths").unwrap()).as_array().unwrap().iter().filter_map(|w| w.as_f64()).collect::<Vec<_>>();
     // "София 2027": the first five codes are the letters.
     widths[..5].to_vec()
@@ -3693,4 +3815,23 @@ fn a_word_in_one_run_of_a_mixed_style_row_patches_only_that_run() {
     let s = streams(&doc, 0).join("\n");
     assert!(s.contains("72 582 Td (Plain ) Tj /F2 10 Tf (ab) Tj /F1 10 Tf ( text ereh.) Tj"), "{s}");
     assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, new);
+}
+
+/// A space other than the plain one typed into a line is not one of the line's word spaces: the words
+/// of the line that stay are patched, but "a space matches any space", so the ideographic space of
+/// "見本　御中" used to be set as a plain gap (a quarter em instead of a full one) and read back as ' '.
+#[test]
+fn an_ideographic_space_typed_into_a_line_is_drawn_and_read_back_as_itself() {
+    let inter = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/Inter-Regular.ttf");
+    for typed in ["ab\u{3000}cd", "ab \u{3000}cd", "ab\u{a0}cd"] {
+        let face = pdfcraft_fonts::faces::Face::from_file(&inter, "Inter", pdfcraft_fonts::faces::Source::Installed).unwrap();
+        pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+        let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+        let edit = text::replace_line(&mut doc, 0, 0, typed);
+        pdfcraft_fonts::faces::override_on_this_thread(None);
+        edit.unwrap();
+        for d in [&doc, &reopen(&doc)] {
+            assert_eq!(text::text_lines(d, 0).unwrap()[0].text, typed);
+        }
+    }
 }
