@@ -51,9 +51,34 @@ fn same_style(a: &TextLine, b: &TextLine) -> bool {
 /// main size, weight or slant (a heading above body text), spacing wider than the paragraph's
 /// own line pitch, a first-line indent and a list marker each start a new paragraph.
 fn row_joins(rows: &[Vec<usize>], lines: &[TextLine], mixed: bool) -> Vec<bool> {
-    let first_of = |k: usize| rows.get(k).and_then(|r| r.first()).and_then(|i| lines.get(*i));
+    // A row stands for its first run, unless that is a drop cap (a letter one and a half times
+    // or more the size of the text after it on the row): then for that text.
+    let first_of = |k: usize| {
+        let row: Vec<&TextLine> = rows.get(k)?.iter().filter_map(|i| lines.get(*i)).collect();
+        let first = *row.first()?;
+        let body = row.iter().skip(1).max_by_key(|l| l.text.chars().count()).copied();
+        Some(match body {
+            Some(b) if first.text.trim().chars().count() == 1 && first.size >= b.size * 1.5 => b,
+            _ => first,
+        })
+    };
     let mut joins = vec![false; rows.len()];
     let mut gaps = vec![f64::NAN; rows.len()];
+    // Whether a row starts with a drop cap set on its baseline (CSS initial letters): the row
+    // sits lower under the one above than the paragraph's pitch.
+    let raised_cap = |k: usize| {
+        let row: Vec<&TextLine> = rows.get(k).map(|r| r.iter().filter_map(|i| lines.get(*i)).collect()).unwrap_or_default();
+        matches!(row.as_slice(), [cap, rest @ ..] if cap.text.trim().chars().count() == 1 && rest.iter().any(|b| cap.size >= b.size * 1.5))
+    };
+    // Floated drop caps (a letter of its own, two or more lines high): rows beside one start
+    // right of it, the rows under it at its left.
+    let caps: Vec<&TextLine> = rows
+        .iter()
+        .filter_map(|r| match r.as_slice() {
+            [one] => lines.get(*one).filter(|l| l.upright() && l.text.trim().chars().count() == 1),
+            _ => None,
+        })
+        .collect();
     // The left edge of the list item the current paragraph is (when it starts with a marker): its
     // rows after the first hang under the item's text.
     let mut item_left = rows.first().filter(|r| starts_item(r, lines)).and_then(|r| row_rect(r, lines)).map(|r| r[0]);
@@ -70,10 +95,22 @@ fn row_joins(rows: &[Vec<usize>], lines: &[TextLine], mixed: bool) -> Vec<bool> 
             geometry::aligned(&prev.origin.frame, &first.origin.frame, tol)
         };
         let hangs = item_left.is_some_and(|left| prev.upright() && first.upright() && rect[0] > left && rect[0] - left < tol * 3.0);
-        let aligned = aligned || hangs;
+        let beside_cap = prev.upright()
+            && first.upright()
+            && caps.iter().any(|c| {
+                c.size >= prev.size * 2.0
+                    && c.rect[1] < pr[3]
+                    && c.rect[3] > pr[1]
+                    && (c.rect[2] - pr[0]).abs() < tol * 2.0
+                    && (c.rect[0] - rect[0]).abs() < tol
+            });
+        let aligned = aligned || hangs || beside_cap;
         // Recognised lines of a scan: each line has its own size (its box), and a scan's
         // line spacing wobbles a little.
-        let join = if prev.scanned || first.scanned {
+        // A vertical line is a paragraph of its own: the editor lays out one column at a time.
+        let join = if prev.vertical || first.vertical {
+            false
+        } else if prev.scanned || first.scanned {
             prev.scanned
                 && first.scanned
                 && prev.stream == first.stream
@@ -82,17 +119,17 @@ fn row_joins(rows: &[Vec<usize>], lines: &[TextLine], mixed: bool) -> Vec<bool> 
                 && gap > first.size * 0.7
                 && gap < first.size * 2.2
         } else {
-            // Right-to-left lines an edit wrote may start in a fallback font; a vertical line is
-            // a paragraph of its own.
-            !prev.vertical
-                && !first.vertical
-                && (mixed || same_style(prev, first) || prev.rtl && first.rtl && prev.color == first.color && (prev.size - first.size).abs() < 0.01)
+            // Right-to-left lines an edit wrote may start in a fallback font.
+            (mixed || same_style(prev, first) || prev.rtl && first.rtl && prev.color == first.color && (prev.size - first.size).abs() < 0.01)
                 && same_plane(prev, first)
                 && aligned
                 && first.size.min(prev.size) >= first.size.max(prev.size) * 0.4
                 && gap > first.size.min(prev.size) * 0.8
                 && gap < first.size.max(prev.size) * 2.5
-                && (!mixed || same_main_style(prev_row, row, lines))
+                // Rows the structure tree puts in one block are one paragraph whatever their
+                // styles (a bold word on a row of its own); untagged rows split where the main
+                // style changes (a heading above body text).
+                && (!mixed || in_one_tagged_block(prev, first) || same_main_style(prev_row, row, lines))
                 && !starts_item(row, lines)
                 && !indented(pr, rect, prev, first)
         };
@@ -112,7 +149,8 @@ fn row_joins(rows: &[Vec<usize>], lines: &[TextLine], mixed: bool) -> Vec<bool> 
     let mut split = vec![false; rows.len()];
     for k in 1..rows.len() {
         let (Some(&g), Some(line)) = (gaps.get(k), first_of(k)) else { continue };
-        if line.scanned || !g.is_finite() {
+        // Under a row set with a raised drop cap the gap is the cap's, not the paragraph's.
+        if line.scanned || !g.is_finite() || raised_cap(k - 1) {
             continue;
         }
         let before = gaps.get(k - 1).copied().unwrap_or(f64::NAN);
@@ -129,10 +167,22 @@ fn row_joins(rows: &[Vec<usize>], lines: &[TextLine], mixed: bool) -> Vec<bool> 
     joins
 }
 
+/// Whether two runs belong to one block element of the structure tree (their marked content's
+/// MCIDs lead to it): not just one marked-content sequence, which some producers wrap around a
+/// whole page.
+fn in_one_tagged_block(a: &TextLine, b: &TextLine) -> bool {
+    a.scope.is_some_and(|s| s > usize::MAX / 2) && a.scope == b.scope
+}
+
 /// A row's main style: the size, weight and slant most of its characters are set in.
 fn main_style(row: &[usize], lines: &[TextLine]) -> Option<(f64, bool, bool)> {
     let mut counts: Vec<((f64, bool, bool), usize)> = Vec::new();
-    for line in row.iter().filter_map(|i| lines.get(*i)) {
+    let row: Vec<&TextLine> = row.iter().filter_map(|i| lines.get(*i)).collect();
+    // A run-in heading ("Categories and Subject Descriptors" in bold, then the paragraph's text on
+    // its row) is not the row's style: the runs after it are.
+    let run_in = row.iter().take_while(|l| l.bold).count();
+    let skip = if run_in > 0 && row.iter().skip(run_in).any(|l| !l.bold && l.text.chars().any(|c| !c.is_whitespace())) { run_in } else { 0 };
+    for line in row.into_iter().skip(skip) {
         let n = line.text.chars().filter(|c| !c.is_whitespace()).count();
         let key = (line.size, line.bold, line.italic);
         match counts.iter_mut().find(|(k, _)| (k.0 - key.0).abs() < 0.01 && k.1 == key.1 && k.2 == key.2) {
@@ -165,6 +215,15 @@ fn starts_item(row: &[usize], lines: &[TextLine]) -> bool {
     {
         return true;
     }
+    // "[12] Huber, P. J. (1964)." starts a reference whose next rows hang under its text.
+    if let Some(inner) = text.strip_prefix('[')
+        && let Some((number, rest)) = inner.split_once(']')
+        && (1..=3).contains(&number.len())
+        && number.chars().all(|c| c.is_ascii_digit())
+        && rest.starts_with([' ', '\t'])
+    {
+        return true;
+    }
     let marker: String = text.chars().take_while(char::is_ascii_alphanumeric).collect();
     let rest = text.get(marker.len()..).unwrap_or_default();
     let numbered = !marker.is_empty()
@@ -187,6 +246,9 @@ fn indented(prev_rect: [f64; 4], rect: [f64; 4], prev: &TextLine, first: &TextLi
 fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
     let mut rows: Vec<Vec<usize>> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
+        // The row's body text: its largest run so far (a subscript right after a superscript is
+        // off the other's baseline, not off the row's).
+        let anchor = rows.last().and_then(|r| r.iter().filter_map(|i| lines.get(*i)).max_by(|a, b| a.size.total_cmp(&b.size)));
         let joins = rows.last().and_then(|r| r.last()).and_then(|i| lines.get(*i)).is_some_and(|prev| {
             // Measured in the previous run's own frame (rotated and mirrored text included):
             // `across` is how far off its baseline the run starts, `gap` how far after its end.
@@ -196,20 +258,30 @@ fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
             // Chrome and Word draw them) stays on its row.
             let (small, large) = (prev.size.min(line.size), prev.size.max(line.size));
             let off_baseline = if mixed && small < large * 0.85 { large * 0.45 } else { small * 0.2 };
+            let on_row = across.abs() < off_baseline
+                || mixed
+                    && anchor.is_some_and(|a| {
+                        a.size * 0.85 > line.size && same_plane(a, line) && a.origin.frame.coords(line.origin.frame.origin).1.abs() < a.size * 0.45
+                    });
+            // Justified text spreads the words of a short row across its column: inside one block
+            // of the structure tree, a wide gap doesn't end the row.
+            let reach = if in_one_tagged_block(prev, line) { 30.0 } else { 1.5 };
             // A vertical line is a paragraph of its own.
             !prev.vertical
                 && !line.vertical
                 && (mixed || same_style(prev, line))
                 && same_plane(prev, line)
-                && across.abs() < off_baseline
+                && on_row
                 && gap >= -prev.size.min(line.size) * 0.2
-                && gap < prev.size.max(line.size) * 1.5
+                && gap < prev.size.max(line.size) * reach
                 // Separate same-style text objects that merely touch or overlap, with no space
                 // between them, are separate labels (for example a paragraph dragged against
                 // another, #594). Style runs and words separated by a space or gap still join.
                 && (prev.origin.bt_op == line.origin.bt_op
                     || gap > prev.size.min(line.size) * 0.01
                     || !same_style(prev, line)
+                    // A superscript right after a subscript touches it off its baseline.
+                    || across.abs() >= small * 0.2
                     || prev.text.ends_with(char::is_whitespace)
                     || line.text.starts_with(char::is_whitespace))
         });
@@ -316,7 +388,8 @@ pub(super) fn shape_source(doc: &Document, fonts: &Dict, name: &str, text: &str,
     }
     let source =
         fonts.get(name.as_bytes()).and_then(|f| doc.dict(f)).ok_or_else(|| EditError::Invalid("the shaped text has no font resource".into()))?;
-    let family = Metrics::from_dict(doc, &source).base_font;
+    let source_metrics = Metrics::from_dict(doc, &source);
+    let family = source_metrics.base_font.clone();
     let mut candidates = vec![source];
     candidates.extend(
         fonts
@@ -336,7 +409,10 @@ pub(super) fn shape_source(doc: &Document, fonts: &Dict, name: &str, text: &str,
         return Ok(None);
     }
     let (base_font, bold, italic) = style;
-    if let Some(face) = crate::fallback::face_for(base_font, None, bold, italic, text)
+    // The source run's own font gives the look-alike its weight and slant (its descriptor and
+    // program, not only its name).
+    let own = (source_metrics.base_font == base_font).then_some(&source_metrics);
+    if let Some(face) = crate::fallback::face_for(base_font, own, bold, italic, text)
         && face.source == pdfcraft_fonts::faces::Source::LookAlike
         && let Ok(shaped) = face.shape(text)
     {

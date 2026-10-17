@@ -54,7 +54,7 @@ const PREFIX: &str = "PCEdGlyphs";
 /// and `italic` from the name. `None` when some character has no face anywhere.
 pub(crate) fn face_for(base_font: &str, original: Option<&Metrics>, bold: bool, italic: bool, text: &str) -> Option<Face> {
     match original {
-        Some(m) => faces::face_for_runs(base_font, m.weight, m.italic_angle, m.flags, text),
+        Some(m) => faces::face_for_runs_stroked(base_font, m.weight, m.italic_angle, m.flags, m.stroke, text),
         None => faces::face_for_runs(base_font, if bold { 700.0 } else { 400.0 }, if italic { -12.0 } else { 0.0 }, 0, text),
     }
 }
@@ -502,15 +502,23 @@ mod tests {
     /// A page with one line set in a subset font nothing on a machine has installed, which holds
     /// only `a` and `b`.
     pub(super) fn page() -> Document {
+        page_in(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Mystery /FirstChar 97 /LastChar 98 /Widths [500 520] /Encoding /WinAnsiEncoding >>",
+            &[],
+        )
+    }
+
+    /// [`page`] with its font (object 5) given, and `more` objects from 6 on.
+    fn page_in(font: &str, more: &[&str]) -> Document {
         let content = "BT /F1 12 Tf 72 700 Td (ab) Tj ET";
-        let objs: Vec<String> = vec![
+        let mut objs: Vec<String> = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".into(),
             format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
-            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Mystery /FirstChar 97 /LastChar 98 /Widths [500 520] /Encoding /WinAnsiEncoding >>"
-                .into(),
+            font.into(),
         ];
+        objs.extend(more.iter().map(|o| o.to_string()));
         let mut out = b"%PDF-1.7\n".to_vec();
         let mut offs = Vec::new();
         for (i, o) in objs.iter().enumerate() {
@@ -713,6 +721,40 @@ mod tests {
             assert_eq!(f64::from(hm.advance_width(skrifa::GlyphId::new(i as u32 + 1)).unwrap()) / 2.0, *w);
         }
         assert_eq!(read_back(&doc), "abz");
+    }
+
+    #[test]
+    fn a_missing_glyph_comes_from_the_look_alike_at_the_weight_and_slant_of_the_font() {
+        if !models_fetched() {
+            return;
+        }
+        // pdf.js issue7101: a HelveticaNeue-Medium heading whose descriptor says /FontWeight 400
+        // got Arimo at its default (regular) instance; abbreviations and slant come from the name.
+        for (base, want_name, want_weight, italic) in [
+            ("HelveticaNeue-Medium", "Arimo-Medium", 500, false),
+            ("HelveticaNeueLTStd-BdIt", "Arimo-BoldItalic", 700, true),
+            ("HelveticaNeueLTPro-45Lt", "Arimo-Regular", 400, false),
+            ("Helvetica-Bold", "Arimo-Bold", 700, false),
+        ] {
+            let font = format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+{base} /FirstChar 97 /LastChar 98 /Widths [556 556] /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>"
+            );
+            let descriptor = format!(
+                "<< /Type /FontDescriptor /FontName /ABCDEF+{base} /Flags 32 /FontWeight 400 /StemV 116 /ItalicAngle 0 /Ascent 714 /Descent -182 /CapHeight 714 /FontBBox [0 -200 1000 900] >>"
+            );
+            let mut doc = page_in(&font, &[&descriptor]);
+            let edit = text::replace_line(&mut doc, 0, 0, "abÅ").unwrap_or_else(|e| panic!("{base}: {e}"));
+            assert!(edit.substituted.as_deref().is_some_and(|s| s.contains("Arimo")), "{base}: {:?}", edit.substituted);
+            let fonts = page_fonts(&doc);
+            let font = fonts.get(&b"PCEdGlyphs"[..]).unwrap();
+            let name = String::from_utf8_lossy(font.name(b"BaseFont").unwrap()).into_owned();
+            assert!(name.ends_with(&format!("+{want_name}")), "{base}: {name}");
+            let descriptor = doc.resolve(font.get(b"FontDescriptor").unwrap()).as_dict().unwrap().clone();
+            assert_eq!(descriptor.get(b"FontWeight").and_then(|w| w.as_f64()), Some(f64::from(want_weight)), "{base}");
+            let angle = descriptor.get(b"ItalicAngle").and_then(|a| a.as_f64()).unwrap_or(0.0);
+            assert_eq!(angle != 0.0, italic, "{base}: {angle}");
+            assert_eq!(read_back(&doc), "abÅ", "{base}");
+        }
     }
 
     #[test]

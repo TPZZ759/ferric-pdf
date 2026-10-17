@@ -2671,7 +2671,7 @@ pub(super) fn page_kerning(doc: &Document, fonts: &Dict, names: impl IntoIterato
             out.insert(name, Box::new(move |a, b| k.pair(&m, a, b)));
             continue;
         }
-        let installed = pdfcraft_fonts::faces::face_for(&m.base_font, m.bold, m.italic)
+        let installed = pdfcraft_fonts::faces::face_for_descriptor(&m.base_font, m.weight, m.italic_angle, m.flags, "")
             .filter(|f| f.source == pdfcraft_fonts::faces::Source::Installed || f.is_metric_compatible())
             .and_then(|f| f.kerning());
         if let Some(k) = installed {

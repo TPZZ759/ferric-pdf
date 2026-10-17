@@ -47,7 +47,7 @@ pub struct Face {
     pub(crate) bytes: Arc<Vec<u8>>,
     pub(crate) index: u32,
     /// Variable font axes to set (`wght` for bold), as (tag, value).
-    axes: Vec<(&'static str, f32)>,
+    pub(crate) axes: Vec<(&'static str, f32)>,
     /// Horizontal shear for an italic the family has no file for (x += y * skew).
     pub(crate) skew: f64,
     /// Whether the face has the metrics of the font it stands in for (the installed font itself, or
@@ -482,6 +482,8 @@ struct Entry {
     family: String,
     bold: bool,
     italic: bool,
+    /// The OS/2 weight class (100 to 900).
+    weight: u16,
     /// The family as the font names it, for messages.
     family_name: String,
 }
@@ -624,6 +626,7 @@ fn read_face(r: &mut Reader, path: &Path, start: u64, index: u32) -> Option<Entr
         family: fold(&family_name),
         bold: weight >= 600 || selection & 0x20 != 0,
         italic: selection & 0x01 != 0 || selection & 0x200 != 0,
+        weight: if selection & 0x20 != 0 && weight < 600 { 700 } else { weight.clamp(100, 900) },
         family_name,
     })
 }
@@ -726,16 +729,15 @@ fn load(path: &Path) -> Option<Arc<Vec<u8>>> {
 }
 
 /// The installed face for `base_font` (a PDF `/BaseFont`) in the given style: the face with that
-/// PostScript name, else one of the family in the closest style.
-fn installed_face(base_font: &str, bold: bool, italic: bool) -> Option<Face> {
+/// PostScript name, else the face of the family nearest in weight and slant ([`nearest_entry`]).
+fn installed_face(base_font: &str, want: Want) -> Option<Face> {
     let faces = installed();
     let ps = fold(untagged(base_font));
     let family = base_family(base_font);
-    let entry = faces.iter().find(|e| !e.postscript.is_empty() && e.postscript == ps).or_else(|| {
-        let mut same: Vec<&Entry> = faces.iter().filter(|e| e.family == family).collect();
-        same.sort_by_key(|e| (e.bold != bold) as u8 * 2 + (e.italic != italic) as u8);
-        same.into_iter().next()
-    })?;
+    let entry = faces
+        .iter()
+        .find(|e| !e.postscript.is_empty() && e.postscript == ps)
+        .or_else(|| nearest_entry(faces.iter().filter(|e| e.family == family), want))?;
     let bytes = load(&entry.path)?;
     FontRef::from_index(&bytes, entry.index).ok()?;
     Some(Face {
@@ -747,6 +749,19 @@ fn installed_face(base_font: &str, bold: bool, italic: bool) -> Option<Face> {
         family: entry.family_name.clone(),
         source: Source::Installed,
         fallbacks: Vec::new(),
+    })
+}
+
+/// The face of a family nearest the wanted style: the smallest weight difference, a wrong slant
+/// counting as 250 (a regular italic stands in for a missing light italic, a bold upright for a
+/// missing bold italic). Between two weights equally far, the heavier one for a weight above 500
+/// and the lighter one below 400, as CSS font matching does.
+fn nearest_entry<'a>(entries: impl Iterator<Item = &'a Entry>, want: Want) -> Option<&'a Entry> {
+    let wanted = f64::from(want.weight);
+    entries.min_by_key(|e| {
+        let w = f64::from(e.weight);
+        let wrong_way = wanted > 500.0 && w < wanted || wanted < 400.0 && w > wanted;
+        ((w - wanted).abs().round() as u32 + if e.italic != want.italic { 250 } else { 0 }) * 2 + u32::from(wrong_way)
     })
 }
 
@@ -1307,60 +1322,119 @@ fn plan(base_font: &str, flags: u32, text: &str) -> Vec<(&'static Alike, bool)> 
     out
 }
 
-/// The weight a style word in the name gives ("Light", "Semibold"), if any: in the part after the
-/// family (`Font-Light`), or at the very end of a name without one (`SegoeUILight`).
+/// The weight a style word, abbreviation or number in the name gives, if any
+/// ([`crate::weight::named_style`]).
+#[cfg(test)]
 fn weight_from_name(base_font: &str) -> Option<f64> {
-    let name = untagged(base_font);
-    let style = match name.split_once(['-', ',']) {
-        Some((_, style)) => fold(style),
-        None => return weight_word(&fold(name), true),
-    };
-    weight_word(&style, false)
+    crate::weight::named_style(base_font).weight
 }
 
-fn weight_word(style: &str, at_end: bool) -> Option<f64> {
-    const WORDS: [(&str, f64); 9] = [
-        ("extralight", 200.0),
-        ("ultralight", 200.0),
-        ("semilight", 350.0),
-        ("semibold", 600.0),
-        ("demibold", 600.0),
-        ("thin", 100.0),
-        ("light", 300.0),
-        ("medium", 500.0),
-        ("demi", 600.0),
-    ];
-    WORDS.iter().find(|(w, _)| if at_end { style.ends_with(w) } else { style.contains(w) }).map(|(_, v)| *v)
-}
-
-/// The font's style, from its name and descriptor: bold from `Bold`/`Black`… in the name, a weight of
-/// 600 or more or the ForceBold flag; italic from the name, a non-zero italic angle or the Italic flag.
-/// A weight word in the name (`Light`, `Semibold`) sets the weight when the descriptor gives none.
+/// The style a face is wanted in: the weight the name gives ([`crate::weight::named_style`]), else
+/// `weight` (a font's resolved weight, [`crate::pdf::Metrics::weight`], or `/FontWeight`; 0 if
+/// unknown), else bold for ForceBold; italic from the name, a non-zero italic angle or the Italic
+/// flag. `bold` (the nearer of a regular and a bold file) from 550.
 fn want_from_descriptor(base_font: &str, weight: f64, italic_angle: f64, flags: u32) -> Want {
-    let (name_bold, name_italic) = crate::pdf::style_from_name(base_font);
+    let named = crate::weight::named_style(base_font);
     let weight = if weight.is_finite() { weight } else { 0.0 };
-    let name_weight = weight_from_name(base_font).filter(|_| weight <= 0.0 || weight == 400.0);
-    let weight = name_weight.unwrap_or(weight);
-    let bold = name_bold || weight >= 600.0 || flags & 262_144 != 0;
-    let italic = name_italic || (italic_angle.is_finite() && italic_angle.abs() > 0.1) || flags & 64 != 0;
-    let w = if bold {
-        // "Semibold" is a heavier regular, not the bold of the family.
-        if name_weight == Some(600.0) { 600.0 } else { weight.max(700.0) }
-    } else if weight > 0.0 {
+    let w = named.weight.unwrap_or(if weight > 0.0 {
         weight
+    } else if flags & 262_144 != 0 {
+        700.0
     } else {
         400.0
-    };
-    Want { bold, italic, weight: w.clamp(100.0, 900.0) as f32 }
+    });
+    let w = w.clamp(100.0, 900.0);
+    let italic = named.italic || (italic_angle.is_finite() && italic_angle.abs() > 0.1) || flags & 64 != 0;
+    Want { bold: w >= 550.0, italic, weight: w as f32 }
 }
 
-/// The installed font, else the first look-alike in [`plan`] that has glyphs for `text`.
-fn choose(base_font: &str, want: Want, flags: u32, text: &str) -> Option<Face> {
+/// The installed font, else the first look-alike in [`plan`] that has glyphs for `text`. `stroke`
+/// is the stroke thickness of the font's own glyphs ([`crate::weight::program_stroke`]), when its
+/// program is embedded: a look-alike without the font's metrics then takes the weight whose
+/// strokes are as thick ([`stroke_weight`]).
+fn choose(base_font: &str, want: Want, flags: u32, text: &str, stroke: Option<f64>) -> Option<Face> {
     let needs = |f: &Face| text.is_empty() || f.covers(text.chars());
-    if let Some(f) = installed_face(base_font, want.bold, want.italic).filter(|f| needs(f)) {
+    if let Some(f) = installed_face(base_font, want).filter(|f| needs(f)) {
         return Some(f);
     }
-    plan(base_font, flags, text).into_iter().filter_map(|(a, exact)| open_alike(a, want, exact)).find(|f| needs(f))
+    let named = crate::weight::named_style(base_font).weight;
+    plan(base_font, flags, text)
+        .into_iter()
+        .filter_map(|(a, exact)| {
+            let want = match stroke {
+                Some(target) if !exact && scripts_of(text).is_empty() => stroke_weight(a, want, target, named),
+                _ => want,
+            };
+            open_alike(a, want, exact)
+        })
+        .find(|f| needs(f))
+}
+
+/// Latin letters and digits a look-alike's strokes are measured on.
+const STROKE_REFERENCE: &str = "aeinorstudhHEONRSTD0123";
+
+/// `want` with the weight at which look-alike `a` draws strokes `target` thick (em), within 150 of
+/// the weight the font's name gives (`named`), if it gives one: the name says what the designer
+/// called the face, the strokes how dark it is next to the look-alike.
+fn stroke_weight(a: &Alike, want: Want, target: f64, named: Option<f64>) -> Want {
+    let curve = stroke_curve(a, want.italic);
+    let Some(w) = crate::weight::weight_for_stroke(&curve, target) else { return want };
+    let (low, high) = named.map_or((100.0, 900.0), |n| ((n - 150.0).max(100.0), (n + 150.0).min(900.0)));
+    let w = w.clamp(low, high);
+    Want { bold: w >= 550.0, italic: want.italic, weight: w as f32 }
+}
+
+/// (weight, stroke thickness in em) of look-alike `a`'s instances, lightest first: its `wght`
+/// axis every 50 units, or its files. Measured once per family and slant.
+fn stroke_curve(a: &Alike, italic: bool) -> Vec<(f64, f64)> {
+    type Curves = Vec<(&'static str, bool, Vec<(f64, f64)>)>;
+    static CURVES: Mutex<Curves> = Mutex::new(Vec::new());
+    if let Some((.., c)) = CURVES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(stem, i, _)| *stem == a.stem && *i == italic) {
+        return c.clone();
+    }
+    let at = |weight: f64| Want { bold: weight >= 550.0, italic, weight: weight as f32 };
+    let measure = |face: &Face| face.stroke(STROKE_REFERENCE);
+    let mut curve: Vec<(f64, f64)> = Vec::new();
+    match a.kind {
+        Kind::VarPair | Kind::VarUpright => {
+            if let Some(face) = open_alike(a, at(400.0), false)
+                && let Some(font) = face.font()
+                && let Some(axis) = font.axes().iter().find(|x| x.tag() == skrifa::Tag::new(b"wght"))
+            {
+                let (min, max) = (f64::from(axis.min_value()), f64::from(axis.max_value()));
+                let mut w = min;
+                while w <= max + 0.5 && curve.len() < 20 {
+                    if let Some(s) = measure(&face.clone().with_axes(vec![("wght", w as f32)])) {
+                        curve.push((w, s));
+                    }
+                    w += 50.0;
+                }
+            }
+        }
+        Kind::Static4 | Kind::Static2 => {
+            for w in [400.0, 700.0] {
+                if let Some(s) = open_alike(a, at(w), false).as_ref().and_then(measure) {
+                    curve.push((w, s));
+                }
+            }
+        }
+        Kind::Weights => {
+            for w in [300.0, 400.0, 600.0, 700.0] {
+                if let Some(s) = open_alike(a, at(w), false).as_ref().and_then(measure) {
+                    curve.push((w, s));
+                }
+            }
+        }
+    }
+    // Strokes thicken with the weight; a curve that doesn't is not used.
+    if curve.windows(2).any(|p| p[1].1 < p[0].1) {
+        curve.clear();
+    }
+    let mut cache = CURVES.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() < 128 {
+        cache.push((a.stem, italic, curve.clone()));
+    }
+    curve
 }
 
 thread_local! {
@@ -1397,6 +1471,24 @@ impl Face {
     pub fn with_axes(mut self, axes: Vec<(&'static str, f32)>) -> Face {
         self.axes = axes;
         self
+    }
+
+    /// The thickness of the face's strokes in em ([`crate::weight::stroke_of`]), measured on the
+    /// characters of `chars` it has, at its axis values; `None` when it has too few of them.
+    pub fn stroke(&self, chars: &str) -> Option<f64> {
+        use skrifa::raw::TableProvider as _;
+        let font = self.font()?;
+        let upem = f64::from(font.head().ok()?.units_per_em());
+        let location = self.location(&font);
+        let charmap = font.charmap();
+        let outlines = font.outline_glyphs();
+        let glyphs: Vec<skrifa::GlyphId> = chars.chars().filter_map(|c| charmap.map(c)).take(64).collect();
+        let count = u32::try_from(glyphs.len()).ok()?.saturating_add(1);
+        crate::weight::stroke_of(upem, count, |i, pen| {
+            let Some(gid) = i.checked_sub(1).and_then(|k| glyphs.get(k as usize)) else { return false };
+            let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::from(&location));
+            outlines.get(*gid).is_some_and(|g| g.draw(settings, pen).is_ok())
+        })
     }
 
     /// This face sheared by `skew` (x += y * skew), as for an italic the family has no file for.
@@ -1480,8 +1572,8 @@ pub fn face_for(base_font: &str, bold: bool, italic: bool) -> Option<Face> {
     if let Some(face) = overridden() {
         return face;
     }
-    let want = Want { bold, italic, weight: if bold { 700.0 } else { 400.0 } };
-    choose(base_font, want, 0, "")
+    let want = want_from_descriptor(base_font, if bold { 700.0 } else { 400.0 }, if italic { -12.0 } else { 0.0 }, 0);
+    choose(base_font, want, 0, "", None)
 }
 
 /// [`face_for`], keeping only a face with glyphs for all of `text`: the installed font, then the
@@ -1496,10 +1588,17 @@ pub fn face_covering(base_font: &str, bold: bool, italic: bool, text: &str) -> O
 /// Italic 64, ForceBold 262144) decide the weight, the slant and the generic fallback when the name
 /// (`Bold`, `Italic`, a family this crate knows) does not say.
 pub fn face_for_descriptor(base_font: &str, weight: f64, italic_angle: f64, flags: u32, text: &str) -> Option<Face> {
+    face_for_descriptor_stroked(base_font, weight, italic_angle, flags, None, text)
+}
+
+/// [`face_for_descriptor`] for a font whose own glyphs' stroke thickness (em,
+/// [`crate::pdf::Metrics::stroke`]) is known: a look-alike without its metrics takes the weight
+/// that draws strokes as thick.
+pub fn face_for_descriptor_stroked(base_font: &str, weight: f64, italic_angle: f64, flags: u32, stroke: Option<f64>, text: &str) -> Option<Face> {
     if let Some(face) = overridden() {
         return face.filter(|f| f.covers(text.chars()));
     }
-    choose(base_font, want_from_descriptor(base_font, weight, italic_angle, flags), flags, text)
+    choose(base_font, want_from_descriptor(base_font, weight, italic_angle, flags), flags, text, stroke)
 }
 
 /// A piece of a text that one face draws.
@@ -1530,10 +1629,15 @@ fn script_stretches(text: &str) -> Vec<(std::ops::Range<usize>, Option<Script>)>
 /// Latin beside Cyrillic), so a text in one script is one run, the single face
 /// [`face_for_descriptor`] gives. A text of more than 4096 characters is not cut.
 pub fn faces_for_runs(base_font: &str, weight: f64, italic_angle: f64, flags: u32, text: &str) -> Vec<FaceRun> {
+    faces_for_runs_stroked(base_font, weight, italic_angle, flags, None, text)
+}
+
+/// [`faces_for_runs`] for a font whose stroke thickness is known ([`face_for_descriptor_stroked`]).
+pub fn faces_for_runs_stroked(base_font: &str, weight: f64, italic_angle: f64, flags: u32, stroke: Option<f64>, text: &str) -> Vec<FaceRun> {
     if text.is_empty() {
         return Vec::new();
     }
-    let pick = |t: &str| face_for_descriptor(base_font, weight, italic_angle, flags, t);
+    let pick = |t: &str| face_for_descriptor_stroked(base_font, weight, italic_angle, flags, stroke, t);
     if text.chars().count() > MAX_RUN_CHARS {
         return pick(text).map(|face| vec![(0..text.len(), face)]).unwrap_or_default();
     }
@@ -1575,7 +1679,12 @@ pub fn faces_for_runs(base_font: &str, weight: f64, italic_angle: f64, flags: u3
 /// stretch) with the other stretches' faces behind it ([`Face::with_fallbacks`]). `None` when some
 /// character has no face at all, as for [`face_for_descriptor`].
 pub fn face_for_runs(base_font: &str, weight: f64, italic_angle: f64, flags: u32, text: &str) -> Option<Face> {
-    let runs = faces_for_runs(base_font, weight, italic_angle, flags, text);
+    face_for_runs_stroked(base_font, weight, italic_angle, flags, None, text)
+}
+
+/// [`face_for_runs`] for a font whose stroke thickness is known ([`face_for_descriptor_stroked`]).
+pub fn face_for_runs_stroked(base_font: &str, weight: f64, italic_angle: f64, flags: u32, stroke: Option<f64>, text: &str) -> Option<Face> {
+    let runs = faces_for_runs_stroked(base_font, weight, italic_angle, flags, stroke, text);
     let [(first, _), ..] = runs.as_slice() else { return None };
     if runs.len() == 1 && first.len() == text.len() {
         return runs.into_iter().next().map(|(_, f)| f);
@@ -2036,9 +2145,9 @@ mod tests {
             ("Foo-DemiBold", Some(600.0)),
             // A family name that happens to contain a weight word is not a weight.
             ("Lightning", None),
-            ("Thinking-Regular", None),
+            ("Thinking-Regular", Some(400.0)),
             ("Mediumish", None),
-            ("Arial-BoldMT", None),
+            ("Arial-BoldMT", Some(700.0)),
             ("Calibri", None),
         ] {
             assert_eq!(weight_from_name(name), want, "{name}");
@@ -2048,9 +2157,91 @@ mod tests {
         assert_eq!(w("SegoeUI-Light", 400.0), Want { bold: false, italic: false, weight: 300.0 });
         // Semibold is bold for the families that have only regular and bold, but keeps its weight.
         assert_eq!(w("SegoeUI-Semibold", 0.0), Want { bold: true, italic: false, weight: 600.0 });
-        // A descriptor that says something other than regular wins.
-        assert_eq!(w("SegoeUI-Light", 700.0), Want { bold: true, italic: false, weight: 700.0 });
+        // The name wins over a descriptor that says otherwise (issue7101: `/FontWeight 400` for a
+        // medium face).
+        assert_eq!(w("SegoeUI-Light", 700.0), Want { bold: false, italic: false, weight: 300.0 });
+        assert_eq!(w("NVSQNN+HelveticaNeue-Medium", 400.0), Want { bold: false, italic: false, weight: 500.0 });
+        assert_eq!(w("HelveticaNeueLTStd-BdIt", 400.0), Want { bold: true, italic: true, weight: 700.0 });
         assert_eq!(w("Foo-Bold", 0.0).weight, 700.0);
+    }
+
+    #[test]
+    fn the_nearest_installed_weight_and_slant_is_taken() {
+        let e = |weight: u16, italic: bool| Entry {
+            path: PathBuf::new(),
+            index: 0,
+            postscript: String::new(),
+            family: "acme".into(),
+            bold: weight >= 600,
+            italic,
+            weight,
+            family_name: "Acme".into(),
+        };
+        let family = [e(300, false), e(400, false), e(500, false), e(700, false), e(900, false), e(400, true), e(700, true)];
+        let pick =
+            |weight: f32, italic: bool| nearest_entry(family.iter(), Want { bold: weight >= 550.0, italic, weight }).map(|e| (e.weight, e.italic));
+        assert_eq!(pick(500.0, false), Some((500, false)));
+        // Semibold between medium and bold: the heavier; book between light and regular: the lighter.
+        assert_eq!(pick(600.0, false), Some((700, false)));
+        assert_eq!(pick(350.0, false), Some((300, false)));
+        assert_eq!(pick(800.0, false), Some((900, false)));
+        assert_eq!(pick(700.0, true), Some((700, true)));
+        assert_eq!(pick(300.0, true), Some((400, true)));
+        assert_eq!(pick(900.0, true), Some((700, true)));
+        assert_eq!(nearest_entry(std::iter::empty(), Want { bold: false, italic: false, weight: 400.0 }), None);
+    }
+
+    #[test]
+    fn a_look_alike_is_opened_at_the_nearest_weight_instance() {
+        use skrifa::raw::TableProvider as _;
+        if fetched_dir().is_none() {
+            return;
+        }
+        let arimo = alike_by_stem("lookalike-arimo").unwrap();
+        // Variable families get the weight on their `wght` axis (issue7101: HelveticaNeue-Medium).
+        let want = want_from_descriptor("NVSQNN+HelveticaNeue-Medium", 400.0, 0.0, 32);
+        let face = open_alike(arimo, want, false).unwrap();
+        assert_eq!(face.axes, vec![("wght", 500.0)]);
+        // Static families take the nearer of their regular and bold files.
+        let tinos = alike_by_stem("lookalike-tinos").unwrap();
+        for (name, file_is_bold) in [("Times-Medium", false), ("Times-Semibold", true), ("Times-Black", true), ("Times-Light", false)] {
+            let want = want_from_descriptor(name, 0.0, 0.0, 34);
+            let face = open_alike(tinos, want, true).unwrap();
+            let font = face.font().unwrap();
+            let bold = font.os2().map(|t| t.us_weight_class() >= 600).unwrap_or(false);
+            assert_eq!(bold, file_is_bold, "{name}");
+        }
+        // Families with one file per weight take the nearest file.
+        let selawik = alike_by_stem("lookalike-selawik").unwrap();
+        for (name, class) in [("SegoeUI-Light", 300), ("SegoeUI", 400), ("SegoeUI-Semibold", 600), ("SegoeUI-Bold", 700), ("SegoeUI-Black", 700)] {
+            let face = open_alike(selawik, want_from_descriptor(name, 0.0, 0.0, 32), true).unwrap();
+            let got = face.font().unwrap().os2().map(|t| t.us_weight_class()).unwrap_or(0);
+            assert!((i32::from(got) - class).abs() <= 50, "{name}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_look_alike_takes_the_weight_whose_strokes_are_as_thick_as_the_fonts() {
+        if fetched_dir().is_none() {
+            return;
+        }
+        let arimo = alike_by_stem("lookalike-arimo").unwrap();
+        let regular = Want { bold: false, italic: false, weight: 400.0 };
+        let at = |w: f32| open_alike(arimo, Want { bold: w >= 550.0, italic: false, weight: w }, false).unwrap().stroke(STROKE_REFERENCE).unwrap();
+        // Strokes as thick as Arimo's at 600: 600, whatever the descriptor said (pdf.js issue20513:
+        // a heavy headline face whose program calls itself "Book").
+        let w = stroke_weight(arimo, regular, at(600.0), None).weight;
+        assert!((w - 600.0).abs() <= 25.0, "{w}");
+        assert!(at(700.0) > at(400.0) * 1.3, "bold strokes are thicker");
+        // A weight the name gives holds within 150.
+        assert_eq!(stroke_weight(arimo, regular, at(700.0), Some(400.0)).weight, 550.0);
+        // Thinner or thicker than the family goes: its lightest or heaviest instance.
+        assert_eq!(stroke_weight(arimo, regular, 0.001, None).weight, 400.0);
+        assert_eq!(stroke_weight(arimo, regular, 0.5, None).weight, 700.0);
+        // Static families: the nearer file.
+        let tinos = alike_by_stem("lookalike-tinos").unwrap();
+        let bold_stroke = open_alike(tinos, Want { bold: true, italic: false, weight: 700.0 }, false).unwrap().stroke(STROKE_REFERENCE).unwrap();
+        assert!(stroke_weight(tinos, regular, bold_stroke, None).bold);
     }
 
     // ---- script runs (no font files needed) ----

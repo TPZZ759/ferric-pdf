@@ -157,6 +157,8 @@ pub struct Subset {
     pub descent: f64,
     pub cap_height: f64,
     pub italic_angle: f64,
+    /// The weight the design draws at (100 to 900), written as the descriptor's `/FontWeight`.
+    pub weight: f64,
     /// Copied with the source's instructions (rather than drawn).
     pub hinted: bool,
     /// The PostScript-style name of the (primary) face.
@@ -452,10 +454,18 @@ fn table<'a>(font: &FontRef<'a>, tag: &[u8; 4]) -> Option<&'a [u8]> {
 /// The design's metrics for the PDF descriptor, in `upem_out` units: ascent, descent, cap height,
 /// italic angle and the PostScript-style name.
 fn style_info(style: &Style, upem_out: u16) -> (f64, f64, f64, f64, String) {
+    let (ascent, descent, cap, angle, name, _) = style_details(style, upem_out);
+    (ascent, descent, cap, angle, name)
+}
+
+/// [`style_info`] and the weight (100 to 900) the design draws at: a variable face's `wght`, else
+/// the OS/2 weight class, else 400. A variable face's instance names itself by its weight
+/// (`Arimo-Medium` for Arimo at `wght` 500), not by the default instance (`Arimo-Regular`).
+fn style_details(style: &Style, upem_out: u16) -> (f64, f64, f64, f64, String, f64) {
     let k = f64::from(upem_out) / 1000.0;
     let fallback_name = style.name.unwrap_or_default().to_string();
     let Some((face, font)) = style.face.and_then(|f| Some((f, f.font()?))) else {
-        return (800.0 * k, -200.0 * k, 700.0 * k, 0.0, fallback_name);
+        return (800.0 * k, -200.0 * k, 700.0 * k, 0.0, fallback_name, 400.0);
     };
     let loc = face.location(&font);
     let m = font.metrics(Size::unscaled(), LocationRef::from(&loc));
@@ -464,13 +474,40 @@ fn style_info(style: &Style, upem_out: u16) -> (f64, f64, f64, f64, String) {
     let cap = m.cap_height.map_or(ascent * 0.9, |c| f64::from(c) * k);
     let skew_angle = if face.skew != 0.0 { -face.skew.atan().to_degrees() } else { 0.0 };
     let angle = if m.italic_angle != 0.0 { f64::from(m.italic_angle) } else { skew_angle };
-    let name = font
+    let mut name = font
         .localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME)
         .next()
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| face.family.split(',').next().unwrap_or_default().to_string());
-    (ascent, f64::from(m.descent) * k, cap, angle, name)
+    let class = font.os2().ok().map(|t| f64::from(t.us_weight_class())).filter(|w| (100.0..=900.0).contains(w));
+    let axis = font.axes().iter().find(|a| a.tag() == Tag::new(b"wght"));
+    let set = face.axes.iter().find(|(tag, _)| *tag == "wght").map(|(_, v)| f64::from(*v)).filter(|v| v.is_finite());
+    let weight = match (axis, set) {
+        (Some(axis), Some(v)) => {
+            let v = v.clamp(f64::from(axis.min_value()), f64::from(axis.max_value()));
+            if (v - f64::from(axis.default_value())).abs() >= 1.0 {
+                let family = name.split('-').next().unwrap_or_default().to_string();
+                let italic = name.split_once('-').is_some_and(|(_, style)| style.contains("Italic"));
+                let weight = match weight_name(v) {
+                    "Regular" if italic => "",
+                    w => w,
+                };
+                name = format!("{family}-{weight}{}", if italic { "Italic" } else { "" });
+            }
+            v
+        }
+        (Some(axis), None) => f64::from(axis.default_value()),
+        _ => class.unwrap_or(400.0),
+    };
+    (ascent, f64::from(m.descent) * k, cap, angle, name, weight.clamp(100.0, 900.0))
+}
+
+/// The usual name of the weight nearest `w`.
+fn weight_name(w: f64) -> &'static str {
+    const NAMES: [&str; 9] = ["Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black"];
+    let i = ((w / 100.0).round() as i64).clamp(1, 9) - 1;
+    NAMES.get(usize::try_from(i).unwrap_or(3)).copied().unwrap_or("Regular")
 }
 
 /// The tables a program starts from and the hinting it carries.
@@ -706,8 +743,8 @@ fn finish(layout: Layout, upem: u16, built: Vec<Built>, ncodes: usize, t: Templa
     let hinted = t.hinting.iter().any(|(tag, _)| tag != b"gasp");
     tables.extend(t.hinting);
     let advances: Vec<u16> = built.iter().skip(1).take(ncodes).map(|g| g.advance).collect();
-    let (ascent, descent, cap_height, italic_angle, name) = style_info(style, upem);
-    Ok(Subset { program: sfnt(tables), upem, advances, bbox, ascent, descent, cap_height, italic_angle, hinted, name, key, layout })
+    let (ascent, descent, cap_height, italic_angle, name, weight) = style_details(style, upem);
+    Ok(Subset { program: sfnt(tables), upem, advances, bbox, ascent, descent, cap_height, italic_angle, weight, hinted, name, key, layout })
 }
 
 /// Glyph `gid`'s bytes in the source glyf table.

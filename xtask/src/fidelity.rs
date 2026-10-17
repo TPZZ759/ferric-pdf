@@ -266,6 +266,15 @@ struct PageReport {
     retype: Vec<Retype>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<Coverage>,
+    /// Times the page drew differently after a retype was saved (to measure its operators) and
+    /// undone: saving changed how the session draws it (an annotation appearance it made up went
+    /// away). Later retypes are compared with the page as it is then drawn.
+    #[serde(skip_serializing_if = "is_zero")]
+    save_changed_look: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Default, Clone)]
@@ -325,8 +334,31 @@ struct Retype {
     unedited_lines: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unedited_lines_reemitted: Option<usize>,
+    /// Changed pixels anywhere on the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_changed_px: Option<u64>,
+    /// The edit changed nothing: no pixel on the page and no line's text (it was dropped). A
+    /// failure.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    no_change: bool,
+    /// The text changed but no pixel did: the edited text is off the page, clipped away or
+    /// invisible (render mode 3). Not a failure.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    invisible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+/// (`no_change`, `invisible`) of a retype from the pixels it changed on the page and whether the
+/// page's text changed.
+fn change_kind(page_changed_px: u64, text_changed: bool) -> (bool, bool) {
+    (page_changed_px == 0 && !text_changed, page_changed_px == 0 && text_changed)
+}
+
+/// Whether the page's lines read differently, in their order (two words swapped between lines
+/// change no line's text but the page's).
+fn text_changed(before: &[Item], after: &[Item]) -> bool {
+    !before.iter().map(|l| normalized(&l.text)).eq(after.iter().map(|l| normalized(&l.text)))
 }
 
 #[derive(Serialize, Default, Clone, Copy)]
@@ -769,7 +801,7 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
     if paras.is_empty() {
         return Ok(());
     }
-    let base = match m.render(doc, page, o.dpi)? {
+    let mut base = match m.render(doc, page, o.dpi)? {
         Ok(i) => i,
         Err(e) => {
             pr.error = Some(format!("page_render: {e}"));
@@ -846,6 +878,9 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
                         rec.outside_changed_px = Some(c.0.saturating_sub(overhang));
                         rec.outside_diff = Some(share((c.0.saturating_sub(overhang), c.1)));
                         rec.overhang_px = Some(overhang);
+                        let page_px = changed(&base, &img, None, false).0;
+                        rec.page_changed_px = Some(page_px);
+                        (rec.no_change, rec.invisible) = change_kind(page_px, after.as_deref().is_some_and(|a| text_changed(&lines, a)));
                         if let Some(s) = &split {
                             // The edited lines' boxes, before and after; the paragraph's box when no
                             // line's text changed (the edit didn't take).
@@ -858,14 +893,17 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
                     }
                     Err(e) => rec.error = Some(format!("page_render: {e}")),
                 }
+                let mut saved_once = false;
                 if let (Some(s), Some(source)) = (&split, &source_ops) {
                     // Unique across the worker threads (each has its own request ids).
                     static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let saved = std::env::temp_dir().join(format!("pdfcraft-fidelity-{}-{n}.pdf", std::process::id()));
+                    saved_once = true;
                     if m.tool("doc_save", json!({ "doc": doc, "path": saved.to_string_lossy() }))?.is_ok() {
                         if let Some(edited) = show_ops(&saved, page) {
-                            let (n, re) = reemitted(&s.unedited, &lines, after.as_deref().unwrap_or_default(), source, &edited);
+                            let (n, re) =
+                                reemitted(&s.unedited, (&lines, after.as_deref().unwrap_or_default()), (source, &edited), (&s.before, &s.after));
                             rec.unedited_lines = Some(n);
                             rec.unedited_lines_reemitted = Some(re);
                         }
@@ -875,6 +913,12 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
                 if !undo(m, doc, pr)? {
                     pr.retype.push(rec);
                     return Ok(());
+                }
+                if saved_once && let Ok(again) = m.render(doc, page, o.dpi)? {
+                    if changed(&base, &again, None, false).0 > 0 {
+                        pr.save_changed_look += 1;
+                    }
+                    base = again;
                 }
             }
         }
@@ -1184,8 +1228,8 @@ fn scan_ops(ops: &[lopdf::content::Operation], names: &HashMap<Vec<u8>, String>,
 
 /// The lines an edit changed, by text: the boxes of the lines whose text is gone (before) and of
 /// those whose text is new (after), and the lines whose text stayed, as `(before, after)` indexes
-/// into the two listings (paired by text, nearest box first). When the edit changed lines of the
-/// paragraph (box `para`), its lines that moved are its reflow and count as edited too.
+/// into the two listings (paired by text, nearest box first). The paragraph's (box `para`) lines
+/// that moved are its reflow and count as edited too.
 struct EditedLines {
     before: Vec<[f64; 4]>,
     after: Vec<[f64; 4]>,
@@ -1238,8 +1282,9 @@ fn edited_lines(before: &[Item], after: &[Item], para: [f64; 4]) -> EditedLines 
         }
     }
     out.after = after.iter().zip(&taken).filter(|(_, t)| !**t).map(|(a, _)| a.rect).collect();
-    // The paragraph's reflow: its rows that moved (within the box, or the rows it grew by below).
-    if !out.before.is_empty() || !out.after.is_empty() {
+    // The paragraph's reflow: its rows that moved (within the box, or the rows it grew by below),
+    // also when no row's text is new (two words swapped between rows exchange their texts).
+    {
         let height = before.iter().filter(|b| overlaps(b.rect, para, 0.5)).map(|b| b.rect[3] - b.rect[1]).fold(0.0, f64::max);
         let grown = [para[0], para[1], para[2], para[3] + height * 2.0];
         let moved = |(i, j): &(usize, usize)| match (before.get(*i), after.get(*j)) {
@@ -1322,6 +1367,8 @@ fn changed_outside(a: &Image, b: &Image, boxes: &[[usize; 4]], reach: f64) -> u6
 struct ShowOp {
     x: f64,
     y: f64,
+    /// The baseline's direction (degrees, counterclockwise, as `text_lines` gives a line's).
+    angle: f64,
     key: String,
 }
 
@@ -1573,7 +1620,9 @@ fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
                     y,
                     shown
                 );
-                out.push(ShowOp { x, y, key });
+                let m = mul(tm, st.ctm);
+                let angle = m[1].atan2(m[0]).to_degrees();
+                out.push(ShowOp { x, y, angle: if angle.is_finite() { angle } else { 0.0 }, key });
                 tm = mul([1.0, 0.0, 0.0, 1.0, advance, 0.0], tm);
             }
             _ => {}
@@ -1584,11 +1633,18 @@ fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
 
 /// The operators drawn at line `rect` (top-left-origin points): those starting inside it (its
 /// baseline lies between its descent and ascent), sorted.
-fn ops_at(ops: &[ShowOp], rect: [f64; 4], size: f64) -> Vec<String> {
+fn ops_at(ops: &[ShowOp], rect: [f64; 4], size: f64, angle: f64) -> Vec<String> {
     let pad = (size * 0.25).max(1.0);
+    // An operator that starts where a level line ends draws the line after it (a link, the next
+    // cell), and one along another direction draws a line crossing this one's box.
+    let right = if angle.abs() < 1.0 { rect[2] - 0.5 } else { rect[2] + pad };
+    let along = |a: f64| {
+        let d = (a - angle).rem_euclid(360.0);
+        d.min(360.0 - d) <= 10.0
+    };
     let mut v: Vec<String> = ops
         .iter()
-        .filter(|o| o.x >= rect[0] - pad && o.x <= rect[2] + pad && o.y >= rect[1] - 1.0 && o.y <= rect[3] + 1.0)
+        .filter(|o| o.x >= rect[0] - pad && o.x <= right && o.y >= rect[1] - 1.0 && o.y <= rect[3] + 1.0 && along(o.angle))
         .map(|o| o.key.clone())
         .collect();
     v.sort();
@@ -1597,13 +1653,25 @@ fn ops_at(ops: &[ShowOp], rect: [f64; 4], size: f64) -> Vec<String> {
 
 /// Of the lines whose text the edit didn't change (`unedited`, pairs of indexes into `before` and
 /// `after`), how many there are and how many of them are drawn by other operators than before.
-fn reemitted(unedited: &[(usize, usize)], before: &[Item], after: &[Item], source: &[ShowOp], edited: &[ShowOp]) -> (usize, usize) {
+/// An operator that starts inside an edited line's box draws that line, even inside another line's
+/// box (turned lines' boxes cover their neighbours'): `edited_before` and `edited_after` are the
+/// edited lines' boxes in the two listings.
+fn reemitted(
+    unedited: &[(usize, usize)],
+    (before, after): (&[Item], &[Item]),
+    (source, edited): (&[ShowOp], &[ShowOp]),
+    (edited_before, edited_after): (&[[f64; 4]], &[[f64; 4]]),
+) -> (usize, usize) {
+    let inside =
+        |o: &ShowOp, boxes: &[[f64; 4]]| boxes.iter().any(|r| o.x >= r[0] - 0.5 && o.x <= r[2] + 0.5 && o.y >= r[1] - 0.5 && o.y <= r[3] + 0.5);
+    let source: Vec<ShowOp> = source.iter().filter(|o| !inside(o, edited_before)).cloned().collect();
+    let edited: Vec<ShowOp> = edited.iter().filter(|o| !inside(o, edited_after)).cloned().collect();
     let mut n = 0;
     let mut changed = 0;
     for (b, a) in unedited {
         let (Some(b), Some(a)) = (before.get(*b), after.get(*a)) else { continue };
         n += 1;
-        if ops_at(source, b.rect, b.size) != ops_at(edited, a.rect, a.size) {
+        if ops_at(&source, b.rect, b.size, b.angle) != ops_at(&edited, a.rect, a.size, a.angle) {
             changed += 1;
         }
     }
@@ -1672,7 +1740,9 @@ fn rotated(angle: f64) -> bool {
 }
 
 fn retype_summary(retypes: &[&Retype]) -> Value {
-    let ok = |r: &&&Retype| r.error.is_none() && r.reads_new == Some(true) && r.fonts_kept == Some(true) && r.outside_changed_px == Some(0);
+    let ok = |r: &&&Retype| {
+        r.error.is_none() && r.reads_new == Some(true) && r.fonts_kept == Some(true) && r.outside_changed_px == Some(0) && !r.no_change
+    };
     let strict = |r: &&&Retype| ok(r) && r.outside_lines_changed_px == Some(0) && r.unedited_lines_reemitted == Some(0);
     let measured: Vec<&&Retype> = retypes.iter().filter(|r| r.unedited_lines_reemitted.is_some()).collect();
     json!({
@@ -1682,6 +1752,8 @@ fn retype_summary(retypes: &[&Retype]) -> Value {
         "fonts_kept": retypes.iter().filter(|r| r.fonts_kept == Some(true)).count(),
         "outside_unchanged": retypes.iter().filter(|r| r.outside_changed_px == Some(0)).count(),
         "all_pass": retypes.iter().filter(ok).count(),
+        "no_change": retypes.iter().filter(|r| r.no_change).count(),
+        "invisible": retypes.iter().filter(|r| r.invisible).count(),
         "outside_lines_measured": retypes.iter().filter(|r| r.outside_lines_changed_px.is_some()).count(),
         "outside_lines_unchanged": retypes.iter().filter(|r| r.outside_lines_changed_px == Some(0)).count(),
         "outside_lines_changed_px_total": retypes.iter().filter_map(|r| r.outside_lines_changed_px).sum::<u64>(),
@@ -1731,6 +1803,7 @@ fn summarize(files: &[FileReport], found: usize, too_big: usize, skipped_budget:
         "identity_paragraphs": identity_summary(pages.iter().flat_map(|p| &p.identity)),
         "identity_lines": identity_summary(pages.iter().flat_map(|p| &p.line_identity)),
         "retype": retype_summary(&retypes),
+        "save_changed_look": pages.iter().map(|p| p.save_changed_look).sum::<usize>(),
         "retype_rotated": retype_summary(&retypes.iter().copied().filter(|r| rotated(r.angle)).collect::<Vec<_>>()),
         "retype_styled": retype_summary(&retypes.iter().copied().filter(|r| r.styled).collect::<Vec<_>>()),
         "retype_scanned": retype_summary(&retypes.iter().copied().filter(|r| r.scanned).collect::<Vec<_>>()),
@@ -1801,8 +1874,8 @@ fn markdown(o: &Options, cli: &Path, s: &Value, files: &[FileReport]) -> String 
     ] {
         let r = &s[key];
         line(format!(
-            "- {name}: {} attempted, {} errors; reads the new text {}, keeps its fonts {}, page outside the box unchanged {}; all three {}",
-            r["attempted"], r["errors"], r["reads_new"], r["fonts_kept"], r["outside_unchanged"], r["all_pass"]
+            "- {name}: {} attempted, {} errors; reads the new text {}, keeps its fonts {}, page outside the box unchanged {}; all three {} (dropped: no pixel and no text changed {}; text changed but nothing visible {})",
+            r["attempted"], r["errors"], r["reads_new"], r["fonts_kept"], r["outside_unchanged"], r["all_pass"], r["no_change"], r["invisible"]
         ));
         line(format!(
             "  - per edited line: page outside the edited lines unchanged {} of {} ({} px changed in all); no unedited line \
@@ -1818,6 +1891,7 @@ fn markdown(o: &Options, cli: &Path, s: &Value, files: &[FileReport]) -> String 
             r["all_pass_strict"]
         ));
     }
+    line(format!("- Pages drawn differently after a retype was saved and undone (compared afresh from then on): {}", s["save_changed_look"]));
     let c = &s["coverage"];
     line(format!(
         "- Coverage: {} of {} extracted words are editable ({}); {} missing, {} of them inside Form XObjects (form-xobject)\n",
@@ -1946,6 +2020,13 @@ mod tests {
         let e = edited_lines(&before, &after, [0.0, 0.0, 60.0, 34.0]);
         assert_eq!(e.before, vec![[0.0, 12.0, 60.0, 22.0], [0.0, 24.0, 20.0, 34.0]]);
         assert_eq!(e.unedited, vec![(0, 0)]);
+        // Two words swapped between two rows of the paragraph: no row's text is new, both rows
+        // are its reflow, not unedited lines written again.
+        let before = [item("text72", [0.0, 0.0, 30.0, 10.0]), item("text73", [0.0, 12.0, 30.0, 22.0])];
+        let after = [item("text73", [0.0, 0.0, 30.0, 10.0]), item("text72", [0.0, 12.0, 30.0, 22.0])];
+        let e = edited_lines(&before, &after, [0.0, 0.0, 30.0, 22.0]);
+        assert!(e.unedited.is_empty());
+        assert_eq!(e.before.len(), 2);
     }
 
     #[test]
@@ -1974,6 +2055,42 @@ mod tests {
         let boxes = [[0, 0, 10, 6], [20, 10, 30, 20]];
         assert_eq!(changed_outside(&blank, &ink, &boxes, 3.0), 2);
         assert_eq!(changed_outside(&blank, &ink, &boxes, 0.0), 4);
+    }
+
+    #[test]
+    fn an_edit_that_changes_no_pixel_and_no_text_was_dropped() {
+        assert_eq!(change_kind(0, false), (true, false));
+        // Off the page or invisible: the text changed, no pixel did.
+        assert_eq!(change_kind(0, true), (false, true));
+        assert_eq!(change_kind(120, true), (false, false));
+        // Pixels changed though no line's text did (a restyle): neither.
+        assert_eq!(change_kind(5, false), (false, false));
+        // Two words swapped between lines: no line's text is new, the page's text is.
+        let page = [item("Ko.Q", [0.0, 0.0, 10.0, 10.0]), item("Bl-1", [20.0, 0.0, 30.0, 10.0])];
+        let swapped = [item("Bl-1", [0.0, 0.0, 10.0, 10.0]), item("Ko.Q", [20.0, 0.0, 30.0, 10.0])];
+        assert!(text_changed(&page, &swapped));
+        assert!(!text_changed(&page, &page));
+    }
+
+    #[test]
+    fn an_operator_belongs_to_the_line_it_starts_in_and_runs_along() {
+        let op = |x: f64, y: f64, angle: f64, key: &str| ShowOp { x, y, angle, key: key.into() };
+        let ops = [op(100.0, 705.0, 0.0, "own"), op(200.0, 705.0, 0.0, "next"), op(150.0, 705.0, -30.0, "crossing")];
+        // "a link with query" ends at 200, where the next line (". Mail") starts.
+        assert_eq!(ops_at(&ops, [100.0, 696.0, 200.0, 710.0], 16.0, 0.0), ["own"]);
+        // A turned line takes only the operators along its own direction.
+        assert_eq!(ops_at(&ops, [90.0, 600.0, 260.0, 800.0], 16.0, -30.0), ["crossing"]);
+        assert_eq!(ops_at(&ops, [90.0, 600.0, 260.0, 800.0], 16.0, 330.0), ["crossing"]);
+        // A turned line's box covers the start of the edited run after it ("placerat m" then
+        // "etus nisi nec", bug946506): the edited run's operator is the edited line's.
+        let mut a = item("placerat m", [98.0, 197.0, 540.0, 442.0]);
+        a.angle = -26.57;
+        let lines = [a];
+        let edited_box = [[100.0, 300.0, 600.0, 500.0]];
+        let source = [op(110.0, 360.0, -26.57, "own"), op(500.0, 400.0, -26.57, "etus nisi nec")];
+        let edited = [op(110.0, 360.0, -26.57, "own"), op(500.0, 400.0, -26.57, "etus nisi cen")];
+        assert_eq!(reemitted(&[(0, 0)], (&lines, &lines), (&source, &edited), (&[], &[])), (1, 1));
+        assert_eq!(reemitted(&[(0, 0)], (&lines, &lines), (&source, &edited), (&edited_box, &edited_box)), (1, 0));
     }
 
     #[test]

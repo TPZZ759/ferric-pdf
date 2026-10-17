@@ -18,3 +18,5 @@ hayro-interpret = { version = "0.7", default-features = false }
 # Arabic shaping for text written into PDFs; already in the tree via egui, on the same read-fonts.
 harfrust = "0.12"
 unicode-bidi = "0.3"
+# Reading Arabic presentation forms back as letters (NFKC); already in the tree via pdfcraft-edit.
+unicode-normalization = "0.1"

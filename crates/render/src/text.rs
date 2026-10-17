@@ -653,7 +653,16 @@ pub(crate) fn extract_page(pdf: &Pdf, page: usize, settings: &InterpreterSetting
     interpret_page(p, &mut ctx, &mut dev);
     // A replacement the content never closed ends with the page.
     dev.finish();
-    let glyphs = dev.glyphs;
+    let mut glyphs = dev.glyphs;
+    // Arabic drawn with presentation forms (U+FB50–U+FDFF, U+FE70–U+FEFF) reads as the letters
+    // they show, so copy and search find what a person types; letters only Persian or Urdu use
+    // anywhere on the page keep the forms those languages share with Arabic theirs.
+    let persian = glyphs.iter().any(|g| g.2.text.chars().any(pdfcraft_fonts::persian_or_urdu));
+    for (_, _, g) in &mut glyphs {
+        if let Some(text) = pdfcraft_fonts::normalize_presentation_forms(&g.text, persian) {
+            g.text = text;
+        }
+    }
     // Text on a curved path: glyphs that each continue the previous one's line while the
     // direction turns. Each such run is one line.
     let turned = |u: [f64; 2]| u[0].abs().min(u[1].abs()) > DIRECTION_TOLERANCE;
@@ -1724,6 +1733,22 @@ mod tests {
         // stays after its letter.
         let marked = ligature_pages("3 beginbfchar <61> <0628064E> <62> <0627> <63> <0628> endbfchar", "cba", &["1 0 0 1 100 150"]);
         assert_eq!(extract_page(&marked, 0, &InterpreterSettings::default()).unwrap().plain_text(), "بَاب");
+    }
+
+    #[test]
+    fn arabic_presentation_forms_read_as_letters_in_logical_order() {
+        // "سلام" drawn left to right with presentation forms, as a shaping writer maps its glyphs:
+        // final meem, lam-alef ligature, initial seen. Copy and search get the letters.
+        let forms = ligature_pages("3 beginbfchar <61> <FEE2> <62> <FEFC> <63> <FEB3> endbfchar", "abc", &["1 0 0 1 100 150"]);
+        let text = extract_page(&forms, 0, &InterpreterSettings::default()).unwrap();
+        assert_eq!(text.plain_text(), "سلام");
+        assert_eq!(text.find("سلام"), vec![0..3]);
+        // Forms-A too (Persian peh, isolated), and the yeh fonts share with Persian reads as
+        // Persian on a Persian page.
+        let persian = ligature_pages("2 beginbfchar <61> <FB56> <62> <FBFE> endbfchar", "ba", &["1 0 0 1 100 150"]);
+        assert_eq!(extract_page(&persian, 0, &InterpreterSettings::default()).unwrap().plain_text(), "\u{067E}\u{06CC}");
+        let arabic = ligature_pages("2 beginbfchar <61> <FEE1> <62> <FBFE> endbfchar", "ba", &["1 0 0 1 100 150"]);
+        assert_eq!(extract_page(&arabic, 0, &InterpreterSettings::default()).unwrap().plain_text(), "\u{0645}\u{064A}");
     }
 
     #[test]
