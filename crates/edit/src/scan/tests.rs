@@ -698,7 +698,8 @@ fn ccitt_and_jbig2_scans_are_edited_and_written_back_lossless() {
         let doc = reopen(&doc);
         let (after, dict) = image_pixels(&doc);
         assert_eq!(dict.name(b"Filter"), Some(&b"FlateDecode"[..]), "{filter}");
-        assert!(dict.get(b"DecodeParms").and_then(Object::as_dict).is_some_and(|p| p.int(b"Predictor") == Some(15)));
+        // One bit a pixel: no predictor (it gains nothing on packed samples, and slows drawing).
+        assert!(dict.get(b"DecodeParms").is_none(), "{filter}");
         let (_, outside) = diff(&bits, &after.data, 600, [30, 20, 275, 82]);
         assert_eq!(outside, 0, "{filter}");
         assert!((40..70).all(|y| (44..256).all(|x| after.data[y * 600 + x] == 1)), "{filter}");
