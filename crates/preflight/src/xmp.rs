@@ -91,6 +91,8 @@ pub fn packet(doc: &Document, level: crate::Level) -> String {
     if let Some(d) = info(doc, "ModDate").and_then(|d| iso_date(&d)) {
         props.push_str(&format!("   <xmp:ModifyDate>{d}</xmp:ModifyDate>\n"));
     }
+    let part = level.part();
+    let conf = level.conformance();
     format!(
         "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
 <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
@@ -100,13 +102,12 @@ pub fn packet(doc: &Document, level: crate::Level) -> String {
     xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"\n\
     xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n\
     xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\n\
-   <pdfaid:part>{}</pdfaid:part>\n\
-   <pdfaid:conformance>B</pdfaid:conformance>\n\
+   <pdfaid:part>{part}</pdfaid:part>\n\
+   <pdfaid:conformance>{conf}</pdfaid:conformance>\n\
 {props}  </rdf:Description>\n\
  </rdf:RDF>\n\
 </x:xmpmeta>\n\
-<?xpacket end=\"w\"?>",
-        level.part()
+<?xpacket end=\"w\"?>"
     )
 }
 

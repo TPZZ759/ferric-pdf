@@ -472,10 +472,13 @@ impl Automation {
         if let Some(d) = a.opt_num("dpi")? {
             settings.dpi = d.clamp(72.0, 600.0) as f32;
         }
-        if let Some(l) = a.opt_str("language")? {
-            if !pdfcraft_engine::ocr::LANGUAGES.iter().any(|x| x.0 == l) {
-                return Err(ToolError::InvalidArgs(format!("unsupported language {l:?}")));
-            }
+        if let Some(given) = a.opt_str("language")? {
+            let Some(l) = pdfcraft_engine::ocr::language_code(given) else {
+                return Err(ToolError::InvalidArgs(format!(
+                    "unsupported language {given:?}: use one of {} (aliases such as zh, zh-TW, iw or en-GB also work)",
+                    crate::tools::ocr_language_codes().join(", ")
+                )));
+            };
             // A script pack that isn't installed fails here, not once per page.
             if let Some(m) = pdfcraft_engine::ocr::Models::find()
                 && !m.languages().contains(&l)
@@ -722,7 +725,7 @@ impl Automation {
 
     fn pdfa_level(&self, a: &Args) -> Result<pdfcraft_engine::pdfa::Level> {
         let l = a.opt_str("level")?.unwrap_or("2b");
-        pdfcraft_engine::pdfa::Level::from_id(l).ok_or_else(|| ToolError::InvalidArgs(format!("unknown PDF/A level {l:?} (2b or 3b)")))
+        pdfcraft_engine::pdfa::Level::from_id(l).ok_or_else(|| ToolError::InvalidArgs(format!("unknown PDF/A level {l:?} (2a, 2b, 3a or 3b)")))
     }
 
     pub(crate) fn pdfa_verify(&self, a: &Args) -> Result<Value> {
