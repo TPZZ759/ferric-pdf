@@ -91,6 +91,30 @@ pub(crate) fn owners(w: Writing, installed: &[Script]) -> Vec<Script> {
     if have.is_empty() { vec![Script::Main] } else { have }
 }
 
+/// The writing systems a model's character list holds (its own script, and the Latin and Greek
+/// letters most packs also list), as the installed models' lists have them.
+fn alphabet(model: Script) -> &'static [Writing] {
+    match model {
+        Script::Main => &[Writing::Latin, Writing::Greek, Writing::Cjk],
+        Script::Greek => &[Writing::Greek, Writing::Latin],
+        Script::Hebrew => &[Writing::Hebrew, Writing::Latin],
+        Script::Korean => &[Writing::Hangul, Writing::Latin, Writing::Greek],
+        Script::Cyrillic | Script::EastSlavic => &[Writing::Cyrillic, Writing::Latin, Writing::Greek],
+        Script::Arabic => &[Writing::Arabic, Writing::Latin, Writing::Greek],
+        Script::Devanagari => &[Writing::Devanagari, Writing::Latin, Writing::Greek],
+        Script::Thai => &[Writing::Thai, Writing::Latin, Writing::Greek],
+        Script::Tamil => &[Writing::Tamil, Writing::Latin, Writing::Greek],
+        Script::Telugu => &[Writing::Telugu, Writing::Latin, Writing::Greek],
+    }
+}
+
+/// Whether a word in `w`, in a line read by `model`, stands as read: `model` owns the script, or
+/// the word is in a script `model` cannot write at all ([`alphabet`]), so the model that owns it
+/// put it there (a Russian word a Cyrillic pack read on a Greek page).
+pub(crate) fn stands(w: Writing, model: Script, installed: &[Script]) -> bool {
+    owners(w, installed).contains(&model) || !alphabet(model).contains(&w)
+}
+
 /// Words read with less mean probability than this are read again by the other models.
 pub(crate) const UNSURE: f32 = 0.85;
 /// A line read with less mean confidence than this is read again as a whole…
@@ -260,7 +284,7 @@ pub(crate) fn sure_words(line: &LineRead, model: Script, installed: &[Script]) -
         .filter_map(|w| {
             let (first, last) = (w.first()?, w.last()?);
             let prob = w.iter().map(|g| g.prob).sum::<f32>() / w.len() as f32;
-            let own = writing_of(w.iter().map(|g| g.text.as_str())).is_none_or(|x| owners(x, installed).contains(&model));
+            let own = writing_of(w.iter().map(|g| g.text.as_str())).is_none_or(|x| stands(x, model, installed));
             let (lo, hi) = (first.fu0, last.fu1.max(first.fu0));
             (prob >= UNSURE && own).then_some(((lo, hi), ((lo - margin).max(0.0), (hi + margin).min(1.0))))
         })
@@ -443,7 +467,7 @@ pub(crate) fn merge_span(
     // The first reading's words, but junk it was unsure of in a script its model doesn't own.
     let first: Vec<Reading> = readings(model, &inside, true, |f| f)
         .into_iter()
-        .filter(|r| r.prob >= 0.5 || r.writing.is_none_or(|w| owners(w, installed).contains(&model)))
+        .filter(|r| r.prob >= 0.5 || r.writing.is_none_or(|w| stands(w, model, installed)))
         .collect();
     // A model's own script, or Latin letters (which every pack also reads, a little less well
     // than the main model).
@@ -500,7 +524,9 @@ pub(crate) fn merge_span(
         let t = if x.model == y.model && x.first == y.first { 0.0 } else { tol };
         x.lo < y.hi + t && y.lo < x.hi + t
     };
-    if let Some(c) = whole(model, &inside, candidates, installed, &context) {
+    // The script most of the sure letters around the part are in (of Latin, Greek and Cyrillic).
+    let major = major_writing(&outside);
+    if let Some(c) = whole(model, &inside, candidates, installed, &context, major) {
         let mut glyphs: Vec<Glyph> =
             c.read.glyphs.iter().map(|g| Glyph { text: g.text.clone(), fu0: a + g.fu0 * k, fu1: a + g.fu1 * k, prob: g.prob }).collect();
         // The main model's digits and Latin words go into a script pack's reading, as when the
@@ -523,8 +549,6 @@ pub(crate) fn merge_span(
     // Another reading in a different script about as sure (or surer, when the scripts are both,
     // or neither, among those around) makes a word doubtful; one in a script found around the
     // part is not made doubtful by one in a script that isn't.
-    // The script most of the sure letters around the part are in (of Latin, Greek and Cyrillic).
-    let major = major_writing(&outside);
     let doubtful = |r: &Reading| {
         let Some(rw) = r.writing else { return false };
         others.iter().any(|o| {
@@ -553,7 +577,7 @@ pub(crate) fn merge_span(
     let near = |r: &Reading| {
         line.glyphs.iter().filter(|g| !g.text.trim().is_empty()).any(|g| (g.fu0 + g.fu1) / 2.0 > r.lo - clear && (g.fu0 + g.fu1) / 2.0 < r.hi + clear)
     };
-    let junk = |f: &Reading| f.writing.is_some_and(|w| !owners(w, installed).contains(&model));
+    let junk = |f: &Reading| f.writing.is_some_and(|w| !stands(w, model, installed));
     let fills = |r: &Reading| {
         let under: Vec<&Reading> = first.iter().filter(|f| overlaps(f, r)).collect();
         // A number, not a lone digit that passes for a letter ("1" for "і").
@@ -568,7 +592,7 @@ pub(crate) fn merge_span(
     // where another model read that script there) are as doubtful as another script's.
     let script_read = |w: Writing, r: &Reading| others.iter().any(|o| o.writing == Some(w) && own(o) && overlaps(o, r));
     let weight = |r: &Reading| {
-        let own = r.writing.is_none_or(|w| owners(w, installed).contains(&r.model));
+        let own = r.writing.is_none_or(|w| if r.first { stands(w, r.model, installed) } else { owners(w, installed).contains(&r.model) });
         let mut bonus = match (r.first, own) {
             (true, true) => MARGIN,
             (true, false) => -0.25,
@@ -646,7 +670,14 @@ pub(crate) fn merge_span(
 /// Korean line on a Japanese one), read with at least [`ALTERNATE_MIN`], surer than any other
 /// such reading in another script (see [`merge_span`] on `context`), and either the first read
 /// nothing there, or not in its model's script, or [`MARGIN`] less surely.
-fn whole<'a>(model: Script, inside: &[Glyph], candidates: &'a [Candidate], installed: &[Script], context: &[Writing]) -> Option<&'a Candidate> {
+fn whole<'a>(
+    model: Script,
+    inside: &[Glyph],
+    candidates: &'a [Candidate],
+    installed: &[Script],
+    context: &[Writing],
+    major: Option<Writing>,
+) -> Option<&'a Candidate> {
     /// Mean probability, writing system and the share of the letters in it.
     fn summary(glyphs: &[Glyph]) -> Option<(f32, Option<Writing>, f32, f32)> {
         let shown: Vec<&Glyph> = glyphs.iter().filter(|g| !g.text.trim().is_empty()).collect();
@@ -673,10 +704,22 @@ fn whole<'a>(model: Script, inside: &[Glyph], candidates: &'a [Candidate], insta
             (owners(w, installed).contains(&c.model) && pure >= 0.8 && wordy && prob >= ALTERNATE_MIN).then_some((c, prob, w, extent))
         })
         .collect();
-    let (c, prob, w, extent) = kept.iter().copied().fold(None, |best: Option<(&Candidate, f32, Writing, f32)>, x| match best {
-        Some(b) if b.1 >= x.1 => Some(b),
-        _ => Some(x),
-    })?;
+    let surest = |of: &mut dyn Iterator<Item = (&'a Candidate, f32, Writing, f32)>| {
+        of.fold(None, |best: Option<(&Candidate, f32, Writing, f32)>, x| match best {
+            Some(b) if b.1 >= x.1 => Some(b),
+            _ => Some(x),
+        })
+    };
+    let (mut c, mut prob, mut w, mut extent) = surest(&mut kept.iter().copied())?;
+    // Latin letters that all pass for those of the Cyrillic or Greek line around the part ("py6."
+    // for "руб.") give way to a reading in that script.
+    if let Some(m) = major.filter(|m| *m != w && matches!(m, Writing::Cyrillic | Writing::Greek))
+        && w == Writing::Latin
+        && look_alike_word(&text_of(&c.read.glyphs), m, 1)
+        && let Some(x) = surest(&mut kept.iter().copied().filter(|x| x.2 == m))
+    {
+        (c, prob, w, extent) = x;
+    }
     let rival = kept.iter().any(|(_, op, ow, oe)| {
         *ow != w
             && *oe >= 0.5 * extent
@@ -692,7 +735,7 @@ fn whole<'a>(model: Script, inside: &[Glyph], candidates: &'a [Candidate], insta
     match summary(inside) {
         // The first read nothing, or only digits and punctuation, or not in its model's script.
         None | Some((_, None, _, _)) => Some(c),
-        Some((_, Some(fw), _, _)) if !owners(fw, installed).contains(&model) => Some(c),
+        Some((_, Some(fw), _, _)) if !stands(fw, model, installed) => Some(c),
         Some((fp, _, _, _)) if prob > fp + MARGIN => Some(c),
         _ => None,
     }
@@ -907,6 +950,30 @@ mod tests {
         // A lone digit that passes for a letter does not ("1" for a junk "i").
         let lone = [cand(Script::Hebrew, &[("1", 0.1, 0.97)])];
         assert!(merge_span(Script::Arabic, &line, (0.2, 0.62), &lone, &installed, &[]).is_none());
+    }
+
+    #[test]
+    fn words_the_pages_model_cannot_write_stand_and_cyrillic_beats_its_latin_look_alikes() {
+        let installed = [Script::Main, Script::Greek, Script::Cyrillic];
+        let word =
+            |t: &str, x: f32, p: f32| -> Vec<Glyph> { t.chars().enumerate().map(|(i, c)| g(&c.to_string(), x + i as f32 * 0.04, p)).collect() };
+        // A Russian line on a Greek page: "столица" put in by the Cyrillic pack, then the Greek
+        // model's Latin look-alike "py6." for "руб.".
+        let mut glyphs = word("столица", 0.0, 0.99);
+        glyphs.push(g(" ", 0.5, 1.0));
+        glyphs.extend(word("py6.", 0.6, 0.96));
+        let line = read(glyphs);
+        // The Main model reads "py6." surer than the Cyrillic pack reads "руб.": still, in a
+        // Cyrillic line, the Cyrillic reading replaces the part.
+        let cands = [cand(Script::Main, &[("py6.", 0.1, 0.98)]), cand(Script::Cyrillic, &[("руб.", 0.1, 0.83)])];
+        let (merged, used) = merge_span(Script::Greek, &line, (0.55, 1.0), &cands, &installed, &[]).unwrap();
+        assert_eq!(text(&merged), "столица руб.");
+        assert_eq!(used, vec![Script::Cyrillic]);
+        // Once there, the Cyrillic word stands against a pack's Latin reading of it: the Greek model
+        // cannot write Cyrillic, so the model that owns it put it there.
+        let again = [cand(Script::Greek, &[("py6.", 0.1, 0.98)])];
+        assert!(merge_span(Script::Greek, &merged, (0.55, 1.0), &again, &installed, &[]).is_none());
+        assert!(stands(Writing::Cyrillic, Script::Greek, &installed) && !stands(Writing::Latin, Script::Greek, &installed));
     }
 
     #[test]
