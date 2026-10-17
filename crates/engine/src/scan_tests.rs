@@ -458,10 +458,12 @@ struct TruthLine {
     font: String,
     bold: bool,
     italic: bool,
+    /// The source size in points (on the scan's page), when the truth gives it.
+    size: Option<f64>,
 }
 
 /// A corpus scan's truth, as `truth_tsv.py` writes it: `#dpi N`, then one line per text line
-/// (`x0 y0 x1 y1 TAB font TAB bold TAB italic TAB text`).
+/// (`x0 y0 x1 y1 TAB font TAB bold TAB italic TAB text [TAB size]`).
 fn read_truth(path: &std::path::Path) -> Option<(f64, Vec<TruthLine>)> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut dpi = 300.0;
@@ -475,7 +477,8 @@ fn read_truth(path: &std::path::Path) -> Option<(f64, Vec<TruthLine>)> {
         let [b, font, bold, italic, ..] = f.as_slice() else { continue };
         let r: Vec<f64> = b.split(' ').filter_map(|v| v.parse().ok()).collect();
         let Ok(rect) = <[f64; 4]>::try_from(r) else { continue };
-        lines.push(TruthLine { rect, font: font.to_string(), bold: *bold == "1", italic: *italic == "1" });
+        let size = f.get(5).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v > 0.0);
+        lines.push(TruthLine { rect, font: font.to_string(), bold: *bold == "1", italic: *italic == "1", size });
     }
     Some((dpi, lines))
 }
@@ -634,6 +637,9 @@ fn scan_corpus_report() {
     let (mut fam_n, mut fam_ok) = (0usize, 0usize);
     let mut fam_confusion: std::collections::BTreeMap<(String, String), usize> = Default::default();
     let mut pasted: Vec<(String, f64, f64, f64, u128, u128, bool)> = Vec::new();
+    // Size: per line, the log ratio of the measured size over the truth's (and which line).
+    let mut sizes: Vec<(f64, f64, String)> = Vec::new();
+    let mut false_bold: Vec<String> = Vec::new();
     for name in &names {
         let Some((dpi, truth)) = read_truth(&truth_dir.join(format!("{name}.tsv"))) else { continue };
         let cached = out.join("ocr").join(format!("{name}.pdf"));
@@ -663,7 +669,38 @@ fn scan_corpus_report() {
             let Ok(look) = pdfcraft_edit::scan_look(&doc, 0, i) else { continue };
             let it = t.italic || t.font.contains("Italic") || t.font.contains("Oblique");
             italic[usize::from(it)][usize::from(look.italic)] += 1;
-            bold[usize::from(t.bold || t.font.contains("Bold"))][usize::from(look.weight == pdfcraft_edit::Weight::Bold)] += 1;
+            let tb = t.bold || t.font.contains("Bold");
+            bold[usize::from(tb)][usize::from(look.weight == pdfcraft_edit::Weight::Bold)] += 1;
+            if !tb && look.weight == pdfcraft_edit::Weight::Bold {
+                false_bold.push(format!(
+                    "{name}#{i} {:?} truth {} | stroke/xh {:.4} face {:?} family {:?} dpi {:.0} blur {:.2}",
+                    l.text.chars().take(40).collect::<String>(),
+                    t.font,
+                    look.stroke_xh,
+                    look.face_stroke,
+                    look.family,
+                    look.dpi,
+                    look.blur
+                ));
+            }
+            if let Some(ts) = t.size.filter(|_| look.size.is_finite() && look.size > 0.0) {
+                let o = |v: Option<f64>| v.map_or(f64::NAN, |v| v / ts);
+                if verbose {
+                    eprintln!(
+                        "SIZEFROM	{name}	{i}	{dpi}	{ts:.3}	{:.4}	{:.4}	{:.4}	{:.4}	{}",
+                        look.size / ts,
+                        o(look.size_from[0]),
+                        o(look.size_from[1]),
+                        o(look.size_from[2]),
+                        l.text.chars().take(40).collect::<String>()
+                    );
+                }
+                sizes.push((
+                    (look.size / ts).ln(),
+                    dpi,
+                    format!("{name}#{i} {:?} truth {ts:.2} got {:.2}", l.text.chars().take(40).collect::<String>(), look.size),
+                ));
+            }
             if let Some(k) = font_kind(&t.font) {
                 serif[k][usize::from(look.serif)] += 1;
                 mono[usize::from(k == 2)][usize::from(look.monospace)] += 1;
@@ -703,6 +740,16 @@ fn scan_corpus_report() {
                         format!("{}:{:.4}:{:.4}:{:.4}:{:.4}:{:.4}", f.name, f.width, f.spread, o(f.shape), o(f.letters), o(f.stretch))
                     })
                     .collect();
+                eprintln!(
+                    "WEIGHT	{name}	{i}	{}	{:.5}	{:.5}	{:.5}	{:.4}	{:.0}	{}",
+                    usize::from(t.bold || t.font.contains("Bold")),
+                    look.stroke_xh,
+                    look.face_stroke.map_or(f64::NAN, |f| f[0]),
+                    look.face_stroke.map_or(f64::NAN, |f| f[1]),
+                    look.page_weight.unwrap_or(f64::NAN),
+                    look.dpi,
+                    usize::from(look.weight == pdfcraft_edit::Weight::Bold)
+                );
                 eprintln!(
                     "FAM	{name}	{i}	{}	{}	{:.4}	{:.4}	{:.4}	{}",
                     t.font,
@@ -812,6 +859,42 @@ fn scan_corpus_report() {
     eprintln!("ITALIC confusion (rows truth upright/italic, cols decided upright/italic): {italic:?}");
     eprintln!("ITALIC accuracy: {:.3}", (italic[0][0] + italic[1][1]) as f64 / (both(&italic[0]) + both(&italic[1])).max(1) as f64);
     eprintln!("BOLD confusion (rows truth regular/bold, cols decided regular/bold): {bold:?}");
+    for f in &false_bold {
+        eprintln!("FALSEBOLD {f}");
+    }
+    if !sizes.is_empty() {
+        let mut abs: Vec<f64> = sizes.iter().map(|s| s.0.abs()).collect();
+        abs.sort_by(f64::total_cmp);
+        let n = abs.len() as f64;
+        let bias = sizes.iter().map(|s| s.0).sum::<f64>() / n;
+        let within = |k: f64| abs.iter().filter(|a| **a <= k).count() as f64 / n;
+        eprintln!(
+            "SIZE error (|ln measured/truth|) over {} lines: mean {:.3}, median {:.3}, bias {bias:+.3}, within 5% {:.3}, within 10% {:.3}",
+            abs.len(),
+            abs.iter().sum::<f64>() / n,
+            abs.get(abs.len() / 2).copied().unwrap_or(0.0),
+            within(0.05),
+            within(0.10)
+        );
+        let mut by_dpi: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
+        for s in &sizes {
+            by_dpi.entry(s.1 as i64).or_default().push(s.0);
+        }
+        for (d, v) in &by_dpi {
+            let n = v.len() as f64;
+            eprintln!(
+                "SIZE  dpi {d:>4}: {} lines, mean |err| {:.3}, bias {:+.3}",
+                v.len(),
+                v.iter().map(|e| e.abs()).sum::<f64>() / n,
+                v.iter().sum::<f64>() / n
+            );
+        }
+        let mut worst: Vec<&(f64, f64, String)> = sizes.iter().collect();
+        worst.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+        for w in worst.iter().take(25) {
+            eprintln!("SIZE  worst {:+.3} {}", w.0, w.2);
+        }
+    }
     eprintln!("MONO confusion (rows truth proportional/mono, cols decided proportional/mono): {mono:?}");
     eprintln!("FAMILY match (same look-alike as the source font): {fam_ok}/{fam_n} = {:.3}", fam_ok as f64 / fam_n.max(1) as f64);
     for ((t, g), n) in &fam_confusion {
@@ -823,6 +906,16 @@ fn scan_corpus_report() {
         let ma = pasted.iter().map(|p| if p.6 { p.2 } else { p.1 }).sum::<f64>() / n;
         let picked = pasted.iter().filter(|p| p.6).count();
         eprintln!("PASTED-ON mean over {} edits: vector {mv:.3}, raster {mr:.3}, auto {ma:.3} (raster chosen for {picked})", pasted.len());
+        let med = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        eprintln!(
+            "PASTED-ON median: vector {:.3}, raster {:.3}, auto {:.3}",
+            med(pasted.iter().map(|p| p.1).collect()),
+            med(pasted.iter().map(|p| p.2).collect()),
+            med(pasted.iter().map(|p| if p.6 { p.2 } else { p.1 }).collect())
+        );
         for p in &pasted {
             eprintln!(
                 "PASTED  {:<48} dpi {:>4} vector {:.3} raster {:.3} auto={} ({} ms / {} ms)",

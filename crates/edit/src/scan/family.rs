@@ -83,6 +83,11 @@ pub(crate) struct Scored {
     pub score: f64,
 }
 
+/// Pixels along a line's frame per pixel across it for the same length on the page.
+fn aspect(frame: &Frame) -> f64 {
+    if frame.aspect.is_finite() && frame.aspect > 0.0 { frame.aspect } else { 1.0 }
+}
+
 /// The face's x-height (em): the top of its `x`.
 pub(crate) fn x_height(face: &Face) -> f64 {
     face.glyph('x').map(|g| g.bbox[3] / 1000.0).filter(|v| *v > 0.2 && *v < 1.0).unwrap_or(0.5)
@@ -146,7 +151,8 @@ fn scan_canvas(r: &Raster, frame: &Frame, m: &Measure, ink0: f64, cols: usize, c
     for row in 0..rows {
         let up = (ROWS_UP as f64 - row as f64 - 0.5) * cell;
         for c in 0..cols {
-            let s = ink0 + (c as f64 + 0.5 - PAD as f64) * cell;
+            // Cells are square on the page: on oblong pixels, more pixels along than across.
+            let s = ink0 + (c as f64 + 0.5 - PAD as f64) * cell * aspect(frame);
             let p = frame.at(s, m.t_at(s, m.base_t + up));
             if let (Some(l), Some(v)) = (lum_at(r, p), out.get_mut(row * cols + c)) {
                 *v = ((m.bg_lum - l) / contrast).clamp(0.0, 1.0);
@@ -180,7 +186,7 @@ fn face_canvas(face: &Face, text: &str, cols: usize, (stretch, tall): (f64, f64)
         pen += g.advance;
     }
     let placed: Vec<Placed> = glyphs.iter().zip(&placed).map(|(g, m)| Placed { glyph: g, to_px: *m }).collect();
-    let look = InkLook { blur, stroke: None, origin: [0.0, ROWS_UP as f64], up: [0.0, -1.0], band: (0.0, 0.0) };
+    let look = InkLook { blur, stroke: None, own: None, origin: [0.0, ROWS_UP as f64], up: [0.0, -1.0], band: (0.0, 0.0) };
     let grid = ink::coverage(&placed, &look, cols, rows)?;
     let mut out = vec![0f32; cols * rows];
     for gy in 0..grid.h {
@@ -252,7 +258,7 @@ const WIDTH_WEIGHT: f64 = 0.5;
 const SPREAD_WEIGHT: f64 = 4.0;
 const WHOLE_WEIGHT: f64 = 1.0;
 const LETTER_WEIGHT: f64 = 1.0;
-const KIND_PRIOR: f64 = 0.1;
+const KIND_PRIOR: f64 = 0.15;
 const MONO_PRIOR: f64 = -0.05;
 
 /// The families of [`CANDIDATES`] that `kinds` allows (the first the kind the letters read as),
@@ -281,8 +287,10 @@ pub(crate) fn rank(
     for &(name, kind) in CANDIDATES.iter().filter(|(_, k)| kinds.contains(k)) {
         let Some(face) = load(name, bold, italic) else { continue };
         let xh = x_height(&face);
-        let mut ratios: Vec<f64> =
-            measured.iter().filter_map(|w| ink_width(&face, &w.text).map(|e| ((w.ink.1 - w.ink.0) / (e * xh_px / xh)).ln())).collect();
+        let mut ratios: Vec<f64> = measured
+            .iter()
+            .filter_map(|w| ink_width(&face, &w.text).map(|e| ((w.ink.1 - w.ink.0) / aspect(frame) / (e * xh_px / xh)).ln()))
+            .collect();
         let Some(width) = median(&mut ratios.clone()) else { continue };
         let mut dev: Vec<f64> = ratios.iter_mut().map(|v| (*v - width).abs()).collect();
         let spread = if dev.len() >= 3 { median(&mut dev).unwrap_or(0.0) } else { 0.0 };
@@ -295,11 +303,13 @@ pub(crate) fn rank(
     // Shapes, for the best few.
     let cell = xh_px / CELLS_XH;
     let blur = (m.blur.unwrap_or(0.6) / cell).max(0.35);
+    // Widths along the line in pixels across it (oblong pixels: a fax has twice as many along).
+    let k_along = aspect(frame);
     let sample = shape_words(words);
     let canvases: Vec<(&LineWord, usize, Vec<f32>)> = sample
         .iter()
         .filter_map(|w| {
-            let cols = (((w.ink.1 - w.ink.0) / cell).ceil() as usize).checked_add(2 * PAD)?;
+            let cols = (((w.ink.1 - w.ink.0) / k_along / cell).ceil() as usize).checked_add(2 * PAD)?;
             (cols <= MAX_COLS).then(|| (*w, cols, scan_canvas(r, frame, m, w.ink.0, cols, cell)))
         })
         .collect();
@@ -312,7 +322,7 @@ pub(crate) fn rank(
             // as wide as the ink.
             let mut best: Option<(f64, f64, f64)> = None;
             for &tall in &TALL {
-                let stretch = (((w.ink.1 - w.ink.0) / cell) / (tall * e * CELLS_XH / xh)).clamp(0.6, 1.6);
+                let stretch = (((w.ink.1 - w.ink.0) / k_along / cell) / (tall * e * CELLS_XH / xh)).clamp(0.6, 1.6);
                 let Some((t, spans)) = face_canvas(face, &w.text, *cols, (stretch, tall), blur) else { continue };
                 let Some(whole) = best_correlation(scan, &t, *cols, (0, *cols)) else { continue };
                 // Letter by letter, each free to sit a little apart from where its advance puts it.
@@ -345,46 +355,94 @@ pub(crate) fn rank(
     scored.into_iter().map(|(s, _)| s).collect()
 }
 
-/// X-height (pixels) faces are drawn at to read their own stroke.
-const STROKE_XH: f64 = 40.0;
-
-/// How heavy `face` draws `text`: its strokes' thickness over its x-height, read the way the
-/// scan's are ([`super::look::measure`]: the median horizontal run of ink across the middle half
-/// of the x-height band). `None` when the face lacks a letter or draws nothing there.
-pub(crate) fn face_stroke(face: &Face, text: &str) -> Option<f64> {
-    let text: String = text.chars().filter(|c| !c.is_whitespace()).take(24).collect();
-    let em = STROKE_XH / x_height(face);
+/// `text` drawn in `face` at an x-height of `xh` pixels, softened by `blur` (σ, pixels), on a
+/// fresh canvas: the coverage grid and the baseline's row.
+fn face_grid(face: &Face, text: &str, max_chars: usize, xh: f64, blur: f64) -> Option<(ink::Grid, f64)> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).take(max_chars).collect();
+    let em = xh / x_height(face);
     let glyphs: Vec<GlyphPath> = text.chars().map(|c| face.glyph(c)).collect::<Option<_>>()?;
-    let base = 2.0 * STROKE_XH;
-    let mut pen = 4.0;
+    let base = 2.0 * xh + 4.0;
+    let mut pen = 4.0 + 3.0 * blur;
     let mut placed = Vec::with_capacity(glyphs.len());
     for g in &glyphs {
         placed.push(Matrix([em / 1000.0, 0.0, 0.0, -em / 1000.0, pen, base]));
         pen += g.advance * em;
     }
     let placed: Vec<Placed> = glyphs.iter().zip(&placed).map(|(g, m)| Placed { glyph: g, to_px: *m }).collect();
-    let look = InkLook { blur: 0.0, stroke: None, origin: [0.0, base], up: [0.0, -1.0], band: (0.0, 0.0) };
-    let w = (pen + 8.0).ceil() as usize;
-    let grid = ink::coverage(&placed, &look, w, (3.0 * STROKE_XH) as usize)?;
+    let look = InkLook { blur, stroke: None, own: None, origin: [0.0, base], up: [0.0, -1.0], band: (0.0, 0.0) };
+    let w = (pen + 8.0 + 3.0 * blur).ceil() as usize;
+    Some((ink::coverage(&placed, &look, w, (3.0 * xh + 8.0).ceil() as usize)?, base))
+}
+
+/// The top of `text`'s tall letters in `face` (em), read the way the scan's are
+/// ([`super::look::measure`]: each column's ink followed up without a gap from the top of its ink
+/// in the x-height band, the median over the columns that rise well above it), so a dot, an
+/// accent or a short stem (a t) counts as it does in the scan. `None` when the face lacks a
+/// letter or too few columns rise.
+pub(crate) fn face_tall(face: &Face, text: &str) -> Option<f64> {
+    let (grid, base) = face_grid(face, text, 40, STROKE_XH, 0.0)?;
+    let ink = |x: usize, y: usize| grid.v.get(y * grid.w + x).is_some_and(|v| *v >= 0.5);
+    let t_of = |y: usize| base - (grid.y0 as f64 + y as f64 + 0.5);
+    let rows: Vec<usize> = (0..grid.h).collect();
+    let cols: Vec<usize> = (0..grid.w).collect();
+    let top = super::look::tall_top(&rows, &cols, &|y, x| ink(x, y), &|y, _| t_of(y), 1.0, (0.0, STROKE_XH))?;
+    Some(top / (STROKE_XH / x_height(face)))
+}
+
+/// X-height (pixels) faces are drawn at to read their own stroke.
+pub(crate) const STROKE_XH: f64 = 40.0;
+
+/// How heavy `face` draws `text`, read the way the scan's strokes are read
+/// ([`super::look::measure`]) on the scan's own pixels: drawn at the line's x-height (`xh_px`,
+/// at most [`STROKE_XH`]) and softened by its blur (`blur`, σ in pixels on top of a pixel's
+/// area), the median ink of the horizontal runs darker than half its cores across the middle
+/// half of the x-height band, in units of its cores' darkness, over the x-height. On a coarse or
+/// soft scan, counters close and thin strokes pale as they do in the scan, so a regular face
+/// reads as the scan's regular letters do. `None` when the face lacks a letter or draws nothing
+/// there.
+pub(crate) fn face_stroke(face: &Face, text: &str, xh_px: f64, blur: f64) -> Option<f64> {
+    if !(xh_px.is_finite() && xh_px > 0.0 && blur.is_finite()) {
+        return None;
+    }
+    let xh = xh_px.clamp(3.0, STROKE_XH);
+    let blur = blur.max(0.0) * xh / xh_px;
+    let (grid, base) = face_grid(face, text, 24, xh, blur)?;
+    // The cores: the darkest tenth of the ink; ink is what is darker than half of them, and the
+    // ink's colour the median of what is within three quarters of them.
+    let mut ink: Vec<f32> = grid.v.iter().copied().filter(|v| *v > INK_FLOOR).collect();
+    if ink.is_empty() {
+        return None;
+    }
+    ink.sort_by(f32::total_cmp);
+    let core = ink.get(ink.len() * 9 / 10).copied().unwrap_or(1.0);
+    let threshold = (core / 2.0).max(0.75 * INK_FLOOR);
+    let strong: Vec<f32> = ink.iter().copied().filter(|v| *v >= 0.75 * core).collect();
+    let full = strong.get(strong.len() / 2).copied().unwrap_or(core).max(1e-3);
     let mut runs: Vec<f64> = Vec::new();
     for gy in 0..grid.h {
-        let y = grid.y0 as f64 + gy as f64 + 0.5;
-        let t = base - y;
-        if !(0.25 * STROKE_XH..=0.75 * STROKE_XH).contains(&t) {
+        let t = base - (grid.y0 as f64 + gy as f64 + 0.5);
+        if !(0.25 * xh..=0.75 * xh).contains(&t) {
             continue;
         }
-        let mut run = 0usize;
+        let cov = |x: usize| f64::from((grid.v.get(gy * grid.w + x).copied().unwrap_or(0.0) / full).clamp(0.0, 1.0));
+        let on = |x: usize| grid.v.get(gy * grid.w + x).is_some_and(|v| *v > threshold);
+        let mut run: Option<usize> = None;
         for gx in 0..=grid.w {
-            if grid.v.get(gy * grid.w + gx).is_some_and(|v| *v >= 0.5) && gx < grid.w {
-                run += 1;
-            } else if run > 0 {
-                runs.push(run as f64);
-                run = 0;
+            match (gx < grid.w && on(gx), run) {
+                (true, None) => run = Some(gx),
+                (false, Some(start)) => {
+                    runs.push((start.saturating_sub(1)..=gx.min(grid.w.saturating_sub(1))).map(cov).sum::<f64>().max(0.25));
+                    run = None;
+                }
+                _ => {}
             }
         }
     }
     if runs.len() < 4 {
         return None;
     }
-    median(&mut runs).map(|r| r / STROKE_XH)
+    median(&mut runs).map(|r| r / xh)
 }
+
+/// Coverage below this is paper to [`face_stroke`] (as a scan's pixels within its noise are).
+const INK_FLOOR: f32 = 0.11;
