@@ -1268,3 +1268,36 @@ fn cached_appearances_are_reused_while_annotations_are_unchanged() {
     assert!(!a.is_empty());
     assert_eq!(a, b, "the reused appearance is byte-identical");
 }
+
+/// The same reference can name another annotation from one refresh to the next (a rewritten
+/// file renumbers its objects, and undo brings the old numbers back): the cache serves an
+/// appearance only for the dictionary it was drawn from, never for a different one.
+#[test]
+fn cached_appearances_are_not_served_for_another_annotation_under_the_same_reference() {
+    let mut doc = fixture();
+    let idx = add_annotation(&mut doc, &new(0, Shape::Note { at: [100.0, 700.0], icon: NoteIcon::Comment }), &meta("cache")).expect("adds");
+    let page = page_refs(&doc).unwrap()[0];
+    let r = annots(&doc, page)[idx].as_ref().expect("indirect");
+    doc.update_dict(r, |d| {
+        d.remove(b"AP");
+    })
+    .expect("strips");
+    let mut cache = AppearanceCache::default();
+    let note = with_missing_appearances_cached(&doc, &mut cache).expect("builds");
+    let note_look = ap_content(&note, &list(&note, 0)[idx]);
+    // The same reference now holds a different annotation.
+    doc.update_dict(r, |d| {
+        d.set(b"Subtype".to_vec(), Object::name("Square"));
+        d.set(b"Rect".to_vec(), Object::Array([100.0, 600.0, 200.0, 650.0].iter().map(|v| Object::Real(*v)).collect()));
+        d.set(b"C".to_vec(), Object::Array([1.0, 0.0, 0.0].iter().map(|v| Object::Real(*v)).collect()));
+    })
+    .expect("replaces");
+    let square = with_missing_appearances_cached(&doc, &mut cache).expect("rebuilds");
+    assert_eq!((cache.builds(), cache.hits()), (2, 0), "the changed dictionary is drawn again");
+    let square_look = ap_content(&square, &list(&square, 0)[idx]);
+    assert_ne!(square_look, note_look);
+    // Unchanged since: the entry now belongs to the square and is reused.
+    let again = with_missing_appearances_cached(&doc, &mut cache).expect("reuses");
+    assert_eq!((cache.builds(), cache.hits()), (2, 1));
+    assert_eq!(ap_content(&again, &list(&again, 0)[idx]), square_look);
+}

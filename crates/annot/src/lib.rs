@@ -1340,13 +1340,18 @@ fn apply_appearance(doc: &mut Document, r: ObjRef, d: &Dict, stream: Stream) -> 
 /// A content edit (moving a paragraph, retyping text, …) leaves every annotation dictionary
 /// alone, but the display copy is rebuilt from the edited document on every refresh: without
 /// this cache each refresh redrew every appearance (27k on one CAD file, ~0.7 s per edit
-/// commit). Entries are keyed by annotation reference; object numbers are never reused within
-/// a document lineage, so an entry stays valid until an annotation edit runs. Callers clear
-/// the cache on any refresh that may change annotations (comments, structural and full
-/// refreshes) and keep it for content-only ones.
+/// commit). Entries are keyed by annotation reference and remember the dictionary they were
+/// drawn from, and an entry is served only for an equal dictionary: the appearance is a pure
+/// function of that dictionary, so a hit is always the appearance a rebuild would draw. The
+/// reference alone is not enough, because the document behind it can change under the cache
+/// without an annotation edit: Save As rewrites the file with new object numbers, while undo
+/// and redo bring back states that still use the old ones, so a reference can name another
+/// annotation (or none) from one refresh to the next. Callers also clear the cache on any
+/// refresh that may change annotations (comments, structural and full refreshes) and keep it
+/// for content-only ones.
 #[derive(Clone, Debug, Default)]
 pub struct AppearanceCache {
-    entries: std::collections::HashMap<ObjRef, Stream>,
+    entries: std::collections::HashMap<ObjRef, (Dict, Stream)>,
     bytes: usize,
     hits: u64,
     builds: u64,
@@ -1361,20 +1366,26 @@ impl AppearanceCache {
         *self = Self::default();
     }
 
-    fn get(&mut self, r: ObjRef) -> Option<Stream> {
-        let stream = self.entries.get(&r)?.clone();
+    /// The appearance drawn for `r` from a dictionary equal to `d`, if cached.
+    fn get(&mut self, r: ObjRef, d: &Dict) -> Option<Stream> {
+        let (drawn_from, stream) = self.entries.get(&r)?;
+        if drawn_from != d {
+            return None;
+        }
+        let stream = stream.clone();
         self.hits += 1;
         Some(stream)
     }
 
-    fn insert(&mut self, r: ObjRef, stream: &Stream) {
+    fn insert(&mut self, r: ObjRef, d: &Dict, stream: &Stream) {
         self.builds += 1;
         if self.entries.len() >= 1_000_000 {
             self.clear();
         }
         if self.bytes.saturating_add(stream.raw.len()) <= Self::MAX_BYTES {
             self.bytes += stream.raw.len();
-            self.entries.insert(r, stream.clone());
+            // A stale entry for the same reference (its dictionary changed) is replaced.
+            self.entries.insert(r, (d.clone(), stream.clone()));
         }
         // Else over budget: keep serving the entries already cached instead of growing.
     }
@@ -1414,13 +1425,13 @@ pub fn with_missing_appearances_cached(doc: &Document, cache: &mut AppearanceCac
             if has_normal {
                 continue;
             }
-            if let Some(stream) = cache.get(r) {
+            if let Some(stream) = cache.get(r, &d) {
                 // Fails only when `r` isn't a dictionary, which the cached build ruled out.
                 apply_appearance(copy.get_or_insert_with(|| doc.clone()), r, &d, stream).ok();
                 continue;
             }
             let Some(stream) = build_appearance(doc, &d) else { continue };
-            cache.insert(r, &stream);
+            cache.insert(r, &d, &stream);
             // Fails only when `r` isn't a dictionary, which the build just ruled out.
             apply_appearance(copy.get_or_insert_with(|| doc.clone()), r, &d, stream).ok();
         }

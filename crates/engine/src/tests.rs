@@ -3629,6 +3629,84 @@ fn comments_without_appearances_are_drawn_but_not_saved() {
     }
 }
 
+/// A one-page document with the annotation `annot` and a small green square after it on the page
+/// (neither has an `/AP`). The two are stored in the opposite order, and behind an unreferenced
+/// object: a full rewrite (Save As) numbers objects as it meets them, so `annot` (object 6) is
+/// renumbered 5 and the square (object 5) 6, and each reference then names the other annotation.
+fn bare_annotation_document(annot: &str) -> Arc<Vec<u8>> {
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 200 200] >>".into(),
+        "<< /Unreferenced true >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 5 0 R] /Resources << /Font << /Helv 7 0 R >> >> >>".into(),
+        "<< /Type /Annot /F 4 /Subtype /Square /Rect [5 185 25 199] /IC [0 0.6 0] /C [0 0.6 0] >>".into(),
+        format!("<< /Type /Annot /F 4 {annot} >>"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        bytes.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    Arc::new(bytes)
+}
+
+/// Annotations without an appearance stream are drawn from their dictionaries for display only.
+/// Saving a copy (Save As, a full rewrite that renumbers objects) and then undoing an earlier
+/// edit brings back the state with the old numbers; the display appearances cached under the
+/// new numbers must not be used for it (the Line annotation of `issue13447.pdf` vanished).
+/// Every such annotation draws the same before the save, after it and after the undo, and the
+/// saved file still carries none of them.
+#[test]
+fn annotations_without_appearances_draw_the_same_after_save_as_and_undo() {
+    let rect = "/Rect [20 20 180 180] /C [0 0.2 1]";
+    let quads = "/QuadPoints [30 150 150 150 30 130 150 130]";
+    let cases: Vec<(&str, String)> = vec![
+        ("Line", format!("/Subtype /Line {rect} /L [30 30 170 170] /BS << /W 6 /S /S >> /LE [/None /None]")),
+        ("Line with arrows", format!("/Subtype /Line {rect} /L [30 30 170 170] /BS << /W 3 >> /LE [/OpenArrow /ClosedArrow]")),
+        ("Square", format!("/Subtype /Square {rect} /IC [1 0.8 0.2] /BS << /W 4 >>")),
+        ("Circle", format!("/Subtype /Circle {rect} /IC [0.8 1 0.2] /BS << /W 4 >>")),
+        ("Polygon", format!("/Subtype /Polygon {rect} /Vertices [30 30 170 40 100 170] /IC [1 0.5 0.5] /BS << /W 3 >>")),
+        ("PolyLine", format!("/Subtype /PolyLine {rect} /Vertices [30 30 100 170 170 40] /BS << /W 5 >>")),
+        ("Ink", format!("/Subtype /Ink {rect} /InkList [[30 30 100 150 170 30]] /BS << /W 4 >>")),
+        ("FreeText", format!("/Subtype /FreeText {rect} /Contents (Box) /DA (/Helv 14 Tf 0 0 1 rg) /Border [0 0 1]")),
+        ("Highlight", format!("/Subtype /Highlight {rect} {quads} /C [1 1 0]")),
+        ("Underline", format!("/Subtype /Underline {rect} {quads} /C [1 0 0]")),
+        ("StrikeOut", format!("/Subtype /StrikeOut {rect} {quads} /C [1 0 0]")),
+        ("Squiggly", format!("/Subtype /Squiggly {rect} {quads} /C [0 0.6 0]")),
+        ("Text", "/Subtype /Text /Rect [30 150 50 170] /C [1 0.8 0] /Contents (Note)".to_string()),
+    ];
+    for (name, annot) in cases {
+        let original = bare_annotation_document(&annot);
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("bare.pdf", None, original, None).expect("opens");
+        let before = shown(&s, id, 0);
+        let inked = before.rgba.as_chunks::<4>().0.iter().filter(|p| p[..3] != [255, 255, 255]).count();
+        assert!(inked > 100, "{name}: drawn from its dictionary ({inked} px)");
+        // A content edit (which keeps the cached appearances), then Save As and an undo.
+        let note = AddedText { rect: [20.0, 5.0, 180.0, 18.0], text: "Added note".into(), ..Default::default() };
+        s.apply(id, Edit::AddText { page: 0, text: note }).unwrap();
+        let edited = shown(&s, id, 0);
+        let saved = s.save_full_bytes(id).unwrap();
+        s.mark_saved(id, saved.clone(), Some("/tmp/out/bare.pdf".into())).unwrap();
+        assert!(shown(&s, id, 0).rgba == edited.rgba, "{name}: the page looks the same after saving");
+        s.undo(id).unwrap();
+        assert!(shown(&s, id, 0).rgba == before.rgba, "{name}: the page looks the same after saving and undoing");
+        s.redo(id).unwrap();
+        assert!(shown(&s, id, 0).rgba == edited.rgba, "{name}: the page looks the same after saving, undoing and redoing");
+        // Saving writes no appearance for it: the file still needs one.
+        let reopened = pdfcraft_cos::Document::open(saved).unwrap();
+        assert!(pdfcraft_annot::with_missing_appearances(&reopened).is_some(), "{name}: saved without /AP");
+    }
+}
+
 /// Titles a browser writes for a blank page or a pop-up name no document; real titles stay.
 #[test]
 fn placeholder_titles_are_recognised() {
