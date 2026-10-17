@@ -759,6 +759,8 @@ const STOP_TALL: f32 = 0.25;
 const STOP_BASELINE: f32 = 0.1;
 /// …and this close to the word it ends.
 const STOP_NEAR: f32 = 0.8;
+/// A dot this close to a letter read (a fraction of the line height) may be the letter's own.
+const STOP_LETTER: f32 = 0.12;
 
 /// Put back the full stops a model left unread: a small dot of ink on the line's baseline, clear of
 /// every character read and close to a word (Arabic models give a full stop too little
@@ -807,8 +809,13 @@ pub(crate) fn add_full_stops(line: &mut LineRead) {
         if bw > STOP_WIDE * h || bh > STOP_TALL * h || (f32::from(bottom) - base).abs() > STOP_BASELINE * h {
             continue;
         }
-        // Read already (a glyph is read within a quarter of a line height of where it is).
-        if shown.iter().any(|(_, c)| (c - centre).abs() < 0.25 * h + bw / 2.0) {
+        // Read already: punctuation read within a quarter of a line height of where it is, or a
+        // letter (whose dot it may be) within an eighth.
+        let near = |(i, c): &(usize, f32)| {
+            let letter = line.glyphs.get(*i).is_some_and(|g| g.text.chars().any(char::is_alphanumeric));
+            (c - centre).abs() < if letter { STOP_LETTER } else { 0.25 } * h + bw / 2.0
+        };
+        if shown.iter().any(near) {
             continue;
         }
         let Some(&(j, c)) = shown.iter().min_by(|a, b| (a.1 - centre).abs().total_cmp(&(b.1 - centre).abs())) else { continue };
@@ -1865,6 +1872,17 @@ mod tests {
             add_full_stops(&mut l);
             assert_eq!(text(&l), "با بم", "{dot:?} {rows:?}");
         }
+        // The word's last letter read close to the dot (the model ran the next word on over it,
+        // "اذهملاعلاب" for "بالعالم. هذا") doesn't make it read; a full stop read there does.
+        let close = vec![g("ب", 70), g("ا", 110), space(150), g("ب", 175), g("م", 230)];
+        let mut l = LineRead { glyphs: close.clone(), ..line(rows_with(w, &[(60, 140), (180, 260)], (165, 170), (32, 36))) };
+        add_full_stops(&mut l);
+        assert_eq!(text(&l), "با .بم");
+        let mut read = close;
+        read.insert(3, g(".", 160));
+        let mut l = LineRead { glyphs: read, ..line(rows_with(w, &[(60, 140), (180, 260)], (165, 170), (32, 36))) };
+        add_full_stops(&mut l);
+        assert_eq!(text(&l), "با .بم");
         // Latin words keep what their model read.
         let mut latin =
             LineRead { glyphs: vec![g("a", 190), g("b", 230)], rows: rows_with(w, &[(180, 260)], (165, 170), (32, 36)), ..LineRead::default() };
