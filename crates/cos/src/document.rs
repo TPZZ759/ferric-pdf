@@ -1276,7 +1276,16 @@ impl Document {
                     .keys()
                     .copied()
                     .find(|n| matches!(self.try_get(*n).as_deref(), Ok(Object::Dict(d)) if d.name(b"Type") == Some(b"Catalog")));
-                let Some(c) = catalog else { return Err(CosError::Syntax { offset: 0, detail: "no document catalog found".into() }) };
+                let c = match (catalog, other_root.take()) {
+                    (Some(c), other) => {
+                        other_root = other;
+                        c
+                    }
+                    // No catalog anywhere: keep the trailer as written (an FDF file's /Root is
+                    // its `<< /FDF … >>` dictionary).
+                    (None, Some(t)) => return self.finish_reconstruct(t, log),
+                    (None, None) => return Err(CosError::Syntax { offset: 0, detail: "no document catalog found".into() }),
+                };
                 let mut t = other_root.unwrap_or_default();
                 if t.reference(b"Root").is_some() {
                     log.push(format!("the trailer's /Root is not a catalog; using the catalog in object {c}"));
@@ -1285,7 +1294,10 @@ impl Document {
                 t
             }
         };
-        let mut trailer = trailer;
+        self.finish_reconstruct(trailer, log)
+    }
+
+    fn finish_reconstruct(&mut self, mut trailer: Dict, log: &mut Vec<String>) -> Result<(), CosError> {
         for k in [&b"Prev"[..], b"XRefStm"] {
             trailer.remove(k);
         }
@@ -1786,6 +1798,10 @@ mod tests {
         assert_eq!(doc.root(), Some(ObjRef::new(2, 0)), "{:?}", doc.repair_log());
         assert_eq!(doc.trailer().reference(b"Info"), Some(ObjRef::new(1, 0)));
         assert!(doc.repair_log().iter().any(|l| l.contains("not a catalog")), "{:?}", doc.repair_log());
+        // Without any catalog the trailer is kept as written: an FDF file's /Root is its FDF dictionary.
+        let fdf = build(&["<< /FDF << /Fields [] >> >>"], "/Root 1 0 R");
+        let doc = Document::open(Arc::new(fdf)).unwrap();
+        assert_eq!(doc.root(), Some(ObjRef::new(1, 0)));
     }
 
     /// PDFBOX-3148 (fuzzed): the catalog is fine but the cross-reference data lists the page
