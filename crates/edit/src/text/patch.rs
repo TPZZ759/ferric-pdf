@@ -4,9 +4,15 @@
 //! rewritten, new words take the style of the run they are typed into, and every other operator
 //! of the page stays byte for byte. An unchanged line changes nothing.
 //!
+//! Vertical lines are patched too: in a font written vertically (`/WMode 1`) advances run down
+//! the column, and a column retyped with as many characters keeps every glyph in its place
+//! ([`patch_slots`]). A word moved here from another run may be drawn in the fonts it was drawn in
+//! ([`WordFont::more`]), and spaces drawn on their own that a longer word runs over go to its end.
+//!
 //! A patch is refused (`None`, and the caller rewrites the line instead) when the line runs right
-//! to left or vertically, when a new word needs a glyph its run's font lacks, when the text it
-//! reads would not round-trip, or when a longer run would run into text placed after it.
+//! to left and needs shaping, when a new word needs a glyph no font of its run (or the page, for a
+//! moved word) has, when the text it reads would not round-trip, or when a longer run would run
+//! into text placed after it.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -344,6 +350,8 @@ pub(super) struct WordFont {
     pub(super) name: String,
     pub(super) size: f64,
     pub(super) glyphs: Vec<(Vec<u8>, f64)>,
+    /// The rest of the word, in further fonts (a word moved here keeps the fonts it was drawn in).
+    pub(super) more: Vec<WordFont>,
 }
 
 /// Finds a font for a word its run (`Shown`) can't show; `None` when there is none.
@@ -619,7 +627,9 @@ fn patch_steps(
         let Some(s) = by_op.get(&u.op).copied() else { continue };
         let Some((_, m)) = s.state.font.as_ref() else { continue };
         if encode(m, used.get(&u.op), &u.text).is_none() {
-            let word = fallback(s, &u.text).filter(|w| w.vertical == s.vertical).ok_or("the run's font lacks a glyph")?;
+            let word = fallback(s, &u.text)
+                .filter(|w| w.vertical == s.vertical && w.more.iter().all(|m| m.vertical == s.vertical))
+                .ok_or("the run's font lacks a glyph")?;
             other_font.insert(si, word);
         }
     }
@@ -664,17 +674,22 @@ fn patch_steps(
                 // Set in the other font at its size, then the run's own font again.
                 let ts = &run.shown.state;
                 let own = ts.font.as_ref().map(|(name, _)| String::from_utf8_lossy(name).into_owned()).unwrap_or_default();
-                push(Kind::Font(word.name.clone(), word.size), String::new(), 0.0);
-                for (n, (g, em)) in word.glyphs.iter().enumerate() {
-                    if n > 0 && tracking.abs() >= 0.5 {
-                        push(
-                            Kind::Number(pdfcraft_content::num(tracking)),
-                            String::new(),
-                            run.number_advance(tracking) * word.size / ts.size.max(1e-9),
-                        );
+                let mut n = 0usize;
+                for segment in std::iter::once(word).chain(&word.more) {
+                    push(Kind::Font(segment.name.clone(), segment.size), String::new(), 0.0);
+                    for (g, em) in &segment.glyphs {
+                        if n > 0 && tracking.abs() >= 0.5 {
+                            push(
+                                Kind::Number(pdfcraft_content::num(tracking)),
+                                String::new(),
+                                run.number_advance(tracking) * segment.size / ts.size.max(1e-9),
+                            );
+                        }
+                        let adv =
+                            if run.shown.vertical { em * segment.size - ts.char_spacing } else { (em * segment.size + ts.char_spacing) * ts.scale };
+                        push(Kind::Glyph(g.clone()), String::new(), adv);
+                        n += 1;
                     }
-                    let adv = if run.shown.vertical { em * word.size - ts.char_spacing } else { (em * word.size + ts.char_spacing) * ts.scale };
-                    push(Kind::Glyph(g.clone()), String::new(), adv);
                 }
                 push(Kind::Font(own, ts.size), String::new(), 0.0);
                 continue;
@@ -794,8 +809,13 @@ fn patch_steps(
         // Each operator's advance as the page shows it.
         let mut olds: HashMap<usize, f64> = HashMap::new();
         let mut leads: HashMap<usize, f64> = HashMap::new();
+        // Operators that show only spaces: nothing is drawn there for a word to run into.
+        let mut blank: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for &oi in line.ops.iter().filter(|oi| by_op.contains_key(oi)) {
             let now: Vec<&Unit> = per_op.remove(&oi).unwrap_or_default();
+            if !now.is_empty() && now.iter().all(|u| u.is_space() || u.is_kern()) {
+                blank.insert(oi);
+            }
             leads.insert(oi, now.iter().take_while(|u| matches!(u.kind, Kind::Number(_))).map(|u| u.adv).sum());
             let before: Vec<&Unit> = units.iter().filter(|u| u.op == oi && !matches!(u.kind, Kind::Join)).collect();
             advances.insert(oi, (!now.is_empty()).then(|| now.iter().map(|u| u.adv).sum()));
@@ -829,13 +849,27 @@ fn patch_steps(
                 moved.insert(b_op, by);
             }
         }
-        match fits(line, ops, by_op, (&olds, &advances), &leads, &moved) {
+        match fits(line, ops, by_op, (&olds, &advances), &leads, (&moved, &blank)) {
             // A right-to-left line keeps its right edge: one that would end elsewhere is laid out
             // again (from the right).
-            Ok(right) if line.rtl && (right - line.origin.frame.u[1]).abs() > line.size.max(1.0) * 0.05 => {
+            Ok((right, _)) if line.rtl && (right - line.origin.frame.u[1]).abs() > line.size.max(1.0) * 0.05 => {
                 return Err("a right-to-left line would move its right edge");
             }
-            Ok(right) => return Ok(Patch::Ops { edits, right: Some(right) }),
+            Ok((right, overrun)) => {
+                // Spaces drawn on their own that a longer word now runs over go to its end.
+                for (oi, by) in overrun {
+                    let (Some(s), Some(op)) = (by_op.get(&oi), ops.get(oi)) else { continue };
+                    let Some(n) = (Run { shown: s }).number_for(by) else { return Err("a space can't be moved") };
+                    let mut v = edits.remove(&oi).unwrap_or_else(|| vec![op.clone()]);
+                    if v.iter().any(|o| matches!(o.op.as_slice(), b"'" | b"\"" | b"T*")) {
+                        return Err("a space can't be moved");
+                    }
+                    v.insert(0, Op::new("TJ", vec![Object::Array(vec![Object::Real(n)])]));
+                    v.push(Op::new("TJ", vec![Object::Array(vec![Object::Real(-n)])]));
+                    edits.insert(oi, v);
+                }
+                return Ok(Patch::Ops { edits, right: Some(right) });
+            }
             Err((grown, overflow)) => {
                 // A word a little too long for its place (rounded advances, kerning the page doesn't
                 // show) is set a little tighter: at most a twentieth of an em per pair, a quarter of
@@ -1137,6 +1171,10 @@ fn move_run(ops: &[Op], by_op: &HashMap<usize, &Shown>, b_op: usize, by: f64, ed
     Some(())
 }
 
+/// Where a patched line ends, and the space-only operators a longer word now runs over with how far
+/// each moves to its end (see [`fits`]).
+type Fitted = (f64, Vec<(usize, f64)>);
+
 /// Where the patched line ends, along its own baseline from where it starts (user-space lengths,
 /// see [`geometry::Frame`]: rotated and mirrored lines are measured in their frame). Runs that flow
 /// on from the one before move with it; runs placed where they are (Td, Tm, …) stay; runs left
@@ -1148,8 +1186,9 @@ fn fits(
     by_op: &HashMap<usize, &Shown>,
     (olds, advances): (&HashMap<usize, f64>, &HashMap<usize, Option<f64>>),
     leads: &HashMap<usize, f64>,
-    moved: &HashMap<usize, f64>,
-) -> Result<f64, (usize, f64)> {
+    (moved, blank): (&HashMap<usize, f64>, &std::collections::HashSet<usize>),
+) -> Result<Fitted, (usize, f64)> {
+    let mut overrun = Vec::new();
     let tol = line.size.max(1.0) * 0.05;
     let mut right = f64::MIN;
     let mut prev_op: Option<usize> = None;
@@ -1180,7 +1219,16 @@ fn fits(
         // may keep doing so, by as much).
         // Where its first glyph is drawn (after the adjustments it starts with).
         let glyphs_at = start_x + leads.get(&oi).copied().unwrap_or(0.0) * k;
+        // A space placed where a longer word now runs moves to the word's end.
+        let start = match last {
+            Some((_, _, new_end)) if !flows && blank.contains(&oi) && new_end > glyphs_at + tol => {
+                overrun.push((oi, new_end - glyphs_at));
+                start + (new_end - glyphs_at)
+            }
+            _ => start,
+        };
         if !flows
+            && !blank.contains(&oi)
             && let Some((grown, old_end, new_end)) = last
             && new_end > glyphs_at + tol
             && new_end > old_end + tol
@@ -1188,11 +1236,14 @@ fn fits(
             return Err((grown, new_end - glyphs_at.max(old_end)));
         }
         let new_end = start + adv * k;
-        right = right.max(new_end);
         shift = new_end - end_x;
-        last = Some((oi, end_x, new_end));
+        right = right.max(new_end);
+        // Spaces drawn on their own draw nothing a later run could collide with.
+        if !blank.contains(&oi) {
+            last = Some((oi, end_x, new_end));
+        }
     }
-    Ok(if right == f64::MIN { line.origin.frame.u[0] } else { right })
+    Ok((if right == f64::MIN { line.origin.frame.u[0] } else { right }, overrun))
 }
 
 #[cfg(test)]

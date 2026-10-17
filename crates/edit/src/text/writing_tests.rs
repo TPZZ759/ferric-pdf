@@ -163,3 +163,85 @@ fn a_rewrapped_paragraph_draws_soft_hyphens_only_where_it_breaks_and_reads_them_
         .collect();
     assert!(!shown.contains(&0xAD) && shown.contains(&b'-'), "{c}");
 }
+
+// ---- words moved between runs -----------------------------------------------------------------
+
+/// A page with two subset fonts: `/F1` has glyphs (600 units wide) only for `f1`'s characters and
+/// `/F2` only for `f2`'s, both WinAnsi codes with a ToUnicode map, so neither can show the other's.
+fn two_font_page(content: &str, f1: &str, f2: &str) -> Document {
+    let font = |name: &str, chars: &str, tu: usize| {
+        let widths: Vec<String> = (32u8..=126).map(|c| if chars.contains(char::from(c)) { "600".into() } else { "0".into() }).collect();
+        format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /{name} /FirstChar 32 /LastChar 126 /Widths [{}] /Encoding /WinAnsiEncoding /ToUnicode {tu} 0 R >>",
+            widths.join(" ")
+        )
+    };
+    let cmap = |chars: &str| {
+        let entries: String = chars.chars().map(|c| format!("<{:02X}> <{:04X}>\n", c as u32, c as u32)).collect();
+        let body = format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange {} beginbfchar\n{entries}endbfchar endcmap CMapName currentdict /CMap defineresource pop end end",
+            chars.chars().count()
+        );
+        format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len())
+    };
+    page_with(content, "<< /Font << /F1 5 0 R /F2 6 0 R >> >>", &[font("AAAAAA+SansOne", f1, 7), font("BBBBBB+SerifTwo", f2, 8), cmap(f1), cmap(f2)])
+}
+
+#[test]
+fn two_words_swapped_between_runs_keep_their_own_fonts() {
+    // "ab" in F1 and "cd" in F2, each in its own text object placed on the row.
+    let mut doc = two_font_page("BT /F1 10 Tf 72 700 Td (ab ) Tj ET BT /F2 10 Tf 90 700 Td (cd) Tj ET", "ab ", "cd ");
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "ab cd");
+    let edit = replace_block(&mut doc, 0, 0, "cd ab").unwrap();
+    assert_eq!(edit.substituted, None);
+    let doc = reopen(&doc);
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["cd ab"]);
+    // Each word in the font that has its glyphs: switched to inside the other run, then back.
+    let c = content(&doc);
+    assert!(!c.contains("PCEd") && c.contains("/F2 10 Tf") && c.matches("/F1 10 Tf").count() >= 2, "{c}");
+    let fonts: std::collections::BTreeSet<String> = text_lines(&doc, 0).unwrap().iter().map(|l| l.font.clone()).collect();
+    assert_eq!(fonts.into_iter().collect::<Vec<_>>(), ["F1", "F2"]);
+}
+
+#[test]
+fn a_word_drawn_in_two_runs_is_swapped_and_each_run_takes_its_part() {
+    // "x ab" in F1, then "c" in F2 right after it: the word "abc" spans the two runs.
+    let mut doc = two_font_page("BT /F1 10 Tf 72 700 Td (x ab) Tj ET BT /F2 10 Tf 96 700 Td (c) Tj ET", "abx ", "c");
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "x abc");
+    let edit = replace_block(&mut doc, 0, 0, "abc x").unwrap();
+    assert_eq!(edit.substituted, None);
+    let doc = reopen(&doc);
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["abc x"]);
+    assert!(!content(&doc).contains("PCEd"));
+}
+
+#[test]
+fn runs_after_a_word_that_changed_width_move_along_their_row() {
+    // "aaaa " then "cc d": swapped, the first run is two glyphs shorter, so the second starts two
+    // glyphs (12 points) earlier and the row still ends where it did.
+    let mut doc = two_font_page("BT /F1 10 Tf 72 700 Td (aaaa ) Tj ET BT /F2 10 Tf 102 700 Td (cc d) Tj ET", "a ", "cd ");
+    let end = text_lines(&doc, 0).unwrap()[1].rect[2];
+    replace_block(&mut doc, 0, 0, "cc aaaa d").unwrap();
+    let doc = reopen(&doc);
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["cc aaaa d"]);
+    let lines = text_lines(&doc, 0).unwrap();
+    let right = lines.iter().map(|l| l.rect[2]).fold(f64::MIN, f64::max);
+    assert!((right - end).abs() < 0.01, "{right} vs {end}: {lines:?}");
+    // The move is a TJ adjustment around the run's glyphs, undone after them.
+    let c = content(&doc);
+    assert!(c.contains("[1200] TJ") && c.contains("[-1200] TJ"), "{c}");
+}
+
+#[test]
+fn a_longer_word_runs_over_a_space_drawn_on_its_own_and_takes_it_along() {
+    // "x" then a space placed on its own, then "yyy" in the next run: "x" becomes "yyy".
+    let mut doc = two_font_page("BT /F1 10 Tf 72 700 Td (x) Tj 6 0 Td ( ) Tj ET BT /F2 10 Tf 84 700 Td (yyy) Tj ET", "xy ", "xy ");
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "x yyy");
+    replace_block(&mut doc, 0, 0, "yyy x").unwrap();
+    let doc = reopen(&doc);
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["yyy x"]);
+}

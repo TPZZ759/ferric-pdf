@@ -2201,11 +2201,32 @@ fn patched_line(
     text: &str,
     limit: Option<f64>,
 ) -> Result<Option<LineEdit>, EditError> {
+    patched_runs(doc, page, lines, &[(index, text, limit)], None)
+}
+
+/// Runs of a paragraph's rows that move along when the words before them on their row change
+/// width ([`swapped_runs`]): the paragraph, and the page's crop box (how far a row may grow).
+type Respace<'a> = (&'a TextBlock, [f64; 4]);
+
+/// [`patched_line`] for several lines at once (`(index, new text, limit)`, each a different line):
+/// every line is patched from the page as it is, and the edits go in together, so a word moved from
+/// one line to another (drawn there in its own fonts) can't change what the others read as. `None`,
+/// the document as it was, when one of them can't be patched.
+fn patched_runs(
+    doc: &mut Document,
+    page: usize,
+    lines: &[TextLine],
+    changes: &[(usize, &str, Option<f64>)],
+    respace: Option<Respace>,
+) -> Result<Option<LineEdit>, EditError> {
     // Recognised text over a scan is edited by repainting the scan (crate::scan), never patched.
-    let Some(target) = lines.get(index).filter(|l| !l.scanned) else { return Ok(None) };
-    // Other copies of the line drawn over it (fake bold, a shadow or an outline in another colour or
-    // font): each is patched the same way, so they still read and look as one line.
-    let copies = line_copies(lines, index);
+    let mut targets = Vec::with_capacity(changes.len());
+    for &(index, text, limit) in changes {
+        let Some(target) = lines.get(index).filter(|l| !l.scanned) else { return Ok(None) };
+        // Other copies of the line drawn over it (fake bold, a shadow or an outline in another colour
+        // or font): each is patched the same way, so they still read and look as one line.
+        targets.push((target, line_copies(lines, index), text, limit));
+    }
     let p = page_dict(doc, page)?;
     let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     let fonts_res = font_resources(doc, &res);
@@ -2214,10 +2235,12 @@ fn patched_line(
     let ops = pieces.parse().ops;
     let shown = interpret(doc, &ops, &fonts_res, &mut HashMap::new(), &mut Carry::new(), None, false);
     let spacing = spacing::Spacing::observe(&ops, &shown);
-    let line_fonts: Vec<Vec<u8>> = shown.iter().filter(|s| target.ops.contains(&s.op)).map(|s| s.font.clone()).collect();
+    let line_fonts: Vec<Vec<u8>> = shown.iter().filter(|s| targets.iter().any(|t| t.0.ops.contains(&s.op))).map(|s| s.font.clone()).collect();
     let kerning = page_kerning(doc, &fonts_res, line_fonts);
     let cx = patch::Context { spacing: &spacing, kerning: &kerning };
+    let page_words = PageWords::of(&ops, &shown);
     // A word its run's font can't show is set in another subset of the same face on the page, else
+    // (a word the page shows, moved here from another run) in the fonts the page shows it in, else
     // in the document's typeface installed here or its look-alike; the rest of the line stays.
     let before = doc.clone();
     let mut fonts_out = fonts_res.clone();
@@ -2242,7 +2265,16 @@ fn patched_line(
                     at += len;
                 }
                 let vertical = other.vertical;
-                return Some(patch::WordFont { vertical, name: String::from_utf8_lossy(name).into_owned(), size: s.state.size, glyphs });
+                return Some(patch::WordFont {
+                    vertical,
+                    name: String::from_utf8_lossy(name).into_owned(),
+                    size: s.state.size,
+                    glyphs,
+                    more: Vec::new(),
+                });
+            }
+            if let Some(moved) = page_words.word(s, word) {
+                return Some(moved);
             }
             // A horizontal fallback can't stand in a vertical run.
             if s.vertical {
@@ -2254,11 +2286,13 @@ fn patched_line(
             let glyphs =
                 word.chars().map(|c| Some((vec![made.codes.get(&c)?.1], made.widths.iter().find(|w| w.0 == c)?.1))).collect::<Option<Vec<_>>>()?;
             substituted = Some(made.label.clone());
-            Some(patch::WordFont { vertical: false, name: name.clone(), size: s.state.size, glyphs })
+            Some(patch::WordFont { vertical: false, name: name.clone(), size: s.state.size, glyphs, more: Vec::new() })
         };
-        let mut all = Vec::with_capacity(copies.len() + 1);
-        for line in std::iter::once(target).chain(copies.iter().filter_map(|i| lines.get(*i))) {
-            all.push((line, patch::patch_line(line, text, &ops, &shown, &cx, &mut fallback)));
+        let mut all = Vec::new();
+        for (target, copies, text, limit) in &targets {
+            for line in std::iter::once(*target).chain(copies.iter().filter_map(|i| lines.get(*i))) {
+                all.push((*target, *limit, line, patch::patch_line(line, text, &ops, &shown, &cx, &mut fallback)));
+            }
         }
         all
     };
@@ -2267,12 +2301,19 @@ fn patched_line(
         Ok(None)
     };
     let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
-    for (line, result) in outcome {
+    // Where each changed line now ends (along its baseline from its start), by its first operator.
+    let mut ends: HashMap<usize, f64> = HashMap::new();
+    for (target, limit, line, result) in outcome {
         let (line_edits, right) = match result {
             Err(_) => return refuse(doc),
             Ok(patch::Patch::Same) => continue,
             Ok(patch::Patch::Ops { edits, right }) => (edits, right),
         };
+        if std::ptr::eq(target, line)
+            && let (Some(r), Some(first)) = (right, line.ops.first())
+        {
+            ends.insert(*first, r);
+        }
         // A copy may grow as far past its own end as the line may past its end.
         let limit = limit.map(|l| l - target.origin.frame.u[1] + line.origin.frame.u[1]);
         if let (Some(limit), Some(right)) = (limit, right)
@@ -2282,13 +2323,45 @@ fn patched_line(
         }
         for (op, v) in line_edits {
             if edits.insert(op, v).is_some() {
-                // Two copies drawn by one operator can't be patched one by one.
+                // Two copies (or lines) drawn by one operator can't be patched one by one.
                 return refuse(doc);
             }
         }
     }
     if edits.is_empty() {
         return Ok(Some(LineEdit { substituted: None }));
+    }
+    if let Some((b, crop)) = respace {
+        let by_op: HashMap<usize, &Shown> = shown.iter().map(|s| (s.op, s)).collect();
+        let changed: Vec<(usize, &str)> = changes.iter().map(|c| (c.0, c.1)).collect();
+        let Some(shifts) = row_shifts(lines, b, crop, &changed, &ends, &ops) else { return refuse(doc) };
+        for (li, dx) in shifts {
+            let Some(line) = lines.get(li) else { return refuse(doc) };
+            for &oi in line.ops.iter().filter(|oi| by_op.contains_key(oi)) {
+                let (Some(s), Some(op)) = (by_op.get(&oi), ops.get(oi)) else { return refuse(doc) };
+                let d = s.state.size * s.state.scale * s.frame.kx;
+                let n = -dx * 1000.0 / d;
+                if !n.is_finite() || d.abs() < 1e-9 {
+                    return refuse(doc);
+                }
+                let mut shown_ops = edits.remove(&oi).unwrap_or_else(|| vec![op.clone()]);
+                // `'` and `"` move to the next line first; the move goes after that.
+                if let Some(first) = shown_ops.first().filter(|o| o.is("'") || o.is("\"")).cloned() {
+                    let mut v = Vec::new();
+                    if first.is("\"") {
+                        v.push(Op::new("Tw", vec![first.operands.first().cloned().unwrap_or(Object::Int(0))]));
+                        v.push(Op::new("Tc", vec![first.operands.get(1).cloned().unwrap_or(Object::Int(0))]));
+                    }
+                    v.push(Op::new("T*", vec![]));
+                    v.push(Op::new("Tj", vec![first.operands.last().cloned().unwrap_or(Object::String(PdfString::literal(Vec::new())))]));
+                    shown_ops.splice(0..1, v);
+                }
+                let at = shown_ops.iter().position(|o| !matches!(o.op.as_slice(), b"Tw" | b"Tc" | b"T*")).unwrap_or(shown_ops.len());
+                shown_ops.insert(at, Op::new("TJ", vec![Object::Array(vec![Object::Real(n)])]));
+                shown_ops.push(Op::new("TJ", vec![Object::Array(vec![Object::Real(-n)])]));
+                edits.insert(oi, shown_ops);
+            }
+        }
     }
     let new_data = splice(&pieces, &ops, |i| match edits.remove(&i) {
         Some(v) => (v, false),
@@ -2309,25 +2382,180 @@ fn patched_line(
     Ok(Some(LineEdit { substituted }))
 }
 
-/// Patch several lines of a page, each `(index, new text, limit)` as [`patched_line`] does (the
-/// page's lines are read again after each edit). `None`, the document left as it was, when one of
-/// them can't be patched.
-fn patched_lines(doc: &mut Document, page: usize, lines: &[TextLine], changes: &[(usize, String, f64)]) -> Result<Option<LineEdit>, EditError> {
-    let before = doc.clone();
-    let mut substituted = None;
-    for (k, (li, text, limit)) in changes.iter().enumerate() {
-        let current = if k == 0 { lines.to_vec() } else { text_lines(doc, page)? };
-        // Every other line reads as it did, so the indexes still name the same lines.
-        let same = current.len() == lines.len() && current.get(*li).map(|l| &l.text) == lines.get(*li).map(|l| &l.text);
-        match patched_line(doc, page, &current, *li, text, Some(*limit)) {
-            Ok(Some(edit)) if same => substituted = edit.substituted.or(substituted),
-            _ => {
-                *doc = before;
-                return Ok(None);
+/// The words a page shows and the fonts it shows them in: a word moved from one run into another
+/// (two words swapped between runs, say) keeps the glyphs it had, in the fonts it was drawn in.
+struct PageWords {
+    /// Every run's text, joined without separators (a word may span runs).
+    text: String,
+    /// For each font resource: its metrics, the sizes (user space) the page sets it at, and the
+    /// code the page shows each character with.
+    fonts: std::collections::BTreeMap<Vec<u8>, PageFont>,
+}
+
+/// A font as a page uses it: see [`PageWords::fonts`].
+type PageFont = (Rc<Metrics>, Vec<f64>, HashMap<char, Vec<u8>>);
+
+/// The most fonts one moved word is drawn in.
+const MAX_WORD_FONTS: usize = 4;
+
+impl PageWords {
+    fn of(ops: &[Op], shown: &[Shown]) -> PageWords {
+        let mut codes = patch::used_codes(ops, shown);
+        let mut fonts = std::collections::BTreeMap::new();
+        let mut text = String::new();
+        for s in shown {
+            if text.len() < 1 << 20 {
+                text.push_str(&s.text);
+            }
+            if let Some((_, m)) = &s.state.font {
+                let entry = fonts.entry(s.font.clone()).or_insert_with(|| (m.clone(), Vec::new(), codes.remove(&s.font).unwrap_or_default()));
+                if entry.1.len() < 16 && !entry.1.iter().any(|z: &f64| (z - s.size).abs() < 0.01) {
+                    entry.1.push(s.size);
+                }
             }
         }
+        PageWords { text, fonts }
     }
-    Ok(Some(LineEdit { substituted }))
+
+    /// `word` set in the fonts the page shows its characters with, for a run `host` whose font lacks
+    /// some: only a word the page shows (so it was moved), in fonts written the same way that the
+    /// page sets within half to twice the run's size; each stretch in the font that shows the most
+    /// of it, the run's own font first, at the size the page sets that font nearest the run's (a
+    /// moved word keeps its size).
+    fn word(&self, host: &Shown, word: &str) -> Option<patch::WordFont> {
+        if word.is_empty() || !self.text.contains(word) || host.size <= 0.0 {
+            return None;
+        }
+        let size_of = |(_, sizes, _): &PageFont| {
+            sizes
+                .iter()
+                .copied()
+                .filter(|z| *z >= host.size * 0.5 && *z <= host.size * 2.0)
+                .min_by(|a, b| (a - host.size).abs().total_cmp(&(b - host.size).abs()))
+        };
+        let fits = |f: &PageFont| f.0.vertical == host.vertical && size_of(f).is_some();
+        let chars: Vec<char> = word.chars().collect();
+        let mut segments: Vec<patch::WordFont> = Vec::new();
+        let mut at = 0usize;
+        while at < chars.len() {
+            let longest = |codes: &HashMap<char, Vec<u8>>| chars.get(at..).unwrap_or_default().iter().take_while(|c| codes.contains_key(c)).count();
+            let own = self.fonts.get(&host.font).filter(|f| fits(f)).map(|f| (&host.font, longest(&f.2)));
+            let best = self.fonts.iter().filter(|(_, f)| fits(f)).map(|(name, f)| (name, longest(&f.2))).fold(own, |best, (name, n)| match best {
+                Some((_, b)) if b >= n => best,
+                _ => Some((name, n)),
+            });
+            let (name, n) = best.filter(|(_, n)| *n > 0)?;
+            let font = self.fonts.get(name)?;
+            let (m, size, codes) = (&font.0, size_of(font)?, &font.2);
+            let mut glyphs = Vec::with_capacity(n);
+            for c in chars.get(at..at + n)? {
+                let bytes = codes.get(c)?.clone();
+                let em = m.codes(&bytes).iter().map(|(code, _)| if m.vertical { m.vertical_advance(*code) } else { m.width(*code) }).sum();
+                glyphs.push((bytes, em));
+            }
+            segments.push(patch::WordFont {
+                vertical: m.vertical,
+                name: String::from_utf8_lossy(name).into_owned(),
+                size: host.state.size * size / host.size,
+                glyphs,
+                more: Vec::new(),
+            });
+            if segments.len() > MAX_WORD_FONTS {
+                return None;
+            }
+            at += n;
+        }
+        let mut first = segments.remove(0);
+        first.more = segments;
+        Some(first)
+    }
+}
+
+/// Patch several lines of a page, each `(index, new text, limit)` as [`patched_line`] does, all at
+/// once ([`patched_runs`]). `None`, the document left as it was, when one of them can't be patched.
+fn patched_lines(doc: &mut Document, page: usize, lines: &[TextLine], changes: &[(usize, String, f64)]) -> Result<Option<LineEdit>, EditError> {
+    let changes: Vec<(usize, &str, Option<f64>)> = changes.iter().map(|(li, text, limit)| (*li, text.as_str(), Some(*limit))).collect();
+    patched_runs(doc, page, lines, &changes, None)
+}
+
+/// [`patched_lines`] for `changes` to runs of paragraph `b` (see [`in_place_changes`]) with no
+/// limit on how far each may grow, each run of a changed row moved along its baseline so that it
+/// starts as far from the run before it as it did ([`row_shifts`]; a TJ adjustment before and after
+/// its glyphs, so nothing else moves). `None`, the document as it was, when a row would then end
+/// past where its last run may reach, or the paragraph's rows aren't upright left-to-right text.
+fn swapped_runs(
+    doc: &mut Document,
+    page: usize,
+    lines: &[TextLine],
+    b: &TextBlock,
+    changes: &[(usize, String, f64)],
+    crop: [f64; 4],
+) -> Result<Option<LineEdit>, EditError> {
+    // Runs of one row run the same way (turned or mirrored rows too: the moves are along their
+    // baseline).
+    let plain = |row: &Vec<usize>| {
+        let first = row.first().and_then(|i| lines.get(*i));
+        row.iter()
+            .filter_map(|i| lines.get(*i))
+            .all(|l| !l.vertical && !l.rtl && !l.scanned && first.is_some_and(|f| f.origin.frame.parallel(&l.origin.frame)))
+            && row.iter().all(|i| *i < lines.len())
+    };
+    if b.rtl || !b.rows.iter().all(plain) || changes.iter().any(|c| !b.rows.iter().any(|r| r.contains(&c.0))) {
+        return Ok(None);
+    }
+    let unlimited: Vec<(usize, &str, Option<f64>)> = changes.iter().map(|(li, t, _)| (*li, t.as_str(), None)).collect();
+    patched_runs(doc, page, lines, &unlimited, Some((b, crop)))
+}
+
+/// How far each run of paragraph `b`'s rows that hold a changed run (`changed`: line index and new
+/// text; `ends`: where each changed line now ends along its baseline from its start, by its first
+/// operator) moves along its baseline so that it starts as far from the run before it as it did.
+/// Runs left without text take no room. `None` when a row would end past where its last run may
+/// reach.
+fn row_shifts(
+    lines: &[TextLine],
+    b: &TextBlock,
+    crop: [f64; 4],
+    changed: &[(usize, &str)],
+    ends: &HashMap<usize, f64>,
+    ops: &[Op],
+) -> Option<Vec<(usize, f64)>> {
+    let mut shifts = Vec::new();
+    for row in b.rows.iter().filter(|r| r.iter().any(|i| changed.iter().any(|c| c.0 == *i))) {
+        let f0 = lines.get(*row.first()?)?.origin.frame;
+        // Where the run before ended, before and after the edit (along the row's first run), and
+        // how far its text position moved (which a run drawn on from it moves along with).
+        let mut prev: Option<(f64, f64)> = None;
+        let mut carried = 0.0;
+        let mut last_run: Option<&TextLine> = None;
+        for &li in row {
+            let l = lines.get(li)?;
+            let at = f0.coords(l.origin.frame.origin).0;
+            let (os, oe) = (at + l.origin.frame.u[0], at + l.origin.frame.u[1]);
+            let text = changed.iter().find(|c| c.0 == li).map_or(l.text.as_str(), |c| c.1);
+            let moved_with = if last_run.is_some_and(|p| flows_on(p, l, ops)) { carried } else { 0.0 };
+            let end_now = l.ops.first().and_then(|o| ends.get(o)).map_or(oe, |r| at + r);
+            last_run = Some(l);
+            carried = moved_with + (end_now - oe);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let start_now = os + moved_with;
+            let start = prev.map_or(start_now, |(old_end, new_end)| new_end + (os - old_end));
+            if (start - start_now).abs() > 0.01 {
+                shifts.push((li, start - start_now));
+            }
+            prev = Some((oe, start + (end_now + moved_with - start_now)));
+        }
+        // The row ends no further than its last run could reach.
+        let (&last, (_, end)) = (row.last()?, prev?);
+        let l = lines.get(last)?;
+        let reach = f0.coords(l.origin.frame.origin).0 + line_limit(lines, b, last, crop)?;
+        if end > reach + 0.5 {
+            return None;
+        }
+    }
+    Some(shifts)
 }
 
 /// The pair kerning of fonts `names` (resources in `fonts`): from the embedded program when it
@@ -2429,24 +2657,57 @@ fn in_place_changes(lines: &[TextLine], b: &TextBlock, new: &str, crop: [f64; 4]
         return None;
     }
     // Per run: (first character, end, new word), in order.
-    let mut per_line: std::collections::BTreeMap<usize, Vec<(usize, usize, &str)>> = std::collections::BTreeMap::new();
+    let mut per_line: std::collections::BTreeMap<usize, Vec<(usize, usize, String)>> = std::collections::BTreeMap::new();
     for (a, n) in old.iter().zip(&new_tokens) {
         if a.0 || a.1 == n.1 {
             continue;
         }
-        let owner = a.2?;
+        let Some(owner) = a.2 else {
+            // A word drawn in adjacent runs ("докум" and "." in another font): each run takes as
+            // many characters of the new word as it showed (never splitting a letter from its
+            // marks), the last one the rest.
+            let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+            for c in text.get(a.3..a.4)? {
+                let (li, ci) = c.1?;
+                if let Some((l, _, end)) = parts.last_mut()
+                    && *l == li
+                    && *end == ci
+                {
+                    *end = ci + 1;
+                } else if parts.iter().any(|p| p.0 == li) {
+                    return None;
+                } else {
+                    parts.push((li, ci, ci + 1));
+                }
+            }
+            let new_chars: Vec<char> = n.1.chars().collect();
+            let mut taken = 0usize;
+            let count = parts.len();
+            for (k, (li, from, to)) in parts.into_iter().enumerate() {
+                let mut until = if k + 1 == count { new_chars.len() } else { (taken + (to - from)).min(new_chars.len()) };
+                while new_chars.get(until).is_some_and(|c| rides_on(*c)) {
+                    until += 1;
+                }
+                let piece: String = new_chars.get(taken..until.max(taken)).unwrap_or_default().iter().collect();
+                taken = until.max(taken);
+                per_line.entry(li).or_default().push((from, to, piece));
+            }
+            continue;
+        };
         let start = text.get(a.3)?.1?.1;
         let end = text.get(a.4.checked_sub(1)?)?.1?.1 + 1;
-        per_line.entry(owner).or_default().push((start, end, n.1.as_str()));
+        per_line.entry(owner).or_default().push((start, end, n.1.clone()));
     }
     let mut out = Vec::new();
     for (li, words) in per_line {
         let chars: Vec<char> = lines.get(li)?.text.chars().collect();
         let mut line_text = String::new();
         let mut at = 0usize;
+        let mut words = words;
+        words.sort_by_key(|w| w.0);
         for (from, to, word) in words {
             line_text.extend(chars.get(at..from)?);
-            line_text.push_str(word);
+            line_text.push_str(&word);
             at = to;
         }
         line_text.extend(chars.get(at..)?);
@@ -2463,6 +2724,35 @@ fn in_place_changes(lines: &[TextLine], b: &TextBlock, new: &str, crop: [f64; 4]
         out.push((li, line_text, limit));
     }
     Some(out)
+}
+
+/// Combining marks (accents, Arabic and Hebrew points, Indic signs, Thai and Lao vowels and tones)
+/// that belong with the letter before them.
+fn rides_on(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB4..=0x0EBC
+            | 0x0EC8..=0x0ECD
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
 }
 
 /// Whether run `b` is drawn on from where run `a` ends: the same text object, and no operator
@@ -2980,9 +3270,16 @@ fn edit_block(
             let streams = content_streams(doc, &page_dict(doc, page)?.dict);
             let ops = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>()).parse().ops;
             in_place_changes(&lines, &b, &new, crop, &ops).filter(|c| c.len() > 1)
-        } && let Some(edit) = patched_lines(doc, page, &lines, &changes)?
-        {
-            return settle(doc, edit);
+        } {
+            // The runs after a changed one on its row move along as its width changes, so the
+            // row still reads in order (two words of different widths swapped between runs placed
+            // one after another); when the row can't take that, each run is patched in its place.
+            if let Some(edit) = swapped_runs(doc, page, &lines, &b, &changes, crop)? {
+                return settle(doc, edit);
+            }
+            if let Some(edit) = patched_lines(doc, page, &lines, &changes)? {
+                return settle(doc, edit);
+            }
         }
     }
     let members: Vec<&TextLine> = b.lines.iter().map(|i| &lines[*i]).collect();
