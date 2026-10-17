@@ -902,7 +902,8 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
                     saved_once = true;
                     if m.tool("doc_save", json!({ "doc": doc, "path": saved.to_string_lossy() }))?.is_ok() {
                         if let Some(edited) = show_ops(&saved, page) {
-                            let (n, re) = reemitted(&s.unedited, &lines, after.as_deref().unwrap_or_default(), source, &edited);
+                            let (n, re) =
+                                reemitted(&s.unedited, (&lines, after.as_deref().unwrap_or_default()), (source, &edited), (&s.before, &s.after));
                             rec.unedited_lines = Some(n);
                             rec.unedited_lines_reemitted = Some(re);
                         }
@@ -1227,8 +1228,8 @@ fn scan_ops(ops: &[lopdf::content::Operation], names: &HashMap<Vec<u8>, String>,
 
 /// The lines an edit changed, by text: the boxes of the lines whose text is gone (before) and of
 /// those whose text is new (after), and the lines whose text stayed, as `(before, after)` indexes
-/// into the two listings (paired by text, nearest box first). When the edit changed lines of the
-/// paragraph (box `para`), its lines that moved are its reflow and count as edited too.
+/// into the two listings (paired by text, nearest box first). The paragraph's (box `para`) lines
+/// that moved are its reflow and count as edited too.
 struct EditedLines {
     before: Vec<[f64; 4]>,
     after: Vec<[f64; 4]>,
@@ -1281,8 +1282,9 @@ fn edited_lines(before: &[Item], after: &[Item], para: [f64; 4]) -> EditedLines 
         }
     }
     out.after = after.iter().zip(&taken).filter(|(_, t)| !**t).map(|(a, _)| a.rect).collect();
-    // The paragraph's reflow: its rows that moved (within the box, or the rows it grew by below).
-    if !out.before.is_empty() || !out.after.is_empty() {
+    // The paragraph's reflow: its rows that moved (within the box, or the rows it grew by below),
+    // also when no row's text is new (two words swapped between rows exchange their texts).
+    {
         let height = before.iter().filter(|b| overlaps(b.rect, para, 0.5)).map(|b| b.rect[3] - b.rect[1]).fold(0.0, f64::max);
         let grown = [para[0], para[1], para[2], para[3] + height * 2.0];
         let moved = |(i, j): &(usize, usize)| match (before.get(*i), after.get(*j)) {
@@ -1651,13 +1653,25 @@ fn ops_at(ops: &[ShowOp], rect: [f64; 4], size: f64, angle: f64) -> Vec<String> 
 
 /// Of the lines whose text the edit didn't change (`unedited`, pairs of indexes into `before` and
 /// `after`), how many there are and how many of them are drawn by other operators than before.
-fn reemitted(unedited: &[(usize, usize)], before: &[Item], after: &[Item], source: &[ShowOp], edited: &[ShowOp]) -> (usize, usize) {
+/// An operator that starts inside an edited line's box draws that line, even inside another line's
+/// box (turned lines' boxes cover their neighbours'): `edited_before` and `edited_after` are the
+/// edited lines' boxes in the two listings.
+fn reemitted(
+    unedited: &[(usize, usize)],
+    (before, after): (&[Item], &[Item]),
+    (source, edited): (&[ShowOp], &[ShowOp]),
+    (edited_before, edited_after): (&[[f64; 4]], &[[f64; 4]]),
+) -> (usize, usize) {
+    let inside =
+        |o: &ShowOp, boxes: &[[f64; 4]]| boxes.iter().any(|r| o.x >= r[0] - 0.5 && o.x <= r[2] + 0.5 && o.y >= r[1] - 0.5 && o.y <= r[3] + 0.5);
+    let source: Vec<ShowOp> = source.iter().filter(|o| !inside(o, edited_before)).cloned().collect();
+    let edited: Vec<ShowOp> = edited.iter().filter(|o| !inside(o, edited_after)).cloned().collect();
     let mut n = 0;
     let mut changed = 0;
     for (b, a) in unedited {
         let (Some(b), Some(a)) = (before.get(*b), after.get(*a)) else { continue };
         n += 1;
-        if ops_at(source, b.rect, b.size, b.angle) != ops_at(edited, a.rect, a.size, a.angle) {
+        if ops_at(&source, b.rect, b.size, b.angle) != ops_at(&edited, a.rect, a.size, a.angle) {
             changed += 1;
         }
     }
@@ -2006,6 +2020,13 @@ mod tests {
         let e = edited_lines(&before, &after, [0.0, 0.0, 60.0, 34.0]);
         assert_eq!(e.before, vec![[0.0, 12.0, 60.0, 22.0], [0.0, 24.0, 20.0, 34.0]]);
         assert_eq!(e.unedited, vec![(0, 0)]);
+        // Two words swapped between two rows of the paragraph: no row's text is new, both rows
+        // are its reflow, not unedited lines written again.
+        let before = [item("text72", [0.0, 0.0, 30.0, 10.0]), item("text73", [0.0, 12.0, 30.0, 22.0])];
+        let after = [item("text73", [0.0, 0.0, 30.0, 10.0]), item("text72", [0.0, 12.0, 30.0, 22.0])];
+        let e = edited_lines(&before, &after, [0.0, 0.0, 30.0, 22.0]);
+        assert!(e.unedited.is_empty());
+        assert_eq!(e.before.len(), 2);
     }
 
     #[test]
@@ -2060,6 +2081,16 @@ mod tests {
         // A turned line takes only the operators along its own direction.
         assert_eq!(ops_at(&ops, [90.0, 600.0, 260.0, 800.0], 16.0, -30.0), ["crossing"]);
         assert_eq!(ops_at(&ops, [90.0, 600.0, 260.0, 800.0], 16.0, 330.0), ["crossing"]);
+        // A turned line's box covers the start of the edited run after it ("placerat m" then
+        // "etus nisi nec", bug946506): the edited run's operator is the edited line's.
+        let mut a = item("placerat m", [98.0, 197.0, 540.0, 442.0]);
+        a.angle = -26.57;
+        let lines = [a];
+        let edited_box = [[100.0, 300.0, 600.0, 500.0]];
+        let source = [op(110.0, 360.0, -26.57, "own"), op(500.0, 400.0, -26.57, "etus nisi nec")];
+        let edited = [op(110.0, 360.0, -26.57, "own"), op(500.0, 400.0, -26.57, "etus nisi cen")];
+        assert_eq!(reemitted(&[(0, 0)], (&lines, &lines), (&source, &edited), (&[], &[])), (1, 1));
+        assert_eq!(reemitted(&[(0, 0)], (&lines, &lines), (&source, &edited), (&edited_box, &edited_box)), (1, 0));
     }
 
     #[test]
