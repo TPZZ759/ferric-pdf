@@ -352,15 +352,15 @@ impl<'a> ImageXObject<'a> {
             return None;
         }
 
-        // PdfCraft patch: decode once per `DecodedImageKey`; tiles and scales share it.
+        // PdfCraft patch: decode once per `DecodedImageKey`; renders, tiles and scales share it.
         let Some(cache) = &self.decoded_cache else {
             return decode_mask(self, target_dimension);
         };
         cache.get_or_insert_with(
             self.decode_key(cache, true, target_dimension),
-            MAX_DECODED_IMAGE_BYTES,
             decoded_mask_size,
-            || decode_mask(self, target_dimension),
+            &self.warning_sink,
+            |sink| decode_mask(&self.with_warning_sink(sink), target_dimension),
         )
     }
 
@@ -372,21 +372,31 @@ impl<'a> ImageXObject<'a> {
             return None;
         }
 
-        // PdfCraft patch: decode once per `DecodedImageKey`; tiles and scales share it.
+        // PdfCraft patch: decode once per `DecodedImageKey`; renders, tiles and scales share it.
         let Some(cache) = &self.decoded_cache else {
             return decode_raster(self, target_dimension);
         };
         cache.get_or_insert_with(
             self.decode_key(cache, false, target_dimension),
-            MAX_DECODED_IMAGE_BYTES,
             decoded_raster_size,
-            || decode_raster(self, target_dimension),
+            &self.warning_sink,
+            |sink| decode_raster(&self.with_warning_sink(sink), target_dimension),
         )
+    }
+
+    /// PdfCraft patch: this image reporting its decode warnings to `sink` (the cache records
+    /// them to raise them again on a hit).
+    fn with_warning_sink(&self, sink: &WarningSinkFn) -> Self {
+        Self {
+            warning_sink: sink.clone(),
+            ..self.clone()
+        }
     }
 
     /// PdfCraft patch: the cache key of decoding this image (as a mask when `mask_output`) at
     /// `target_dimension`: every input of the decode (see [`DecodedImageKey`]). `None` when one
-    /// of them can't be keyed cheaply (a transfer function): such a decode isn't cached.
+    /// of them can't be keyed cheaply (a transfer function) or the stream's dictionary doesn't
+    /// lie in the document's data: such a decode isn't cached.
     pub(crate) fn decode_key(
         &self,
         cache: &DecodedImageCache,
@@ -398,7 +408,8 @@ impl<'a> ImageXObject<'a> {
         }
         let dict = self.stream.dict();
         let bytes = dict.data();
-        Some(DecodedImageKey {
+        cache.key(DecodedImageKey {
+            doc: 0,
             mask_output,
             dict_at: bytes.as_ptr() as usize,
             dict_len: bytes.len(),
@@ -408,7 +419,7 @@ impl<'a> ImageXObject<'a> {
             is_stencil_mask: self.is_stencil_mask,
             interpolate: self.interpolate,
             target: target_dimension,
-            preview: cache.preview,
+            preview: false,
         })
     }
 
@@ -430,10 +441,6 @@ impl<'a> ImageXObject<'a> {
         dict.contains_key(SMASK_IN_DATA) || dict.contains_key(SMASK) || dict.contains_key(MASK)
     }
 }
-
-/// PdfCraft patch: budget for [`DecodedImageCache`] entries per interpreter cache: decoded
-/// image pixels shared across tiles and scales. Past it the cache starts a fresh epoch.
-const MAX_DECODED_IMAGE_BYTES: usize = 64 << 20;
 
 /// PdfCraft patch: pixel bytes held by a decoded mask.
 fn decoded_mask_size(mask: &DecodedMask) -> usize {

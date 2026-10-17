@@ -140,6 +140,16 @@ impl<'a> InterpreterCache<'a> {
             decoded_cache: DecodedImageCache::new(),
         }
     }
+
+    /// PdfCraft patch: an interpreter cache whose decoded images live in a shared, bounded
+    /// [`crate::ImageStore`] (see [`DecodedImageCache::for_document`]), so they survive this
+    /// cache and are shared with every other cache made for the same document.
+    pub fn with_document_images(images: DecodedImageCache) -> Self {
+        Self {
+            decoded_cache: images,
+            ..Self::new()
+        }
+    }
 }
 
 /// A per-page interpretation context that borrows shared data from an [`InterpreterCache`].

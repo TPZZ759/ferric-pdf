@@ -23,7 +23,7 @@ use work_queue::{ResultReceiver, WorkQueue};
 
 use hayro::hayro_interpret::font::{FontData, FontQuery};
 use hayro::hayro_interpret::hayro_cmap::CidFamily;
-use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
+use hayro::hayro_interpret::{DecodedImageCache, ImageStore, InterpreterSettings, InterpreterWarning};
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::AlphaColor;
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -65,6 +65,10 @@ pub struct RenderConfig {
     /// View ▸ Reading colours: solid text and line-art paints are remapped for readability and
     /// the page clears to the setting's background. Display only; the document never changes.
     pub reading_colors: ReadingColors,
+    /// Where this document's decoded images are kept between renders. `None`: the process-wide
+    /// store (see the `image_cache` module docs). A store of its own, e.g. `ImageStore::new(0, 0)`
+    /// to decode every time, bounds or switches off the cache for this document only.
+    pub image_cache: Option<Arc<ImageStore>>,
 }
 
 impl RenderConfig {
@@ -412,6 +416,8 @@ fn take_warnings(warnings: &Mutex<Vec<RenderWarning>>) -> Vec<RenderWarning> {
 pub struct PageRenderer {
     bytes: Arc<Vec<u8>>,
     config: RenderConfig,
+    /// Decoded images, kept in the image store from one render to the next.
+    images: DecodedImageCache,
     pdf: Option<Pdf>,
     settings: InterpreterSettings,
     stats: RenderStats,
@@ -421,7 +427,8 @@ impl PageRenderer {
     pub fn new(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
         let pdf = parse(&bytes, config.password.as_deref());
         let settings = config.settings();
-        Self { bytes, config, pdf, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() } }
+        let images = crate::image_cache::document_images(&bytes, config.password.as_deref(), config.image_cache.as_ref());
+        Self { bytes, config, images, pdf, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() } }
     }
 
     pub fn page_count(&self) -> usize {
@@ -452,7 +459,7 @@ impl PageRenderer {
         let Some(pdf) = self.pdf.as_ref() else {
             return finish(req, start, Err(("the document could not be parsed".into(), false)), Vec::new());
         };
-        let cache = RenderCache::new();
+        let cache = RenderCache::with_document_images(self.images.clone());
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let settings = warning_settings(&self.settings, warnings.clone());
         let r = render_page(pdf, &cache, &settings, self.config.reject_oversize, request_reading(&self.config, &req), req);
@@ -995,6 +1002,9 @@ fn worker(
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let warnings = Arc::new(Mutex::new(Vec::new()));
+    // Decoded images outlive the parser and its cache: after a parser reset or on another
+    // worker the same document finds them already decoded.
+    let images = crate::image_cache::document_images(&bytes, config.password.as_deref(), config.image_cache.as_ref());
     // A local cell keeps Pdf borrows used by RenderCache stable. Drop both on an
     // epoch change/panic before publishing an error or taking another request.
     loop {
@@ -1091,7 +1101,7 @@ fn worker(
                         }) {
                             Some(pdf) => {
                                 let shared_generation = pdf.is_some();
-                                (pdf, RenderCache::new(), shared_generation)
+                                (pdf, RenderCache::with_document_images(images.clone()), shared_generation)
                             }
                             None => {
                                 let pdf = if !request_cancelled.load(Ordering::Acquire)
@@ -1102,7 +1112,7 @@ fn worker(
                                 } else {
                                     None
                                 };
-                                (pdf, RenderCache::new(), false)
+                                (pdf, RenderCache::with_document_images(images.clone()), false)
                             }
                         }
                     };
