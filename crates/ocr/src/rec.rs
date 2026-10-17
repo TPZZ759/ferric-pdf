@@ -159,13 +159,22 @@ pub(crate) struct Read {
 
 /// Best-path CTC decoding of one line's `steps` × `classes` probabilities: class 0 is the blank,
 /// classes 1..=n are `dict`, class n + 1 is a space. Repeats of a class are one character
-/// unless a blank separates them.
-pub(crate) fn ctc_decode(probs: &[f32], steps: usize, classes: usize, dict: &[String]) -> Vec<Read> {
+/// unless a blank separates them. With `allowed` (one flag a class), only the allowed classes
+/// are read, each with its probability among them (the model asked to read in its own alphabet).
+pub(crate) fn ctc_decode(probs: &[f32], steps: usize, classes: usize, dict: &[String], allowed: Option<&[bool]>) -> Vec<Read> {
     let mut out = Vec::new();
     let mut prev = 0usize;
+    let ok = |i: usize| allowed.is_none_or(|a| a.get(i).copied().unwrap_or(false));
     for t in 0..steps {
         let Some(row) = probs.get(t * classes..(t + 1) * classes) else { break };
-        let (best, p) = row.iter().copied().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, v)| if v > a.1 { (i, v) } else { a });
+        let (best, p) =
+            row.iter().copied().enumerate().filter(|(i, _)| ok(*i)).fold((0usize, f32::NEG_INFINITY), |a, (i, v)| if v > a.1 { (i, v) } else { a });
+        let p = if allowed.is_some() {
+            let total: f32 = row.iter().enumerate().filter(|(i, _)| ok(*i)).map(|(_, v)| *v).sum();
+            if total > 0.0 { p / total } else { p }
+        } else {
+            p
+        };
         if best != 0 && best != prev {
             let text = if best == dict.len() + 1 { Some(" ".to_string()) } else { dict.get(best - 1).cloned() };
             if let Some(text) = text {
@@ -1185,6 +1194,8 @@ pub(crate) fn kept(line: &LineRead) -> bool {
 pub(crate) struct Recognizer {
     model: rten::Model,
     dict: Vec<String>,
+    /// Which output classes are neither Latin letters nor digits ([`Recognizer::read_without_latin`]).
+    latinless: Vec<bool>,
     /// Reads single words, in logical order ([`Recognizer::word_by_word`]).
     words: bool,
 }
@@ -1252,6 +1263,19 @@ fn place_word(line: &mut LineRead, span: (f32, f32), visual: &[char], prob: f32)
     }
 }
 
+/// Whether a reading has a word of letters with a digit or two among them, side by side ("py6.",
+/// "Bce3"): look-alikes of another alphabet's letters, mostly (not a number with a letter or two
+/// in it: "0x80070005").
+pub(crate) fn letters_and_digits(read: &LineRead) -> bool {
+    runs(&read.glyphs).iter().any(|r| {
+        let chars: Vec<char> = r.text.chars().collect();
+        let side_by_side =
+            chars.windows(2).any(|w| matches!(w, [x, y] if (x.is_alphabetic() && y.is_ascii_digit()) || (x.is_ascii_digit() && y.is_alphabetic())));
+        let (letters, digits) = (chars.iter().filter(|c| c.is_alphabetic()).count(), chars.iter().filter(|c| c.is_ascii_digit()).count());
+        side_by_side && digits < letters
+    })
+}
+
 /// Whether a word-by-word model's reading is (part of) a number: digits, with the marks numbers
 /// hold ([`NUMBER_MARKS`]).
 fn numeric(r: &LineRead) -> bool {
@@ -1280,7 +1304,21 @@ fn number_groups(words: &[WordSpan], reads: &[LineRead], widths: &[usize]) -> Ve
 
 impl Recognizer {
     pub fn new(model: rten::Model, dict: Vec<String>) -> Recognizer {
-        Recognizer { model, dict, words: false }
+        // The blank, the list, the space. Digits go too: in a word of letters they are look-alikes
+        // ("6" for "б").
+        let latin = |s: &str| crate::mixed::writing_of([s]) == Some(crate::mixed::Writing::Latin) || s.chars().any(|c| c.is_ascii_digit());
+        let latinless = std::iter::once(true).chain(dict.iter().map(|s| !latin(s))).chain(std::iter::once(true)).collect();
+        Recognizer { model, dict, latinless, words: false }
+    }
+
+    /// Read each cut of `img` with no Latin letters or digits allowed: a Cyrillic or Greek pack
+    /// asked for the word in its own alphabet where it read look-alikes ("py6." for "руб."). A
+    /// word-by-word model reads as [`Recognizer::read`] does.
+    pub fn read_without_latin(&self, img: &Rgb, crops: &[Crop]) -> Result<Vec<LineRead>, String> {
+        if self.words {
+            return self.read(img, crops);
+        }
+        self.read_cuts(img, crops, Some(&self.latinless))
     }
 
     /// The model reads one word at a time and gives it in logical order (the Hebrew pack): each
@@ -1293,7 +1331,7 @@ impl Recognizer {
 
     /// Read each cut of `img`.
     pub fn read(&self, img: &Rgb, crops: &[Crop]) -> Result<Vec<LineRead>, String> {
-        let lines = self.read_cuts(img, crops)?;
+        let lines = self.read_cuts(img, crops, None)?;
         if !self.words {
             return Ok(lines);
         }
@@ -1304,7 +1342,7 @@ impl Recognizer {
             words.extend(word_spans(&l.ink).into_iter().map(|(a, b)| (i, (a as f32 / w, b as f32 / w))));
         }
         let cuts: Vec<Crop> = words.iter().filter_map(|(i, (a, b))| crops.get(*i).map(|c| c.sub(*a, *b))).collect();
-        let reads = self.read_cuts(img, &cuts)?;
+        let reads = self.read_cuts(img, &cuts, None)?;
         let (words, reads) = self.join_numbers(img, crops, &lines, words, reads)?;
         let mut out: Vec<LineRead> = lines
             .into_iter()
@@ -1361,7 +1399,7 @@ impl Recognizer {
             })
             .collect();
         let cuts: Vec<Crop> = joined.iter().flatten().map(|(_, c)| *c).collect();
-        let mut again = self.read_cuts(img, &cuts)?.into_iter();
+        let mut again = self.read_cuts(img, &cuts, None)?.into_iter();
         let (mut out_words, mut out_reads) = (Vec::with_capacity(words.len()), Vec::with_capacity(reads.len()));
         for (g, j) in groups.iter().zip(joined) {
             let read = j.and_then(|(span, _)| Some((span, again.next()?)));
@@ -1385,7 +1423,7 @@ impl Recognizer {
     }
 
     /// Read each cut of `img` as a whole.
-    fn read_cuts(&self, img: &Rgb, crops: &[Crop]) -> Result<Vec<LineRead>, String> {
+    fn read_cuts(&self, img: &Rgb, crops: &[Crop], allowed: Option<&[bool]>) -> Result<Vec<LineRead>, String> {
         let mut order: Vec<usize> = (0..crops.len()).collect();
         order.sort_by_key(|&i| crops.get(i).map_or(0, |c| c.width));
         let mut out: Vec<LineRead> = vec![LineRead::default(); crops.len()];
@@ -1484,7 +1522,7 @@ impl Recognizer {
             for (b, &i) in chunk.iter().enumerate() {
                 let Some(crop) = crops.get(i) else { continue };
                 let Some(probs) = all.get(b * steps * classes..(b + 1) * steps * classes) else { continue };
-                let glyphs = glyphs(&ctc_decode(probs, steps, classes, &self.dict), crop.width, steps, padded);
+                let glyphs = glyphs(&ctc_decode(probs, steps, classes, &self.dict, allowed), crop.width, steps, padded);
                 let (ink, core, rows, holes) = inks.get(b).cloned().unwrap_or_default();
                 if let Some(slot) = out.get_mut(i) {
                     *slot = LineRead { confidence: confidence(&glyphs), glyphs, ink, core, rows, holes };
@@ -1532,11 +1570,33 @@ mod tests {
         let dict: Vec<String> = ["a", "b"].map(String::from).to_vec();
         // a a _ a b space b
         let probs = one_hot(&[1, 1, 0, 1, 2, 3, 2], 4);
-        let text: String = ctc_decode(&probs, 7, 4, &dict).iter().map(|r| r.text.clone()).collect();
+        let text: String = ctc_decode(&probs, 7, 4, &dict, None).iter().map(|r| r.text.clone()).collect();
         assert_eq!(text, "aab b");
-        assert_eq!(ctc_decode(&probs, 7, 4, &dict)[2].step, 4);
+        assert_eq!(ctc_decode(&probs, 7, 4, &dict, None)[2].step, 4);
         // Short buffers stop early instead of failing.
-        assert_eq!(ctc_decode(&probs[..6], 7, 4, &dict).len(), 1);
+        assert_eq!(ctc_decode(&probs[..6], 7, 4, &dict, None).len(), 1);
+    }
+
+    #[test]
+    fn letters_with_a_digit_among_them_are_look_alikes() {
+        let read =
+            |t: &str| LineRead { glyphs: t.chars().map(|c| Glyph { text: c.into(), fu0: 0.0, fu1: 0.0, prob: 0.9 }).collect(), ..Default::default() };
+        assert!(letters_and_digits(&read("1 250 py6.")));
+        assert!(!letters_and_digits(&read("Ох80070005 macOS 14")));
+        assert!(!letters_and_digits(&read("PDF 2024")));
+    }
+
+    #[test]
+    fn decoding_can_keep_to_allowed_characters() {
+        // Classes: blank, "p", "р" (Cyrillic), "6", space. One step: "p" 0.6, "р" 0.3, "6" 0.05.
+        let dict: Vec<String> = ["p", "р", "6"].iter().map(|s| s.to_string()).collect();
+        let probs = [0.05, 0.6, 0.3, 0.05, 0.0];
+        assert_eq!(ctc_decode(&probs, 1, 5, &dict, None)[0].text, "p");
+        let allowed = [true, false, true, false, true];
+        let read = ctc_decode(&probs, 1, 5, &dict, Some(&allowed));
+        assert_eq!(read[0].text, "р");
+        // Its probability among the allowed classes.
+        assert!((read[0].prob - 0.3 / 0.35).abs() < 1e-5, "{read:?}");
     }
 
     #[test]

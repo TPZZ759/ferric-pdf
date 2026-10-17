@@ -777,7 +777,7 @@ impl Ocr {
         // Cut at the paper between words: a cut through a word reads as two halves.
         let parts = snap_parts(lines, parts, model, &installed);
         let others: Vec<Script> = installed.iter().copied().filter(|s| *s != model).collect();
-        let changed = self.merge_parts(img, crops, lines, &parts, Vec::new(), &page, model, &others, main, &installed)?;
+        let changed = self.merge_parts(img, crops, lines, &parts, Vec::new(), &page, model, &others, main, &installed, false)?;
         // Where another model's words went into part of a line, the rest of the part is looked at
         // again word by word: a part with words in several scripts reads worse, with every model,
         // than each word on its own. (A line replaced as a whole is in one script.)
@@ -790,7 +790,7 @@ impl Ocr {
         }
         // The page's own model reads those parts again too: a character it skipped in a whole
         // line it may read on its own.
-        self.merge_parts(img, crops, lines, &closer, Vec::new(), &page, model, &installed, main, &installed)?;
+        self.merge_parts(img, crops, lines, &closer, Vec::new(), &page, model, &installed, main, &installed, false)?;
         // Latin words that are likely Cyrillic or Greek read as Latin look-alikes, now that the
         // other models' words show which scripts the page and each line are in: read again by the
         // models of those scripts.
@@ -814,7 +814,14 @@ impl Ocr {
             }
             let looks = snap_parts(lines, looks, model, &installed);
             if !packs.is_empty() {
-                self.merge_parts(img, crops, lines, &looks, Vec::new(), &page, model, &packs, main, &installed)?;
+                // In a line mostly in Cyrillic or Greek, the packs read without Latin letters (all
+                // of them read "руб." as "py6." there); elsewhere a Latin word may be one indeed.
+                let in_script = |(i, _): &Part| {
+                    lines.get(*i).is_some_and(|l| matches!(mixed::major_writing(&l.glyphs), Some(mixed::Writing::Cyrillic | mixed::Writing::Greek)))
+                };
+                let (own, rest): (Vec<Part>, Vec<Part>) = looks.into_iter().partition(in_script);
+                self.merge_parts(img, crops, lines, &own, Vec::new(), &page, model, &packs, main, &installed, true)?;
+                self.merge_parts(img, crops, lines, &rest, Vec::new(), &page, model, &packs, main, &installed, false)?;
             }
         }
         self.letters(img, crops, lines, &first, &letters, model, &others, main, &installed, &page)
@@ -863,7 +870,7 @@ impl Ocr {
             }
         }
         let seed = self.list_readings(img, crops, &alt, letters, others, main)?;
-        self.merge_parts(img, crops, &mut alt, letters, seed, page, model, others, main, installed)?;
+        self.merge_parts(img, crops, &mut alt, letters, seed, page, model, others, main, installed, false)?;
         // How well a list reads: the mean probability of what was read over it, times the share
         // of its letters with something read.
         let score = |l: &rec::LineRead, i: usize| -> f32 {
@@ -949,7 +956,8 @@ impl Ocr {
     /// Read `parts` of `lines` with the other installed models and merge in the readings that win
     /// ([`mixed::merge_span`]). With many parts, in rounds: every model not yet chosen reads a
     /// sample of the widest parts still unsettled, and those whose words were used there read the
-    /// rest; until a round chooses no new model. Returns the parts that changed.
+    /// rest; until a round chooses no new model. With `latinless`, the packs read without Latin
+    /// letters ([`rec::Recognizer::read_without_latin`]). Returns the parts that changed.
     #[allow(clippy::too_many_arguments)]
     fn merge_parts(
         &self,
@@ -963,6 +971,7 @@ impl Ocr {
         others: &[Script],
         main: &Arc<rec::Recognizer>,
         installed: &[Script],
+        latinless: bool,
     ) -> Result<Vec<Part>, OcrError> {
         if parts.is_empty() {
             return Ok(Vec::new());
@@ -981,7 +990,18 @@ impl Ocr {
             let which = which.as_slice();
             let r = if m == Script::Main { main.clone() } else { self.recognizer(m)? };
             let sub: Vec<rec::Crop> = which.iter().filter_map(|&k| cuts.get(k).copied()).collect();
-            for (&k, read) in which.iter().zip(r.read(img, &sub).map_err(OcrError::Recognize)?) {
+            let mut reads = r.read(img, &sub).map_err(OcrError::Recognize)?;
+            if latinless && m != Script::Main {
+                // Read again in the pack's own alphabet where its reading is unsure or runs letters
+                // and digits together ("py6."): a sure Latin word ("macOS", "PDF") is one.
+                let again = r.read_without_latin(img, &sub).map_err(OcrError::Recognize)?;
+                for (read, own) in reads.iter_mut().zip(again) {
+                    if read.confidence < mixed::UNSURE || rec::letters_and_digits(read) {
+                        *read = own;
+                    }
+                }
+            }
+            for (&k, read) in which.iter().zip(reads) {
                 if let Some(c) = candidates.get_mut(k) {
                     c.push(mixed::Candidate { model: m, read });
                 }
