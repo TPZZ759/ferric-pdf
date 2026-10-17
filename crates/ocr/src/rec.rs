@@ -623,6 +623,52 @@ pub(crate) fn letter_list(line: &LineRead) -> Vec<(f32, f32)> {
     out
 }
 
+/// Check boxes in front of their labels ("☐ Family", "☐ Other:"): a square read on its own before
+/// a word is a ballot box (U+2610), not the white square of mathematics (U+25A1, "lemma. □"); and a
+/// lone final-form Hebrew letter on a line with no other Hebrew ("ם Newspaper": the Hebrew pack
+/// reading a box nobody else read) is one too (a final form never stands alone).
+pub(crate) fn check_boxes(line: &mut LineRead) {
+    use crate::mixed::{Writing, writing};
+    let words: Vec<(usize, usize)> = {
+        let mut out = Vec::new();
+        let mut start: Option<usize> = None;
+        for i in 0..=line.glyphs.len() {
+            let space = line.glyphs.get(i).is_none_or(Glyph::is_space);
+            match (start, space) {
+                (None, false) => start = Some(i),
+                (Some(s), true) => {
+                    out.push((s, i));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+    let text = |(a, b): (usize, usize)| -> String { line.glyphs.get(a..b).unwrap_or(&[]).iter().map(|g| g.text.as_str()).collect() };
+    let final_form = |t: &str| matches!(t, "ם" | "ן" | "ך" | "ף" | "ץ");
+    // Hebrew elsewhere on the line: the letters are Hebrew after all.
+    let hebrew = words.iter().any(|&w| {
+        let t = text(w);
+        !final_form(&t) && t.chars().any(|c| writing(c) == Some(Writing::Hebrew))
+    });
+    let mut boxes: Vec<usize> = Vec::new();
+    for (k, &w) in words.iter().enumerate() {
+        let t = text(w);
+        let lone_final = !hebrew && final_form(&t);
+        // Before a word with letters.
+        let label = words.get(k + 1).is_some_and(|&n| text(n).chars().any(char::is_alphabetic));
+        if (t == "□" || lone_final) && label {
+            boxes.push(w.0);
+        }
+    }
+    for i in boxes {
+        if let Some(g) = line.glyphs.get_mut(i) {
+            g.text = "☐".into();
+        }
+    }
+}
+
 /// Tamil vowel signs written in two parts, either side of the consonant (ொ is ெ before it and ா
 /// after it), as one character in logical order, as Unicode composes them: a model reading the two
 /// parts as two characters ("ெ" "ா"), or the whole sign and then its right part again ("தொான்"
@@ -1664,6 +1710,26 @@ mod tests {
         let far = vec![(0, (0.0, 0.1)), (0, (0.2, 0.3)), (1, (0.0, 0.1))];
         assert_eq!(number_groups(&far, &[read("12"), read("34"), read("5")], &[480, 480]), vec![vec![0], vec![1], vec![2]]);
         assert!(numeric(&read("1,250.75")) && !numeric(&read(".")) && !numeric(&read("12א")));
+    }
+
+    #[test]
+    fn squares_before_labels_are_check_boxes() {
+        let line = |t: &str| {
+            let glyphs: Vec<Glyph> =
+                t.chars().enumerate().map(|(i, c)| Glyph { text: c.into(), fu0: i as f32 * 0.02, fu1: i as f32 * 0.02 + 0.01, prob: 0.9 }).collect();
+            LineRead { confidence: 0.9, glyphs, ..Default::default() }
+        };
+        for (read, want) in [
+            ("□ Family □ Student", "☐ Family ☐ Student"),
+            ("ם Newspaper ☑ Friend ם Internet", "☐ Newspaper ☑ Friend ☐ Internet"),
+            // The end of a proof, and Hebrew words, stay as they are.
+            ("lemma. □", "lemma. □"),
+            ("ם שלום", "ם שלום"),
+        ] {
+            let mut l = line(read);
+            check_boxes(&mut l);
+            assert_eq!(text(&l), want);
+        }
     }
 
     #[test]
