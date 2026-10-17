@@ -491,17 +491,17 @@ pub(crate) fn merge_span(
         }
     };
     let mut raw: Vec<Reading> = candidates.iter().flat_map(|c| readings(c.model, &c.read.glyphs, false, |f| a + f * k)).collect();
-    // A pack's Latin letters, read surely where the main model read the same letters with
-    // accents (which the packs' character lists lack: "U" and "Ü"), confirm the main model's
-    // reading: it counts as sure as the pack's, and the pack's goes.
+    // A pack's Latin letters, read well enough ([`ALTERNATE_MIN`]) where the main model read the
+    // same letters with accents (which the packs' character lists lack: "U" and "Ü"), even unsurely,
+    // confirm the main model's reading: it counts as sure as the pack's, and the pack's goes.
     let tol0 = if line.ink.is_empty() { 0.0 } else { 0.3 * crate::rec::HEIGHT as f32 / line.ink.len() as f32 };
     let confirms = |m: &Reading, p: &Reading| {
         m.model == Script::Main
             && p.model != Script::Main
             && p.writing == Some(Writing::Latin)
             && m.writing == Some(Writing::Latin)
-            && p.prob >= SURE
-            && m.prob >= 0.5
+            && p.prob >= ALTERNATE_MIN
+            && m.prob >= 0.3
             && m.lo < p.hi + tol0
             && p.lo < m.hi + tol0
             && same_letters_but_accents(&text_of(&m.glyphs), &text_of(&p.glyphs))
@@ -1095,6 +1095,11 @@ mod tests {
         let cands = [cand(Script::Thai, &[("S", 0.2, 0.95)]), cand(Script::Main, &[("Ş", 0.2, 0.6)])];
         let (m, used) = merge_span(Script::Greek, &line, span, &cands, &installed, &[]).unwrap();
         assert_eq!((text(&m).as_str(), used), ("Ş", vec![Script::Main]));
+        // On a degraded list of letters the packs are less sure of "s" (0.8) and the main model of
+        // "ş" (0.4): still the accent counts.
+        let cands = [cand(Script::Thai, &[("s", 0.2, 0.8)]), cand(Script::Main, &[("ş", 0.2, 0.4)])];
+        let (m, used) = merge_span(Script::Greek, &line, span, &cands, &installed, &[]).unwrap();
+        assert_eq!((text(&m).as_str(), used), ("ş", vec![Script::Main]));
     }
 
     #[test]
