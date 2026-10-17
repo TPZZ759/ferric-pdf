@@ -1023,7 +1023,8 @@ const MAX_ERASE: usize = 40_000_000;
 /// Erase a word's ink: the region is `s ∈ lim`, `t ∈ t` of `frame`; the word's letters are the
 /// pieces of ink there (connected off-paper pixels) that reach into `word` along the line and
 /// either touch the line's core band (baseline to x-height) or lie wholly inside the region
-/// (dots, accents, commas). Pieces cut by the region's top or bottom without touching the core
+/// (dots, accents, commas), and the pieces touching the core band that lie between the region's
+/// ends (between the neighbours). Pieces cut by the region's top or bottom without touching the core
 /// band belong to the lines above and below, and stay. The letters and the pixels next to them
 /// are repainted from the paper around them.
 pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, f64), t: (f64, f64), m: &Measure, rng: &mut Rng) -> Erased {
@@ -1095,7 +1096,7 @@ pub(crate) fn ink_mask(r: &Raster, frame: &Frame, word: (f64, f64), lim: (f64, f
             seen[idx(x, y)] = true;
             stack.push((x, y));
             piece.clear();
-            let (mut in_word, mut in_core, mut cut) = (false, false, false);
+            let (mut in_word, mut in_core, mut cut, mut ends) = (false, false, false, false);
             while let Some((px, py)) = stack.pop() {
                 piece.push((px, py));
                 if let Some((ps, pt)) = local(px, py) {
@@ -1103,6 +1104,7 @@ pub(crate) fn ink_mask(r: &Raster, frame: &Frame, word: (f64, f64), lim: (f64, f
                     in_word |= (word.0..=word.1).contains(&ps);
                     in_core |= (core.0..=core.1).contains(&pt);
                     cut |= pt <= t.0 + edge || pt >= t.1 - edge;
+                    ends |= ps <= s.0 + edge || ps >= s.1 - edge;
                 }
                 for dy in -1i64..=1 {
                     for dx in -1i64..=1 {
@@ -1118,7 +1120,10 @@ pub(crate) fn ink_mask(r: &Raster, frame: &Frame, word: (f64, f64), lim: (f64, f
                     }
                 }
             }
-            if in_word && (in_core || !cut) {
+            // A piece on the line's letters wholly between the neighbours (the region's ends) is
+            // the word's too, though it lies past the ink found for it: a letter broken off by
+            // noise or blur, or one the recognised box stops short of.
+            if in_word && (in_core || !cut) || in_core && !cut && !ends {
                 for &(px, py) in &piece {
                     chosen[idx(px, py)] = true;
                 }

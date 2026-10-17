@@ -1727,3 +1727,31 @@ fn the_recognised_layer_draws_in_a_font_inside_the_file() {
     let renamed = layer::rename_font(b"/PCHelv 1 Tf (/PCHelv) Tj % /PCHelv\n/PCHelvX 2 Tf [/PCHelv]", "PCHelv", "PCOcrHelv");
     assert_eq!(renamed, b"/PCOcrHelv 1 Tf (/PCHelv) Tj % /PCHelv\n/PCHelvX 2 Tf [/PCOcrHelv]".to_vec());
 }
+
+#[test]
+fn a_piece_of_the_last_letter_past_the_word_s_ink_is_erased_too() {
+    // A noisy scan breaks a letter: a piece of it stands apart, past the ink found for the word
+    // (its recognised box ends before it). It is erased with the word; nothing is left beside
+    // the new letters.
+    let words = two_lines();
+    let mut px = draw(600, 200, &words, 0);
+    for y in 52..70 {
+        for x in 266..270 {
+            px[y * 600 + x] = INK;
+        }
+    }
+    let mut doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &ocr_layer(&words, 0.5, 100.0),
+        &[],
+    );
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    crate::replace_word(&mut doc, 0, 0, 1, "earth").unwrap();
+    let (after, _) = image_pixels(&doc);
+    assert!(!has_ink(&after.data, 600, [150, 30, 290, 76]), "the broken-off piece goes with the word");
+    let (_, outside) = diff(&px, &after.data, 600, [148, 20, 299, 82]);
+    assert_eq!(outside, 0, "\"Hello\" and the second line keep their pixels");
+}
