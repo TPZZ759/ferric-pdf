@@ -1148,6 +1148,9 @@ type Profiles = (Vec<f32>, Vec<f32>, Vec<(u8, u8)>);
 const WORD_GAP: usize = 10;
 /// Most words read in one line by a word-by-word model.
 const MAX_WORDS: usize = 256;
+/// How wide (pixels of the cut) a character a word-by-word model read is placed: about a step of
+/// the line models' output.
+const GLYPH_STEP: f32 = 8.0;
 /// Words read as parts of a number, at most this far apart (pixels of the cut, padding included),
 /// are read again together ([`Recognizer::join_numbers`]).
 const NUMBER_GAP: usize = 2 * WORD_GAP;
@@ -1178,6 +1181,26 @@ fn word_spans(ink: &[f32]) -> Vec<(usize, usize)> {
         spans.push((s, last));
     }
     spans.into_iter().take(MAX_WORDS).map(|(a, b)| (a.saturating_sub(4), (b + 5).min(ink.len()))).collect()
+}
+
+/// The letters of a word read on its own (`visual`, in visual order), placed in `line` over the
+/// word's ink within `span` (not the paper the cut carries either side): each as narrow as a step
+/// of the other models' readings, at the middle of its share, so its words lie and weigh as theirs
+/// do where readings of a part are compared ([`crate::mixed`]).
+fn place_word(line: &mut LineRead, span: (f32, f32), visual: &[char], prob: f32) {
+    let w = line.ink.len().max(1) as f32;
+    let px = |f: f32| ((f * w).max(0.0) as usize).min(line.ink.len());
+    let inked: Vec<usize> = (px(span.0)..px(span.1)).filter(|&x| line.ink.get(x).is_some_and(|d| *d > 0.3)).collect();
+    let (a, b) = match (inked.first(), inked.last()) {
+        (Some(&x0), Some(&x1)) => (x0 as f32 / w, (x1 + 1) as f32 / w),
+        _ => span,
+    };
+    let step = (b - a) / visual.len().max(1) as f32;
+    let narrow = step.min(GLYPH_STEP / w);
+    for (k, c) in visual.iter().enumerate() {
+        let centre = a + (k as f32 + 0.5) * step;
+        line.glyphs.push(Glyph { text: c.to_string(), fu0: centre - narrow / 2.0, fu1: centre + narrow / 2.0, prob });
+    }
 }
 
 /// Whether a word-by-word model's reading is (part of) a number: digits, with the marks numbers
@@ -1249,11 +1272,7 @@ impl Recognizer {
             if !line.glyphs.is_empty() {
                 line.glyphs.push(Glyph { text: " ".into(), fu0: a, fu1: a, prob: 1.0 });
             }
-            let step = (b - a) / visual.len().max(1) as f32;
-            for (k, c) in visual.iter().enumerate() {
-                let fu0 = a + k as f32 * step;
-                line.glyphs.push(Glyph { text: c.to_string(), fu0, fu1: fu0 + step, prob });
-            }
+            place_word(line, (a, b), &visual, prob);
         }
         for l in &mut out {
             l.confidence = confidence(&l.glyphs);
@@ -1735,6 +1754,20 @@ mod tests {
         let mut empty = LineRead::default();
         split_at_gaps(&mut empty);
         assert_eq!(empty, LineRead::default());
+    }
+
+    #[test]
+    fn letters_of_a_word_read_alone_are_placed_over_its_ink() {
+        // A 200-px cut; the word's ink over 54-96 inside its cut 50-101 (paper either side).
+        let mut ink = vec![0.0f32; 200];
+        ink[54..96].iter_mut().for_each(|d| *d = 1.0);
+        let mut line = LineRead { ink, ..Default::default() };
+        place_word(&mut line, (0.25, 0.505), &['a', 'b', 'c'], 0.9);
+        let at: Vec<(f32, f32)> = line.glyphs.iter().map(|g| (g.fu0 * 200.0, g.fu1 * 200.0)).collect();
+        // Shares of 14 px from 54: centres 61, 75, 89; each 8 px wide.
+        for ((x0, x1), c) in at.iter().zip([61.0, 75.0, 89.0]) {
+            assert!((x0 - (c - 4.0)).abs() < 0.01 && (x1 - (c + 4.0)).abs() < 0.01, "{at:?}");
+        }
     }
 
     #[test]

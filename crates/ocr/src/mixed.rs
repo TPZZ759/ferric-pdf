@@ -166,7 +166,7 @@ pub(crate) fn suspects(
                     || (page.contains(&w) && look_alike_word(t, w, 2) && (odd_accent(t) || t.chars().filter(|c| c.is_alphabetic()).count() >= 4))
             })
     };
-    join(doubtful_words(line, unread, (0.0, 1.0), if eager { UNSURE } else { 0.0 }, |t| foreign(t) || look_alike_mix(t) || implausible(t)), true)
+    join(doubtful_words(line, unread, (0.0, 1.0), if eager { UNSURE } else { 0.0 }, |t, _| foreign(t) || look_alike_mix(t) || implausible(t)), true)
 }
 
 /// Lowercase and capital Latin letters (and digits) that print like letters of `to` (Cyrillic or
@@ -191,21 +191,22 @@ pub(crate) fn look_alike_word(text: &str, to: Writing, min: usize) -> bool {
 /// After the other models' words went in: the words of `line` read as Latin letters that are
 /// likely another script's (Cyrillic or Greek, as `page` has it surely somewhere): any Latin word
 /// in a line mostly in that script ([`major_writing`]: "pyá." for "руб." among Russian words), and
-/// Latin words of four or more letters that all print like that script's ([`look_alike_word`],
-/// "pycckuǔ" for "русский"), or with an accent no European language writes. With the scripts whose
-/// models should read them.
+/// Latin words of four or more letters (or of two, read unsurely) that all print like that
+/// script's ([`look_alike_word`], "pycckuǔ" for "русский"), or with an accent no European language
+/// writes. With the scripts whose models should read them.
 pub(crate) fn look_alike_parts(line: &LineRead, page: &[Writing]) -> (Vec<(f32, f32)>, Vec<Writing>) {
     let major = major_writing(&line.glyphs);
     let mut scripts: Vec<Writing> = Vec::new();
-    let mut hit = |t: &str| {
+    let mut hit = |t: &str, prob: f32| {
         if writing_of([t]) != Some(Writing::Latin) {
             return false;
         }
         let mut any = false;
         for w in [Writing::Cyrillic, Writing::Greek] {
             let letters = t.chars().filter(|c| c.is_alphabetic()).count();
+            // Short look-alikes too when read unsurely ("py" left of a Russian word).
             let likely = major == Some(w)
-                || (page.contains(&w) && look_alike_word(t, w, 2) && (odd_accent(t) || letters >= 4))
+                || (page.contains(&w) && look_alike_word(t, w, 2) && (odd_accent(t) || letters >= 4 || prob < UNSURE))
                 || (page.contains(&w) && odd_accent(t));
             if likely {
                 any = true;
@@ -333,12 +334,18 @@ fn look_alike_mix(text: &str) -> bool {
 /// holding words in several scripts reads worse with every model than each word alone).
 pub(crate) fn holes(line: &LineRead, unread: &[(f32, f32)], span: (f32, f32)) -> Vec<(f32, f32)> {
     let unread: Vec<(f32, f32)> = unread.iter().map(|&(a, b)| (a.max(span.0), b.min(span.1))).filter(|(a, b)| b > a).collect();
-    join(doubtful_words(line, &unread, span, UNSURE, |_| false), false)
+    join(doubtful_words(line, &unread, span, UNSURE, |_, _| false), false)
 }
 
 /// `unread`, and the parts of the words in `span` read with less than `unsure` or whose text is
 /// `foreign`, each reaching halfway to its neighbours.
-fn doubtful_words(line: &LineRead, unread: &[(f32, f32)], span: (f32, f32), unsure: f32, mut foreign: impl FnMut(&str) -> bool) -> Vec<(f32, f32)> {
+fn doubtful_words(
+    line: &LineRead,
+    unread: &[(f32, f32)],
+    span: (f32, f32),
+    unsure: f32,
+    mut foreign: impl FnMut(&str, f32) -> bool,
+) -> Vec<(f32, f32)> {
     let mut spans: Vec<(f32, f32)> = unread.to_vec();
     let mut i = 0;
     while i < line.glyphs.len() {
@@ -358,7 +365,7 @@ fn doubtful_words(line: &LineRead, unread: &[(f32, f32)], span: (f32, f32), unsu
         }
         let prob = word.iter().map(|g| g.prob).sum::<f32>() / word.len().max(1) as f32;
         let text: String = word.iter().map(|g| g.text.as_str()).collect();
-        if prob >= unsure && !foreign(&text) {
+        if prob >= unsure && !foreign(&text, prob) {
             continue;
         }
         // Halfway to the glyphs before and after.
@@ -589,15 +596,20 @@ pub(crate) fn merge_span(
     // of first-reading words that are junk when they are a number: letters of a script its model
     // doesn't own (an Arabic model's "12/10/20262'7Nn,n" over a Hebrew date).
     let clear = if line.ink.is_empty() { 0.0 } else { 0.6 * crate::rec::HEIGHT as f32 / line.ink.len() as f32 };
+    // (Letters and digits: punctuation beside a number is no part of the word it is missing from:
+    // "الطابق 3،" read as one run with its comma but without the "3".)
     let near = |r: &Reading| {
-        line.glyphs.iter().filter(|g| !g.text.trim().is_empty()).any(|g| (g.fu0 + g.fu1) / 2.0 > r.lo - clear && (g.fu0 + g.fu1) / 2.0 < r.hi + clear)
+        line.glyphs
+            .iter()
+            .filter(|g| g.text.chars().any(char::is_alphanumeric))
+            .any(|g| (g.fu0 + g.fu1) / 2.0 > r.lo - clear && (g.fu0 + g.fu1) / 2.0 < r.hi + clear)
     };
     let junk = |f: &Reading| f.writing.is_some_and(|w| !stands(w, model, installed));
     let fills = |r: &Reading| {
         let under: Vec<&Reading> = first.iter().filter(|f| overlaps(f, r)).collect();
         // A number, not a lone digit that passes for a letter ("1" for "і").
         let number = text_of(&r.glyphs).chars().filter(char::is_ascii_digit).count() >= 2;
-        r.writing.is_some() || if under.is_empty() { !near(r) } else { number && under.iter().all(|f| junk(f)) }
+        r.writing.is_some() || !near(r) || (!under.is_empty() && number && under.iter().all(|f| junk(f)))
     };
     let others: Vec<Reading> = others.iter().filter(|r| !doubtful(r) && fills(r)).cloned().collect();
     if others.is_empty() {
@@ -1013,6 +1025,26 @@ mod tests {
         let t = text(&merged);
         assert!(t.contains("ةيبرعلا") && (t.contains("हिन्दी") || t.contains("ไทย")), "{t}");
         assert!(used.len() >= 2, "{used:?}");
+    }
+
+    #[test]
+    fn short_look_alikes_read_unsurely_are_read_again_where_the_script_is() {
+        let page = [Writing::Latin, Writing::Cyrillic];
+        let word =
+            |t: &str, x: f32, p: f32| -> Vec<Glyph> { t.chars().enumerate().map(|(i, c)| g(&c.to_string(), x + i as f32 * 0.03, p)).collect() };
+        let mut glyphs = word("English", 0.0, 0.99);
+        glyphs.push(g(" ", 0.3, 1.0));
+        glyphs.extend(word("py", 0.4, 0.67));
+        glyphs.push(g(" ", 0.6, 1.0));
+        glyphs.extend(word("all", 0.7, 0.99));
+        let (spans, scripts) = look_alike_parts(&read(glyphs.clone()), &page);
+        assert_eq!((spans.len(), scripts), (1, vec![Writing::Cyrillic]));
+        // Read surely, or on a page without Cyrillic, two letters are just a Latin word.
+        for g in glyphs.iter_mut().filter(|g| g.text == "p" || g.text == "y") {
+            g.prob = 0.95;
+        }
+        assert!(look_alike_parts(&read(glyphs.clone()), &page).0.is_empty());
+        assert!(look_alike_parts(&read(glyphs), &[Writing::Latin]).0.is_empty());
     }
 
     #[test]
