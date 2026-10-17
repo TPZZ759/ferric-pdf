@@ -402,6 +402,12 @@ impl<'a> Page<'a> {
         if brute_force && !dict.contains_key(CONTENTS) {
             return None;
         }
+        // PdfCraft patch: brute-forcing takes only page dictionaries. Annotations have
+        // `/Contents` too (their text), so a fuzzed file with a lost page tree and three
+        // comments read as four pages (poppler-395).
+        if brute_force && dict.get::<Name<'_>>(TYPE).as_deref() != Some(b"Page") {
+            return None;
+        }
 
         let media_box = dict.get::<Rect>(MEDIA_BOX).or(ctx.media_box).unwrap_or(A4);
 

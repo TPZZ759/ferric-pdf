@@ -4053,6 +4053,22 @@ trailer << /Root 1 0 R >>
         assert_eq!(&page.rgba[((38 * 40 + 1) * 4)..][..4], &[255, 0, 0, 255], "the square after the old cap draws");
     }
 
+    /// poppler-395 (fuzzed): the catalog's page tree is missing, so the reader searches the file for
+    /// pages. It took every dictionary with `/Contents`, comments (whose `/Contents` is their text)
+    /// included, and showed four pages where the file has one.
+    #[test]
+    fn a_lost_page_tree_is_rebuilt_from_page_objects_only() {
+        let pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 9 0 R >> endobj\n\
+            2 0 obj << /Type /Page /MediaBox [0 0 100 100] /Contents 3 0 R >> endobj\n\
+            3 0 obj << /Length 0 >> stream\n\nendstream endobj\n\
+            4 0 obj << /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Contents (a comment) >> endobj\n\
+            5 0 obj << /Subtype /FreeText /Rect [0 0 10 10] /Contents (another) >> endobj\n\
+            trailer << /Root 1 0 R >>\n%%EOF\n"
+            .to_vec();
+        let parsed = hayro_syntax::Pdf::new(pdf).unwrap();
+        assert_eq!(parsed.pages().len(), 1);
+    }
+
     /// pdf.js bug 1978317 packs 65,542 objects in one object stream. Every object read parsed the
     /// stream's whole index again (quadratic: extracting the page's text took 44 s, rendering it
     /// 65 s); the index is now parsed once per stream.

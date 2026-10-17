@@ -47,3 +47,8 @@ parsed the whole index again, so extracting the page's text took 44 s and render
 hayro-syntax `Data::objstm_index` keeps each object stream's parsed (number, offset) index, and the
 offset sum is checked. Test: pdfcraft-render
 `raster::tests::objects_of_one_huge_object_stream_are_read_in_linear_time` (27 s before, 0.05 s after).
+
+Brute-force page search (poppler-395 fuzzed: a lost page tree and three comments read as four
+pages, so the viewer and the editor disagreed on the page count and every edit failed): hayro-syntax
+`Page::new` in brute-force mode takes only `/Type /Page` dictionaries (annotations have `/Contents`
+too). Test: pdfcraft-render `raster::tests::a_lost_page_tree_is_rebuilt_from_page_objects_only`.
