@@ -338,3 +338,33 @@ fn right_to_left_words_of_two_table_cells_are_not_run_together() {
         }
     }
 }
+
+#[test]
+fn arabic_drawn_with_presentation_forms_reads_and_edits_as_letters() {
+    // "سلام" drawn as a shaping writer maps its glyphs (ToUnicode to presentation forms), left to
+    // right: isolated meem, final lam-alef, initial seen.
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def \
+                /CMapName /Forms def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange \
+                4 beginbfchar <20> <0020> <61> <FEE1> <62> <FEFC> <63> <FEB3> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end";
+    let content = "BT /F1 20 Tf 300 700 Td (abc) Tj ET";
+    let objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+    ];
+    let mut doc = pdf(&objs);
+    let read = |doc: &Document| text_lines(doc, 0).unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+    assert_eq!(read(&doc), "سلام");
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].editor_text, "سلام");
+    // Typed letters are drawn with the font's own forms, and read back as typed, saved too.
+    replace_line(&mut doc, 0, 0, "سلام سلام").unwrap();
+    assert_eq!(read(&doc), "سلام سلام");
+    let shown: String = shows(&doc).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(shown, "abc abc");
+    let saved = pdfcraft_cos::write_incremental(&doc, &pdfcraft_cos::SaveOptions::default()).unwrap();
+    let reopened = Document::open(std::sync::Arc::new(saved)).unwrap();
+    assert_eq!(read(&reopened), "سلام سلام");
+}

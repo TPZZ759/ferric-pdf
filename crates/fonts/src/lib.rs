@@ -9,6 +9,7 @@ mod craft;
 pub mod embedding;
 mod encodings;
 pub mod faces;
+mod forms;
 pub mod kerning;
 pub mod pdf;
 mod script;
@@ -21,6 +22,7 @@ pub use craft::{
     document_japanese_fonts_for_style, document_thai_font, ui_arabic_fonts, ui_chinese_fonts, ui_cjk_fonts, ui_hebrew_fonts, ui_japanese_fonts,
     ui_telugu_fonts, ui_thai_fonts,
 };
+pub use forms::{normalize_presentation_forms, persian_or_urdu};
 pub use script::{
     GlyphError, GlyphOutline, INTER_REGULAR, MAX_SIGNATURE_CHARS, ScriptOutline, japanese_glyph, japanese_glyph_from, script_missing, script_outline,
 };
