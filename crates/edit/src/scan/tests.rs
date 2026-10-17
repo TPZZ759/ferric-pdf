@@ -1501,3 +1501,23 @@ fn words_swapped_across_runs_are_repainted_in_place_not_rewrapped() {
     let blocks = crate::text_blocks(&reopen(&doc), 0).unwrap();
     assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["world Hello Second line"]);
 }
+
+#[test]
+fn a_misread_with_tall_letters_the_ink_lacks_is_sized_by_its_x_height() {
+    // Two lines of the same small letters (no ascenders in the picture), one recognised as
+    // "Hill" (capital and ascenders), the other as "oven": both are measured the same size.
+    let Some(face) = arimo() else { return };
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    let words = [Word { text: "Hill", px: [40.0, 34.0, 88.0, 76.0] }, Word { text: "oven", px: [40.0, 104.0, 88.0, 146.0] }];
+    let px = draw(600, 200, &words, 0);
+    let doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &ocr_layer(&words, 0.5, 100.0),
+        &[],
+    );
+    let (hill, oven) = (scan_look(&doc, 0, 0).unwrap().size, scan_look(&doc, 0, 1).unwrap().size);
+    assert!((hill / oven - 1.0).abs() < 0.1, "{hill} vs {oven}");
+}
