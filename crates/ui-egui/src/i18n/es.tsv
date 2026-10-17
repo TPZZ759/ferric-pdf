@@ -1856,6 +1856,8 @@ action wizard	Start	Iniciar
 	The document has no XMP metadata	El documento no tiene metadatos XMP
 	The title in the metadata and the document information differ	El título de los metadatos y el de la información del documento son distintos
 	The document is encrypted	El documento está cifrado
+	The document isn't marked as tagged (MarkInfo /Marked is not true)	El documento no está marcado como etiquetado (MarkInfo /Marked no es true)
+	The document has no logical structure tree (StructTreeRoot)	El documento no tiene árbol de estructura lógica (StructTreeRoot)
 	Device colour is used, but there is no PDF/A output intent	Se usa color de dispositivo, pero no hay propósito de salida PDF/A
 	DeviceCMYK is used: it needs a CMYK output intent (not added automatically)	Se usa DeviceCMYK: necesita un propósito de salida CMYK (no se añade automáticamente)
 	DeviceCMYK is used, but the PDF/A output intent isn't a CMYK profile	Se usa DeviceCMYK, pero el propósito de salida PDF/A no es un perfil CMYK
