@@ -7,8 +7,8 @@
 //!   with its own text, the page rendered before and after; the share of changed pixels inside the
 //!   item's box (padded 2 pt) and on the whole page. Ideal: 0.
 //! - **retype**: one word of a paragraph replaced by another made only of its own characters (a
-//!   word reversed, or two words swapped). The paragraph must read the new text, keep its fonts (no
-//!   fallback font appears in its box), and leave the page outside its box unchanged. The box is
+//!   word from the middle of the paragraph on reversed, or two words swapped). The paragraph must
+//!   read the new text, keep its fonts (no fallback font appears in its box), and leave the page outside its box unchanged. The box is
 //!   the glyphs' advances, so ink of the paragraph's own changed glyphs that sticks out of it
 //!   (italic tails, swashes; connected to changes inside the box and at most 0.3 em past it) is
 //!   reported apart (`overhang_px`) and not counted as a change outside.
@@ -889,14 +889,17 @@ fn clip(s: &str, n: usize) -> String {
 }
 
 /// A word of `text` replaced by one made of its own characters: an alphabetic word of three or
-/// more letters reversed, else two neighbouring words swapped. `(from, to, new text)`.
+/// more letters reversed (the first from the middle of the paragraph on, so that a paragraph's
+/// later lines are edited too, not only its first), else two neighbouring words swapped.
+/// `(from, to, new text)`.
 fn retype_word(text: &str) -> Option<(String, String, String)> {
     let words: Vec<&str> = text.split(' ').collect();
+    let middle = words.len() / 2;
     let pick = words
         .iter()
         .enumerate()
-        .skip(1)
-        .chain(words.iter().enumerate().take(1))
+        .skip(middle)
+        .chain(words.iter().enumerate().take(middle))
         .find(|(_, w)| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic) && w.chars().rev().collect::<String>() != **w);
     if let Some((i, w)) = pick {
         let rev: String = w.chars().rev().collect();
@@ -1856,7 +1859,7 @@ mod tests {
     #[test]
     fn retype_reverses_a_word_or_swaps_two() {
         let (from, to, text) = retype_word("The quick brown fox").unwrap();
-        assert_eq!((from.as_str(), to.as_str(), text.as_str()), ("quick", "kciuq", "The kciuq brown fox"));
+        assert_eq!((from.as_str(), to.as_str(), text.as_str()), ("brown", "nworb", "The quick nworb fox"));
         let (_, _, text) = retype_word("a 12 bb").unwrap();
         assert_eq!(text, "12 a bb");
         assert!(retype_word("x").is_none());
