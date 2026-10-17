@@ -363,7 +363,10 @@ pub fn stamp(doc: &mut Document, page: usize, tag: &str, content: Vec<u8>) -> Re
 /// Most glyphs one invisible font may have (one-byte codes, 0 unused).
 const INVISIBLE_GLYPHS: usize = 255;
 
-/// [`stamp`] invisible text (Scan & OCR's text layer) that names, besides `/PCHelv`, `fonts`:
+/// [`stamp`] invisible text (Scan & OCR's text layer) that names, besides `/PCHelv`, `fonts`.
+/// `/PCHelv` (words in WinAnsiEncoding) is drawn in an invisible Type 3 stand-in for Helvetica
+/// with Helvetica's widths (`/PCOcrHelv`, the content renamed), so every font of the layer is in
+/// the file (PDF/A). The other fonts:
 /// each `(name, glyphs)` becomes a Type 3 font whose code `k` (1-based) stands for `glyphs[k - 1]`
 /// in its ToUnicode map, so search and copy give the text back. Every glyph is one em wide and
 /// draws nothing (one shared empty procedure), so no font program is embedded; the content draws
@@ -375,12 +378,24 @@ pub fn stamp_invisible_text(doc: &mut Document, page: usize, tag: &str, content:
     if let Some((name, glyphs)) = fonts.iter().find(|(n, g)| n.is_empty() || g.is_empty() || g.len() > INVISIBLE_GLYPHS) {
         return Err(EditError::Invalid(format!("invisible font {name:?} has {} glyphs (1 to {INVISIBLE_GLYPHS})", glyphs.len())));
     }
-    add_resources(doc, &all[page], None, Some(&content))?;
+    // Words in WinAnsiEncoding are drawn in an invisible stand-in for Helvetica that lives in the
+    // file (a Type 3 font), not in standard Helvetica, which no file embeds.
+    let content = scan::layer::rename_font(&content, "PCHelv", scan::layer::OCR_WIN_ANSI);
+    let names = |name: &str| content.windows(name.len() + 1).any(|w| w.first() == Some(&b'/') && w.get(1..) == Some(name.as_bytes()));
+    if ["PCHelv", "PCTimes", "PCCour"].iter().any(|n| names(n)) {
+        add_resources(doc, &all[page], None, Some(&content))?;
+    }
     let p = page_list(doc).swap_remove(page);
-    if !fonts.is_empty() {
+    let win_ansi = names(scan::layer::OCR_WIN_ANSI);
+    if !fonts.is_empty() || win_ansi {
         let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
         let mut have = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
         let mut proc_ref = None;
+        if win_ansi && !have.contains(scan::layer::OCR_WIN_ANSI.as_bytes()) {
+            let empty = *proc_ref.get_or_insert_with(|| doc.add(Object::Stream(Stream::flate(Dict::new(), b""))));
+            let font = scan::layer::invisible_win_ansi_font(doc, empty);
+            have.set(scan::layer::OCR_WIN_ANSI.as_bytes().to_vec(), Object::Ref(font));
+        }
         for (name, glyphs) in fonts {
             if have.contains(name.as_bytes()) {
                 continue;

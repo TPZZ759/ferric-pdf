@@ -31,7 +31,7 @@ mod cache;
 mod family;
 mod fit;
 mod ink;
-mod layer;
+pub(crate) mod layer;
 mod look;
 mod placed;
 mod raster;
@@ -251,6 +251,11 @@ fn measure_line(scan: &Scan, line: &TextLine) -> Result<Measured, EditError> {
     let [bl, _, tl] = first.quad.map(px);
     let br = px(last.quad[1]);
     let mut frame = Frame::of(bl, br, tl).ok_or_else(|| EditError::Invalid("the line has no size in the scan".into()))?;
+    // Oblong pixels (a 200 × 100 dpi fax): pixels along the line per pixel across it.
+    let (k_along, k_up) = (scale_along(scan, frame.o, frame.ax), scale_along(scan, frame.o, frame.ay));
+    if k_along > 1e-9 && k_up.is_finite() && (k_up / k_along).is_finite() {
+        frame.aspect = k_up / k_along;
+    }
     let mut spans = Vec::with_capacity(line.words.len());
     let mut height = frame.height;
     for w in &line.words {
@@ -823,6 +828,92 @@ pub(crate) fn word_changes(lines: &[TextLine], b: &crate::text::TextBlock, new: 
     (!rows.is_empty()).then_some(Target::Words { rows, bound: b.rect })
 }
 
+/// Most words of a line compared word by word ([`line_changes`]).
+const MAX_DIFF_WORDS: usize = 512;
+
+/// A scanned line `line` (index `li`) retyped as `new` (its words), as the words that change: the
+/// old and new words lined up by their longest common run (a word-level diff), each stretch of
+/// changed words replaced by the new words in its place, a word inserted joined to the word before
+/// it (the first word, for one at the start), a word deleted replaced by nothing. Every other word
+/// is left as it is in the scan: what the recognition read for it never becomes its text, and its
+/// pixels stay. `Some(empty)` when the words are the same; `None` for a line that can't be told
+/// apart word by word (right to left, vertical, too long).
+fn line_changes(li: usize, line: &TextLine, new: &[&str]) -> Option<Vec<fit::RowWord>> {
+    if line.rtl || line.vertical {
+        return None;
+    }
+    let vl = visual(line);
+    let mut row: Vec<fit::RowWord> = Vec::new();
+    let mut old: Vec<String> = Vec::new();
+    for g in crate::text::word_groups(&vl) {
+        let text: String = vl.words.get(g.clone())?.iter().map(|w| w.text.trim()).collect();
+        if !text.is_empty() {
+            old.push(text);
+            row.push(fit::RowWord { line: li, words: g, new: None });
+        }
+    }
+    if old.is_empty() || old.len() > MAX_DIFF_WORDS || new.len() > MAX_DIFF_WORDS {
+        return None;
+    }
+    if old.iter().map(String::as_str).eq(new.iter().copied()) {
+        return Some(Vec::new());
+    }
+    // The longest common subsequence of words, from the end (`lcs[i][j]`: of `old[i..]`, `new[j..]`).
+    let (n, m) = (old.len(), new.len());
+    let mut lcs = vec![vec![0u16; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            let v = if old.get(i).map(String::as_str) == new.get(j).copied() {
+                lcs.get(i + 1).and_then(|r| r.get(j + 1)).map_or(0, |v| v.saturating_add(1))
+            } else {
+                let down = lcs.get(i + 1).and_then(|r| r.get(j)).copied().unwrap_or(0);
+                let right = lcs.get(i).and_then(|r| r.get(j + 1)).copied().unwrap_or(0);
+                down.max(right)
+            };
+            if let Some(c) = lcs.get_mut(i).and_then(|r| r.get_mut(j)) {
+                *c = v;
+            }
+        }
+    }
+    let at = |i: usize, j: usize| lcs.get(i).and_then(|r| r.get(j)).copied().unwrap_or(0);
+    // Walk it: the stretches of changed words between the matched ones.
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut ci, mut cj) = (0usize, 0usize);
+    let mut changes: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+    while i < n || j < m {
+        if i < n && j < m && old.get(i).map(String::as_str) == new.get(j).copied() {
+            if ci < i || cj < j {
+                changes.push((ci..i, cj..j));
+            }
+            i += 1;
+            j += 1;
+            (ci, cj) = (i, j);
+        } else if j < m && (i >= n || at(i, j + 1) >= at(i + 1, j)) {
+            j += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if ci < n || cj < m {
+        changes.push((ci..n, cj..m));
+    }
+    for (o, w) in changes {
+        let words = new.get(w).map(|ws| ws.join(" ")).unwrap_or_default();
+        if o.is_empty() {
+            // Inserted between unchanged words: joined to the word before (or the first word).
+            let k = o.start.saturating_sub(1);
+            let kept = old.get(k)?;
+            let text = if o.start == 0 { format!("{words} {kept}") } else { format!("{kept} {words}") };
+            row.get_mut(k)?.new = Some(text);
+            continue;
+        }
+        for (x, k) in o.enumerate() {
+            row.get_mut(k)?.new = Some(if x == 0 { words.clone() } else { String::new() });
+        }
+    }
+    Some(row)
+}
+
 /// One run of new text: where its baseline starts (user space), its direction and up vectors,
 /// its horizontal scaling, and its size over the style's (below 1 only when it can't fit the room
 /// it has otherwise, [`fit::fit`]).
@@ -980,6 +1071,15 @@ pub(crate) fn edit(
     let text = text.replace(['\r', '\n', '\t'], " ");
     let words_text: Vec<&str> = text.split_whitespace().collect();
     let joined = words_text.join(" ");
+    // A line retyped: only the words that change are repainted (see [`line_changes`]).
+    let target = match target {
+        Target::Line(li) => match lines.get(li).and_then(|l| Some((l, line_changes(li, l, &words_text)?))) {
+            Some((_, row)) if row.iter().all(|w| w.new.is_none()) => return Ok(LineEdit { substituted: None }),
+            Some((l, row)) => Target::Words { rows: vec![row], bound: l.rect },
+            None => Target::Line(li),
+        },
+        t => t,
+    };
     // A word of a left-to-right line is a row of one line with one word changed.
     let target = match target {
         Target::Word { line, words } if lines.get(line).is_some_and(|l| !l.rtl) => {
@@ -1052,6 +1152,8 @@ pub(crate) fn edit(
     let mut runs: Vec<Run> = Vec::new();
     // The edited lines' recognised words afterwards, line by line.
     let mut layer_lines: Vec<Vec<Slot>> = Vec::new();
+    // Words left standing that move along their line (their own pixels), see [`fit::Move`].
+    let mut moves: Vec<fit::Move> = Vec::new();
     // The face, chosen for everything that will be drawn (known once the text is laid out; the
     // candidates are the new text and, for a word that doesn't fit, the rest of its line).
     let pick = |all: &str| {
@@ -1068,35 +1170,31 @@ pub(crate) fn edit(
             let none = || EditError::Invalid("the line has no such word".into());
             let wi = ml.m.words.get(words.start).ok_or_else(none)?;
             let last = ml.m.words.get(words.end.saturating_sub(1)).ok_or_else(none)?;
-            let rest = crate::bidi::to_logical(&ml.line.words.iter().take(words.start).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "));
-            let all = format!("{joined} {rest}");
-            let metrics = pick(&all);
+            let metrics = pick(&joined);
             let end = last.ink_s.map_or(last.box_s.1, |s| s.1);
-            let mut text = joined.clone();
+            let text = joined.clone();
             let width = metrics.advance(&crate::bidi::display(&text)) * st.px;
             let prev = words.start.checked_sub(1).and_then(|p| ml.m.words.get(p)).map(|p| p.ink_s.map_or(p.box_s.1, |s| s.1));
             let old_start = wi.ink_s.map_or(wi.box_s.0, |s| s.0);
-            let mut scale = 1.0;
-            let mut from = words.start;
+            let (mut scale, mut shrink) = (1.0, 1.0);
+            let from = words.start;
             if let Some(prev) = prev {
                 let gap = (old_start - prev).clamp(0.15 * st.px, 0.35 * st.px);
                 let room = end - (prev + gap);
-                if width > room {
-                    if width * 0.85 <= room {
-                        scale = room / width.max(1e-6);
-                    } else {
-                        from = 0;
-                        text = all.trim().to_string();
-                    }
+                if width > room && room > 0.0 {
+                    // Condensed, then smaller: the words after it (to its left) keep their pixels
+                    // and their text, never redrawn from what the recognition read.
+                    scale = (room / width.max(1e-6)).max(fit::MIN_SCALE);
+                    shrink = (room / (width * scale).max(1e-6)).min(1.0);
                 }
             }
             let shown = crate::bidi::display(&text);
-            let start = end - metrics.advance(&shown) * st.px * scale;
+            let start = end - metrics.advance(&shown) * st.px * scale * shrink;
             if let Some(e) = erase_words.first_mut() {
                 *e = (from..words.end).collect();
             }
             let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
-            runs.push(Run { text: shown, origin: o, u, v, scale, shrink: 1.0, em: Some(layer_size(ml, &st)) });
+            runs.push(Run { text: shown, origin: o, u, v, scale, shrink, em: Some(layer_size(ml, &st)) });
             let groups = crate::text::word_groups(&ml.line);
             let before: Vec<_> = groups.iter().filter(|g| g.end <= from).cloned().collect();
             let after: Vec<_> = groups.iter().filter(|g| g.start >= words.end).cloned().collect();
@@ -1111,6 +1209,7 @@ pub(crate) fn edit(
             erase_words = laid.erase;
             runs = laid.runs;
             layer_lines = laid.layer;
+            moves = laid.moves;
             laid.metrics
         }
         Target::Line(_) => {
@@ -1198,11 +1297,21 @@ pub(crate) fn edit(
     // Lines of the rows that lose no word keep their recognised text as it is.
     let (measured, erase_words, layer_lines) = if matches!(target, Target::Words { .. }) {
         let keep: Vec<bool> = erase_words.iter().map(|e| !e.is_empty()).collect();
+        // The moves' lines, counted among the lines kept.
+        let index: Vec<Option<usize>> = keep
+            .iter()
+            .scan(0usize, |n, k| {
+                let i = k.then_some(*n);
+                *n += usize::from(*k);
+                Some(i)
+            })
+            .collect();
+        moves = moves.into_iter().filter_map(|mv| Some(fit::Move { m: index.get(mv.m).copied().flatten()?, ..mv })).collect();
         (only(measured, &keep), only(erase_words, &keep), only(layer_lines, &keep))
     } else {
         (measured, erase_words, layer_lines)
     };
-    finish(doc, page, &mut scan, &measured, &erase_words, &runs, &layer_lines, &st, &metrics, style, ink)
+    finish(doc, page, &mut scan, &measured, &erase_words, &moves, &runs, &layer_lines, &st, &metrics, style, ink)
 }
 
 /// The items of `v` whose `keep` is set.
@@ -1306,6 +1415,7 @@ fn finish(
     scan: &mut Scan,
     measured: &[Measured],
     erase_words: &[Vec<usize>],
+    moves: &[fit::Move],
     runs: &[Run],
     layer_lines: &[Vec<Slot>],
     st: &Style,
@@ -1331,8 +1441,9 @@ fn finish(
         let (Some(a), Some(b)) = (ink(lo), ink(hi)) else { continue };
         // Up to the neighbours' ink (their pieces aren't the word's; `erase` keeps them), or half
         // an em past the ends of the line (a T's bar overhangs its stem).
-        let left = lo.checked_sub(1).and_then(ink).map_or(a.0 - 0.6 * st.px, |p| p.1 + 0.5);
-        let right = ink(hi + 1).map_or(b.1 + 0.6 * st.px, |n| n.0 - 0.5);
+        let em = em_along(scan, ml, st);
+        let left = lo.checked_sub(1).and_then(ink).map_or(a.0 - 0.6 * em, |p| p.1 + 0.5);
+        let right = ink(hi + 1).map_or(b.1 + 0.6 * em, |n| n.0 - 0.5);
         let lim = (left.min(a.0), right.max(b.1));
         // From below the descenders to above the accents; pieces of the lines above and below
         // reaching in are told apart by `erase`.
@@ -1345,6 +1456,24 @@ fn finish(
         regions.push(
             corners.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, p| [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[0]), r[3].max(p[1])]),
         );
+    }
+    // 1b. Words left standing that move along their line: their own pixels, moved by whole
+    // pixels (the edited words are erased already, so only theirs are picked up).
+    for mv in moves {
+        let Some(ml) = measured.get(mv.m) else { continue };
+        let em = em_along(scan, ml, st);
+        let shift = sub(ml.frame.at(mv.delta, 0.0), ml.frame.at(0.0, 0.0));
+        let shift = (shift[0].round(), shift[1].round());
+        if !(shift.0.is_finite() && shift.1.is_finite()) || shift.0.abs() > scan.raster.w as f64 || shift.1.abs() > scan.raster.h as f64 {
+            continue;
+        }
+        let h = ml.frame.height;
+        let below = (ml.m.base_t - 0.45 * st.px).max(-0.35 * h).min(ml.m.bottom_t - 2.0);
+        let above = (ml.m.base_t + 1.05 * st.px).min(1.35 * h).max(ml.m.top_t + 2.0);
+        let lim = (mv.span.0 - 0.3 * em, mv.span.1 + 0.6 * em);
+        if let Some(mask) = look::ink_mask(&scan.raster, &ml.frame, mv.span, lim, (below, above), &ml.m) {
+            look::move_ink(&mut scan.raster, &mask, (shift.0 as i64, shift.1 as i64), &ml.m, &mut rng);
+        }
     }
     // 2. Scan-matched letters, drawn into the image.
     let ml0 = measured.first().ok_or_else(|| EditError::Invalid("there is no such line".into()))?;
@@ -1539,7 +1668,9 @@ fn finish(
                 if !m.iter().all(|v| v.is_finite()) {
                     return Err(EditError::Invalid("the new text's position is not a number".into()));
                 }
-                content.extend_from_slice(format!("{} Tz\n", fmt(run.scale * 100.0)).as_bytes());
+                // Never a hair off 100: viewers draw any other scaling unhinted.
+                let tz = if (run.scale - 1.0).abs() < 5e-4 { 100.0 } else { run.scale * 100.0 };
+                content.extend_from_slice(format!("{} Tz\n", fmt(tz)).as_bytes());
                 content.extend_from_slice(format!("{} Tm\n", m.map(fmt).join(" ")).as_bytes());
                 content.extend(pdfcraft_fonts::literal(&bytes));
                 content.extend_from_slice(b" Tj\n");

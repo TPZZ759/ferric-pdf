@@ -4406,6 +4406,46 @@ fn pdfa_through_tools() {
     assert_eq!(r["declared"]["pdfa"], "PDF/A-3b", "{r}");
     assert!(r["issues"].as_array().unwrap().iter().all(|i| i["fixable"] == false), "{r}");
     assert!(a.call("pdfa_verify", &json!({ "doc": doc, "level": "9z" })).is_err());
+    // Level A is declared as 3a, and it is not fixable here: the tagging is missing.
+    let r = ok(&mut a, "pdfa_convert", json!({ "doc": doc, "level": "3a" }));
+    assert_eq!(r["declared"]["pdfa"], "PDF/A-3a", "{r}");
+    assert_eq!(r["level"], "PDF/A-3a", "{r}");
+    let clauses: Vec<&str> = r["issues"].as_array().unwrap().iter().filter_map(|i| i["clause"].as_str()).collect();
+    assert!(clauses.contains(&"6.7"), "{r}");
+    let r = ok(&mut a, "pdfa_verify", json!({ "doc": doc, "level": "3b" }));
+    assert!(!r["issues"].as_array().unwrap().iter().any(|i| i["clause"] == "6.6.4"), "a 3a file meets 3b: {r}");
+}
+
+#[test]
+fn ocr_accepts_language_aliases_and_lists_codes_otherwise() {
+    let dir = workdir("ocr-language");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_create", json!({ "from": "text", "text": "Scanned page" }))["doc"].as_u64().unwrap();
+    // Aliases pass the language check: whatever happens next (a missing pack, say) is not about the code.
+    for code in ["zh", "ZH", "zh-CN", "zh-TW", "zh-Hant-HK", "iw", "en-GB", "ja", "ko"] {
+        let r = a.call("ocr_recognize", &json!({ "doc": doc, "language": code }));
+        assert!(!matches!(r, Err(ToolError::InvalidArgs(_))), "{code} should be accepted: {r:?}");
+    }
+    // A code that means nothing is refused, and the refusal lists the codes that work.
+    match a.call("ocr_recognize", &json!({ "doc": doc, "language": "xx" })) {
+        Err(ToolError::InvalidArgs(m)) => {
+            for want in ["zh-Hans", "zh-Hant", "ja", "zh-TW"] {
+                assert!(m.contains(want), "{m}");
+            }
+        }
+        other => panic!("expected an InvalidArgs error, got {other:?}"),
+    }
+    // The language mapping itself: the aliases resolve to the codes in LANGUAGES.
+    use pdfcraft_engine::ocr::language_code;
+    assert_eq!(language_code("zh"), Some("zh-Hans"));
+    assert_eq!(language_code("zh-cn"), Some("zh-Hans"));
+    assert_eq!(language_code("zh_TW"), Some("zh-Hant"));
+    assert_eq!(language_code("zh-Hant-HK"), Some("zh-Hant"));
+    assert_eq!(language_code("iw"), Some("he"));
+    assert_eq!(language_code("en-GB"), Some("en"));
+    assert_eq!(language_code("auto"), Some("auto"));
+    assert_eq!(language_code("xx"), None);
+    assert_eq!(language_code(""), None);
 }
 
 #[test]

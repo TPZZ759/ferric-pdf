@@ -2927,7 +2927,9 @@ fn invisible_text_fonts_are_type3_with_unicode_meanings_and_are_reused_by_name()
         doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone()
     };
     let all = font_dict(&doc);
-    assert!(all.contains(b"PCHelv") && all.contains(b"F1"), "the page keeps its fonts");
+    assert!(all.contains(b"F1"), "the page keeps its fonts");
+    // Standard Helvetica (never embedded) is added only for a layer that names it.
+    assert!(!all.contains(b"PCHelv"));
     let font_ref = all.get(b"PCOcr1").unwrap().clone();
     let f = doc.resolve(&font_ref).as_dict().unwrap().clone();
     assert_eq!(f.name(b"Subtype"), Some(&b"Type3"[..]));

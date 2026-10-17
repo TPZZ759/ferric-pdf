@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use pdfcraft_render::{PageInfo, PageRenderer, RenderConfig, RenderRequest, RequestKind};
 
-pub use pdfcraft_ocr::{AUTO, LANGUAGES, LOW_CONFIDENCE, Models, Ocr, OcrError, PlacedWord, Script, language_for, language_name, script};
+pub use pdfcraft_ocr::{
+    AUTO, LANGUAGE_ALIASES, LANGUAGES, LOW_CONFIDENCE, Models, Ocr, OcrError, PlacedWord, Script, language_code, language_for, language_name, script,
+};
 
 use crate::{DocId, Edit, EditError, Session};
 

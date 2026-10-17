@@ -27,30 +27,72 @@ mod xmp;
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream};
 
 /// The PDF/A part and conformance level.
+///
+/// Conformance levels nest: level A includes level U, which includes level B (ISO 19005-2 and -3:
+/// 2a ⊇ 2u ⊇ 2b, 3a ⊇ 3u ⊇ 3b). A file that declares a higher level also meets every lower one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
+    A2a,
     A2b,
+    A3a,
     A3b,
 }
 
 impl Level {
     pub fn part(self) -> u8 {
         match self {
-            Level::A2b => 2,
-            Level::A3b => 3,
+            Level::A2a | Level::A2b => 2,
+            Level::A3a | Level::A3b => 3,
+        }
+    }
+
+    /// The `pdfaid:conformance` letter this level is declared with.
+    pub fn conformance(self) -> char {
+        match self {
+            Level::A2a | Level::A3a => 'A',
+            Level::A2b | Level::A3b => 'B',
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Level::A2a => "PDF/A-2a",
             Level::A2b => "PDF/A-2b",
+            Level::A3a => "PDF/A-3a",
             Level::A3b => "PDF/A-3b",
         }
     }
 
+    /// Whether a document that declares `declared` (a `pdfaid:conformance` letter, any case)
+    /// meets this level: the same part, and a declared conformance at least as high.
+    pub fn accepts(self, declared: &str) -> bool {
+        let rank = |c: char| match c {
+            'A' => Some(2),
+            'U' => Some(1),
+            'B' => Some(0),
+            _ => None,
+        };
+        let declared = declared.trim().chars().next().map(|c| c.to_ascii_uppercase()).and_then(rank);
+        match (declared, rank(self.conformance())) {
+            (Some(d), Some(l)) => d >= l,
+            _ => false,
+        }
+    }
+
+    /// Level A: a tagged PDF (the logical structure tree is part of the file).
+    pub fn is_level_a(self) -> bool {
+        matches!(self, Level::A2a | Level::A3a)
+    }
+
+    pub fn is_part3(self) -> bool {
+        self.part() == 3
+    }
+
     pub fn from_id(id: &str) -> Option<Level> {
         match id.to_ascii_lowercase().replace(['/', '-', ' '], "").as_str() {
+            "pdfa2a" | "a2a" | "2a" => Some(Level::A2a),
             "pdfa2b" | "a2b" | "2b" => Some(Level::A2b),
+            "pdfa3a" | "a3a" | "3a" => Some(Level::A3a),
             "pdfa3b" | "a3b" | "3b" => Some(Level::A3b),
             _ => None,
         }
@@ -115,6 +157,8 @@ pub const WORDINGS: &[&str] = &[
     "The title in the metadata and the document information differ",
     // The document as a whole.
     "The document is encrypted",
+    "The document isn't marked as tagged (MarkInfo /Marked is not true)",
+    "The document has no logical structure tree (StructTreeRoot)",
     "Device colour is used, but there is no PDF/A output intent",
     "DeviceCMYK is used: it needs a CMYK output intent (not added automatically)",
     "DeviceCMYK is used, but the PDF/A output intent isn't a CMYK profile",
@@ -319,7 +363,7 @@ pub fn verify(doc: &Document, level: Level) -> Vec<Issue> {
         Some(x) => {
             let part = xmp::value(&x, "pdfaid:part");
             let conf = xmp::value(&x, "pdfaid:conformance");
-            if part.as_deref() != Some(&level.part().to_string()) || conf.as_deref().map(str::to_uppercase).as_deref() != Some("B") {
+            if part.as_deref() != Some(&level.part().to_string()) || !conf.as_deref().is_some_and(|c| level.accepts(c)) {
                 issue("6.6.4", "The metadata doesn't identify the file as {}", Some(level.label().to_owned()), None, true);
             }
             if let Some(title) = info(doc, "Title")
@@ -332,6 +376,21 @@ pub fn verify(doc: &Document, level: Level) -> Vec<Issue> {
     // 6.1.3: encryption.
     if doc.trailer().get(b"Encrypt").is_some() {
         issue("6.1.3", "The document is encrypted", None, None, true);
+    }
+    // Level A: a tagged PDF, which is what separates A from B. Not fixable here: the structure
+    // tree has to be written by someone who knows what the content means.
+    if level.is_level_a() {
+        let marked = cat
+            .get(b"MarkInfo")
+            .map(|m| doc.resolve(m))
+            .and_then(|m| m.as_dict().and_then(|m| m.get(b"Marked").map(|v| matches!(&*doc.resolve(v), Object::Bool(true)))))
+            .unwrap_or(false);
+        if !marked {
+            issue("6.7", "The document isn't marked as tagged (MarkInfo /Marked is not true)", None, None, false);
+        }
+        if cat.get(b"StructTreeRoot").is_none() {
+            issue("6.7", "The document has no logical structure tree (StructTreeRoot)", None, None, false);
+        }
     }
     // 6.2.2: output intent when device colour is used.
     let objs = objects(doc);
@@ -462,8 +521,8 @@ pub fn verify(doc: &Document, level: Level) -> Vec<Issue> {
         // Embedded files.
         if ty == Some(b"Filespec") && d.get(b"EF").is_some() {
             match level {
-                Level::A2b => issue("6.8", "Embedded files must be PDF/A files themselves (use PDF/A-3 for others)", None, None, false),
-                Level::A3b => {
+                Level::A2a | Level::A2b => issue("6.8", "Embedded files must be PDF/A files themselves (use PDF/A-3 for others)", None, None, false),
+                Level::A3a | Level::A3b => {
                     if d.get(b"AFRelationship").is_none() {
                         issue("6.8", "An embedded file has no AFRelationship", None, None, true);
                     }
@@ -669,7 +728,7 @@ pub fn convert(doc: &mut Document, level: Level) -> Result<Report, pdfcraft_cos:
             }
             continue;
         }
-        if level == Level::A3b && ty.as_deref() == Some(b"Filespec") && d.get(b"EF").is_some() && d.get(b"AFRelationship").is_none() {
+        if level.is_part3() && ty.as_deref() == Some(b"Filespec") && d.get(b"EF").is_some() && d.get(b"AFRelationship").is_none() {
             let mut nd = d.clone();
             nd.set(b"AFRelationship".to_vec(), Object::name("Unspecified"));
             doc.set(r, Object::Dict(nd));

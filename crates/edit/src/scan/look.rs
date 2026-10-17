@@ -20,6 +20,10 @@ pub(crate) struct Frame {
     /// Length along `ax` and height along `ay`, in pixels.
     pub len: f64,
     pub height: f64,
+    /// Pixels along `ax` per pixel along `ay` for the same length on the page: 1 for square
+    /// pixels, 2 along the line of a 200 × 100 dpi fax. Lengths along the line that are read
+    /// from heights across it (letter and word spacing from the x-height) are scaled by it.
+    pub aspect: f64,
 }
 
 impl Frame {
@@ -29,7 +33,7 @@ impl Frame {
         let up = [tl[0] - bl[0], tl[1] - bl[1]];
         let (len, height) = (along[0].hypot(along[1]), up[0].hypot(up[1]));
         let ok = len.is_finite() && height.is_finite() && len > 0.5 && height > 0.5;
-        ok.then(|| Frame { o: bl, ax: [along[0] / len, along[1] / len], ay: [up[0] / height, up[1] / height], len, height })
+        ok.then(|| Frame { o: bl, ax: [along[0] / len, along[1] / len], ay: [up[0] / height, up[1] / height], len, height, aspect: 1.0 })
     }
 
     /// The pixel position at `s` along and `t` up.
@@ -177,12 +181,15 @@ const MAX_CELLS: f64 = 4.0e6;
 /// Measure a line given its frame and its words' boxes along it (`s` ranges, pixels).
 pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<Measure> {
     let h = line.height;
-    let (pad_t, pad_s) = (0.35 * h, 0.5 * h);
+    // The line's height in pixels along it (more than across it on oblong pixels).
+    let aspect = if line.aspect.is_finite() { line.aspect.clamp(0.1, 10.0) } else { 1.0 };
+    let h_along = h * aspect;
+    let (pad_t, pad_s) = (0.35 * h, 0.5 * h_along);
     let area = (line.len + 2.0 * pad_s) * (h + 2.0 * pad_t);
     let step = (area / MAX_CELLS).sqrt().max(1.0);
     // Along the line the patch reaches [`ALIGN_REACH`] further, a whole number of cells, to find
     // letters the recognised boxes sit off ([`align_boxes`]); only the ink there is read.
-    let extra = (ALIGN_REACH * h / step).ceil() * step;
+    let extra = (ALIGN_REACH * h_along / step).ceil() * step;
     let (s0, s1, t0, t1) = (-pad_s - extra, line.len + pad_s + extra, -pad_t, h + pad_t);
     let cols = ((s1 - s0) / step).ceil() as usize;
     let rows = ((t1 - t0) / step).ceil() as usize;
@@ -460,9 +467,11 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
     // don't). Recognised boxes are approximate, so the ink found in the box grows outwards over
     // columns of ink and gaps narrower than a letter's spacing, up to half way to the next box.
     let inked_col = |c: usize| rows_in.iter().any(|&row| ink_at(row, c) && (base_t..=x_t).contains(&tp(row, c)));
-    let tol = (0.25 * (x_t - base_t)).max(step);
+    // Spacing along the line read from the x-height across it: in pixels along the line.
+    let xh_along = (x_t - base_t) * aspect;
+    let tol = (0.25 * xh_along).max(step);
     let inked_cols: Vec<bool> = (0..cols).map(inked_col).collect();
-    let words = &align_boxes(words, &inked_cols, &s_of, step, ALIGN_REACH * h);
+    let words = &align_boxes(words, &inked_cols, &s_of, step, ALIGN_REACH * h_along);
     let mut out_words = Vec::with_capacity(words.len());
     for (wi, &(ws0, ws1)) in words.iter().enumerate() {
         let wc: Vec<usize> = (0..cols).filter(|&c| (ws0..=ws1).contains(&s_of(c))).collect();
@@ -470,7 +479,7 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         // A recognised box often reaches over the last letter of the word before or the first
         // of the word after: ink at the box's ends cut off by a word space (wider than half
         // the x-height), and narrower than the rest, belongs to the neighbour.
-        let space = 0.45 * (x_t - base_t) / step;
+        let space = 0.45 * xh_along / step;
         let gaps: Vec<usize> = inked.windows(2).enumerate().filter(|(_, w)| (w[1] - w[0]) as f64 > space).map(|(i, _)| i).collect();
         let width = |v: &[usize]| v.first().zip(v.last()).map_or(0, |(a, b)| b - a + 1);
         if let Some(&g) = gaps.first() {
@@ -1014,20 +1023,40 @@ const MAX_ERASE: usize = 40_000_000;
 /// Erase a word's ink: the region is `s ∈ lim`, `t ∈ t` of `frame`; the word's letters are the
 /// pieces of ink there (connected off-paper pixels) that reach into `word` along the line and
 /// either touch the line's core band (baseline to x-height) or lie wholly inside the region
-/// (dots, accents, commas). Pieces cut by the region's top or bottom without touching the core
+/// (dots, accents, commas), and the pieces touching the core band that lie between the region's
+/// ends (between the neighbours). Pieces cut by the region's top or bottom without touching the core
 /// band belong to the lines above and below, and stay. The letters and the pixels next to them
 /// are repainted from the paper around them.
 pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, f64), t: (f64, f64), m: &Measure, rng: &mut Rng) -> Erased {
+    match ink_mask(r, frame, word, lim, t, m) {
+        Some(mask) => fill(r, &mask, m, rng),
+        None => Erased::default(),
+    }
+}
+
+/// The pixels a word's letters cover (see [`erase`]): a box of the picture (inclusive corner
+/// `x0`, `y0`, `bw × bh` pixels) and which of its pixels are the letters, their fringe and a
+/// little paper around them.
+pub(crate) struct InkMask {
+    pub x0: usize,
+    pub y0: usize,
+    pub bw: usize,
+    pub bh: usize,
+    pub mask: Vec<bool>,
+}
+
+/// The letters [`erase`] takes off: their mask, or `None` when there are none.
+pub(crate) fn ink_mask(r: &Raster, frame: &Frame, word: (f64, f64), lim: (f64, f64), t: (f64, f64), m: &Measure) -> Option<InkMask> {
     let s = lim;
     let corners = [(s.0, t.0), (s.1, t.0), (s.0, t.1), (s.1, t.1)].map(|(a, b)| frame.at(a, m.t_at(a, b)));
     let lo = |k: usize| corners.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
     let hi = |k: usize| corners.iter().map(|c| c[k]).fold(f64::NEG_INFINITY, f64::max);
     let clamp = |v: f64, max: usize| (v.floor().max(0.0) as usize).min(max.saturating_sub(1));
     if !(lo(0).is_finite() && hi(0).is_finite() && lo(1).is_finite() && hi(1).is_finite()) || r.w == 0 || r.h == 0 {
-        return Erased::default();
+        return None;
     }
     if hi(0) < 0.0 || hi(1) < 0.0 || lo(0) >= r.w as f64 || lo(1) >= r.h as f64 {
-        return Erased::default();
+        return None;
     }
     // The pixel box, with room for the dilation and the fill's neighbourhood.
     let grow = (m.stroke * 0.6).round().clamp(2.0, 6.0) as usize;
@@ -1036,7 +1065,7 @@ pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, 
     let (x1, y1) = ((clamp(hi(0), r.w) + pad).min(r.w - 1), (clamp(hi(1), r.h) + pad).min(r.h - 1));
     let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
     if bw.saturating_mul(bh) > MAX_ERASE {
-        return Erased::default();
+        return None;
     }
     // Indexes below are built from x0..=x1 and y0..=y1, so they are always inside the box.
     let idx = |x: usize, y: usize| (y - y0) * bw + (x - x0);
@@ -1067,7 +1096,7 @@ pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, 
             seen[idx(x, y)] = true;
             stack.push((x, y));
             piece.clear();
-            let (mut in_word, mut in_core, mut cut) = (false, false, false);
+            let (mut in_word, mut in_core, mut cut, mut ends) = (false, false, false, false);
             while let Some((px, py)) = stack.pop() {
                 piece.push((px, py));
                 if let Some((ps, pt)) = local(px, py) {
@@ -1075,6 +1104,7 @@ pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, 
                     in_word |= (word.0..=word.1).contains(&ps);
                     in_core |= (core.0..=core.1).contains(&pt);
                     cut |= pt <= t.0 + edge || pt >= t.1 - edge;
+                    ends |= ps <= s.0 + edge || ps >= s.1 - edge;
                 }
                 for dy in -1i64..=1 {
                     for dx in -1i64..=1 {
@@ -1090,7 +1120,10 @@ pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, 
                     }
                 }
             }
-            if in_word && (in_core || !cut) {
+            // A piece on the line's letters wholly between the neighbours (the region's ends) is
+            // the word's too, though it lies past the ink found for it: a letter broken off by
+            // noise or blur, or one the recognised box stops short of.
+            if in_word && (in_core || !cut) || in_core && !cut && !ends {
                 for &(px, py) in &piece {
                     chosen[idx(px, py)] = true;
                 }
@@ -1145,10 +1178,19 @@ pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, 
             }
         }
     }
-    let total = mask.iter().filter(|v| **v).count();
-    if total == 0 {
+    mask.iter().any(|v| *v).then_some(InkMask { x0, y0, bw, bh, mask })
+}
+
+/// Repaint the pixels of `mask` from the paper around them (with its grain).
+pub(crate) fn fill(r: &mut Raster, mask: &InkMask, m: &Measure, rng: &mut Rng) -> Erased {
+    let InkMask { x0, y0, bw, bh, .. } = *mask;
+    let mask = &mask.mask;
+    if bw == 0 || bh == 0 || mask.len() != bw * bh || x0 + bw > r.w || y0 + bh > r.h {
         return Erased::default();
     }
+    let (x1, y1) = (x0 + bw - 1, y0 + bh - 1);
+    let idx = |x: usize, y: usize| (y - y0) * bw + (x - x0);
+    let weak_dev = (3.0 * m.noise).max(3.0);
     // Known pixels a fill may draw on: not masked and paper (ink next to the region, such as a
     // neighbouring word or its fringe, must not bleed in).
     let mut known: Vec<bool> = (0..bw * bh).map(|i| !mask[i]).collect();
@@ -1257,6 +1299,42 @@ pub(crate) fn erase(r: &mut Raster, frame: &Frame, word: (f64, f64), lim: (f64, 
         }
     }
     Erased { bbox: (painted > 0).then_some(bbox), pixels: painted }
+}
+
+/// Move the letters of `mask` by `shift` (whole pixels across and down, so every pixel keeps its
+/// value): copied, repainted from the paper where they were ([`fill`]), and pasted at the new
+/// place, the little paper around them included.
+pub(crate) fn move_ink(r: &mut Raster, mask: &InkMask, shift: (i64, i64), m: &Measure, rng: &mut Rng) -> Erased {
+    let n = r.n;
+    let bw = mask.bw.max(1);
+    let copy: Vec<(usize, usize, Vec<u8>)> = mask
+        .mask
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v)
+        .filter_map(|(i, _)| {
+            let (x, y) = (mask.x0 + i % bw, mask.y0 + i / bw);
+            let p = (y * r.w + x) * n;
+            Some((x, y, r.data.get(p..p + n)?.to_vec()))
+        })
+        .collect();
+    let mut erased = fill(r, mask, m, rng);
+    let mut bbox = erased.bbox.unwrap_or([usize::MAX, usize::MAX, 0, 0]);
+    for (x, y, v) in copy {
+        let (nx, ny) = (x as i64 + shift.0, y as i64 + shift.1);
+        if nx < 0 || ny < 0 || nx >= r.w as i64 || ny >= r.h as i64 {
+            continue;
+        }
+        let (nx, ny) = (nx as usize, ny as usize);
+        let p = (ny * r.w + nx) * n;
+        if let Some(dst) = r.data.get_mut(p..p + n) {
+            dst.copy_from_slice(&v);
+            erased.pixels += 1;
+            bbox = [bbox[0].min(nx), bbox[1].min(ny), bbox[2].max(nx), bbox[3].max(ny)];
+        }
+    }
+    erased.bbox = (erased.pixels > 0).then_some(bbox);
+    erased
 }
 
 #[cfg(test)]

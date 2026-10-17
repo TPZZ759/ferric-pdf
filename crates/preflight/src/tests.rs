@@ -214,3 +214,87 @@ fn verify_reports_an_output_intent_that_does_not_match_device_colour() {
     let headed = format!("<< /Length 128 >>\nstream\n{header}\nendstream");
     assert!(!messages(&verify(&cmyk_page(intent, "/Im0 Do", &[&headed]), Level::A2b)).contains(&cmyk_msg));
 }
+
+/// A one-page PDF/A candidate whose XMP declares `part` and `conformance`. With `tagged`, the
+/// catalog marks it as tagged and has a structure tree.
+fn pdfa_candidate(part: u8, conformance: &str, tagged: bool) -> Document {
+    let xmp = format!(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\" pdfaid:part=\"{part}\" pdfaid:conformance=\"{conformance}\"/></rdf:RDF></x:xmpmeta>"
+    );
+    let metadata_obj = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream", xmp.len());
+    let catalog = if tagged {
+        "<< /Type /Catalog /Pages 3 0 R /Metadata 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 4 0 R >>"
+    } else {
+        "<< /Type /Catalog /Pages 3 0 R /Metadata 2 0 R >>"
+    };
+    build(
+        &[
+            catalog,
+            metadata_obj.as_str(),
+            "<< /Type /Pages /Kids [5 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+            "<< /Type /StructTreeRoot >>",
+            "<< /Type /Page /Parent 3 0 R >>",
+        ],
+        "",
+    )
+}
+
+#[test]
+fn a_higher_conformance_meets_the_lower_levels() {
+    // 3a is 3u is 3b, so a 3a file passes the 3b rules, and a 3u file passes 3b too.
+    let a3 = pdfa_candidate(3, "A", true);
+    assert!(verify(&a3, Level::A3b).is_empty(), "{:#?}", verify(&a3, Level::A3b));
+    assert!(verify(&a3, Level::A3a).is_empty(), "{:#?}", verify(&a3, Level::A3a));
+    let u3 = pdfa_candidate(3, "U", false);
+    assert!(verify(&u3, Level::A3b).is_empty(), "{:#?}", verify(&u3, Level::A3b));
+    let u2 = pdfa_candidate(2, "u", false);
+    assert!(verify(&u2, Level::A2b).is_empty(), "{:#?}", verify(&u2, Level::A2b));
+    // A 3b file meets 3b and not 3a.
+    let b3 = pdfa_candidate(3, "B", false);
+    assert!(verify(&b3, Level::A3b).is_empty(), "{:#?}", verify(&b3, Level::A3b));
+    // A different part never satisfies a level.
+    assert!(messages(&verify(&pdfa_candidate(2, "A", true), Level::A3b)).contains(&"The metadata doesn't identify the file as PDF/A-3b"));
+}
+
+#[test]
+fn a_3b_file_fails_3a_on_conformance_and_on_tagging() {
+    let b3 = pdfa_candidate(3, "B", false);
+    let issues = verify(&b3, Level::A3a);
+    let msgs = messages(&issues);
+    // The declared level is too low for 3a...
+    assert!(msgs.contains(&"The metadata doesn't identify the file as PDF/A-3a"), "{msgs:#?}");
+    assert!(issues.iter().any(|i| i.clause == "6.6.4"));
+    // ...and level A also needs a tagged PDF: the missing tagging is reported, and cannot be fixed
+    // by Save as PDF/A.
+    assert!(msgs.contains(&"The document isn't marked as tagged (MarkInfo /Marked is not true)"), "{msgs:#?}");
+    assert!(msgs.contains(&"The document has no logical structure tree (StructTreeRoot)"), "{msgs:#?}");
+    assert!(issues.iter().filter(|i| i.clause == "6.7").all(|i| !i.fixable));
+}
+
+#[test]
+fn a_tagged_3a_file_is_only_missing_what_level_a_asks_for() {
+    // A declared 3a file that is untagged passes the identification rules but not level A's.
+    let untagged = pdfa_candidate(3, "A", false);
+    let msgs = messages(&verify(&untagged, Level::A3a)).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(msgs.len(), 2, "{msgs:#?}");
+    assert!(!msgs.iter().any(|m| m.contains("identify")), "{msgs:#?}");
+}
+
+#[test]
+fn convert_declares_level_a_and_reports_the_tagging_left() {
+    let mut doc = pdfa_candidate(3, "B", false);
+    let r = convert(&mut doc, Level::A3a).unwrap();
+    assert_eq!(declared(&doc).pdfa, Some((3, "A".into())));
+    let left: Vec<&str> = r.remaining.iter().map(|i| i.message.as_str()).collect();
+    assert!(left.iter().all(|m| m.contains("tagged") || m.contains("structure tree")), "{left:#?}");
+    assert_eq!(left.len(), 2, "{left:#?}");
+}
+
+#[test]
+fn level_ids_and_labels() {
+    for (id, level) in [("2a", Level::A2a), ("PDF/A-2b", Level::A2b), ("3a", Level::A3a), ("pdfa3b", Level::A3b)] {
+        assert_eq!(Level::from_id(id), Some(level), "{id}");
+    }
+    assert_eq!(Level::from_id("4b"), None);
+    assert_eq!(Level::A3a.label(), "PDF/A-3a");
+}
