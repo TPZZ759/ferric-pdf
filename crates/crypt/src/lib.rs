@@ -177,7 +177,7 @@ impl SecurityHandler {
             }
             r => return Err(CryptError::Unsupported(format!("revision {r}"))),
         };
-        Ok(Self { dict, key, auth, recovered_user })
+        Ok(Self { key: v4_object_key_base(&dict, key), dict, auth, recovered_user })
     }
 
     /// Upgrade to owner access with the owner (permissions) password, as when a restricted
@@ -374,6 +374,18 @@ fn pad(pw: &[u8]) -> [u8; 32] {
     out[..n].copy_from_slice(&pw[..n]);
     out[n..].copy_from_slice(&PADDING[..32 - n]);
     out
+}
+
+/// The file key Algorithm 1 starts from. A `/V 4` handler with a key shorter than 128 bits
+/// (`/Length 40`, as Adobe PDF Library 8 wrote) authenticates with the short key, but Acrobat
+/// zero-pads it to 16 bytes before deriving object keys; pdf.js and hayro read those files the
+/// same way. Without this, every object string and stream (and so the page tree inside an object
+/// stream) decrypts to garbage.
+fn v4_object_key_base(d: &EncryptDict, mut key: Vec<u8>) -> Vec<u8> {
+    if d.v == 4 && (2..=4).contains(&d.r) && key.len() < 16 {
+        key.resize(16, 0);
+    }
+    key
 }
 
 fn key_len(d: &EncryptDict) -> usize {
