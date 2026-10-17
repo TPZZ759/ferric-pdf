@@ -427,18 +427,25 @@ fn weight_of(ratio: f64) -> Weight {
 
 /// The size in pixels of a measured line in a face: from the baseline to the top of its ink,
 /// over the tallest letter's height; kept within reason of its box. When the recognised text has
-/// tall letters (capitals, ascenders) the ink doesn't show (its top is about its x-height: a
-/// misread, Cyrillic read as Latin say), its x-height over the face's instead.
+/// tall letters (capitals, ascenders) as well as small ones and the ink shows one height only
+/// (its top is about its x-height: a misread, Cyrillic read as Latin say), its x-height over the
+/// face's instead.
 fn size_px(ml: &Measured, metrics: &Metrics) -> f64 {
     let top = metrics.top(&ml.text);
     let ink = ml.m.top_t - ml.m.base_t;
     let xh = ml.m.x_t - ml.m.base_t;
     let by_box = ml.frame.height / 0.93;
     let mut size = if top > 0.2 && ink > 0.0 { ink / top } else { by_box * 0.9 };
+    // Small letters in the text too (else the band read as the x-height is the capitals').
+    let small = |face_xh: f64| ml.text.chars().filter(|c| c.is_alphabetic()).any(|c| (0.8 * face_xh..=1.05 * face_xh).contains(&metrics.glyph(c).0));
     if let Some(face_xh) = metrics.face.as_ref().map(family::x_height)
         && top > TALL_TEXT * face_xh
         && xh > 0.0
         && ink < TALL_TEXT * xh
+        && small(face_xh)
+        // and the band no taller than an x-height of the recognised box's size (the capitals of
+        // a line of digits and capitals are a dense band too).
+        && xh / face_xh <= BOX_XH * by_box
     {
         size = size.max(xh / face_xh);
     }
@@ -447,10 +454,19 @@ fn size_px(ml: &Measured, metrics: &Metrics) -> f64 {
 
 /// Letters taller than this many x-heights are tall ([`size_px`]).
 const TALL_TEXT: f64 = 1.15;
+/// The most a size read from the x-height may be over the recognised box's ([`size_px`]).
+const BOX_XH: f64 = 1.1;
 
 /// User-space units per pixel along `dir` (a unit vector in pixels) at `at`.
 fn scale_along(scan: &Scan, at: [f64; 2], dir: [f64; 2]) -> f64 {
     len(sub(scan.to_user([at[0] + dir[0], at[1] + dir[1]]), scan.to_user(at)))
+}
+
+/// The em of style `st` in image pixels along line `ml` (a scan's pixels needn't be square: a
+/// fax is 200 × 100 dpi, and `st.px` is measured across the line).
+fn em_along(scan: &Scan, ml: &Measured, st: &Style) -> f64 {
+    let k = scale_along(scan, ml.frame.o, ml.frame.ax);
+    if k > 1e-9 && st.pt.is_finite() && st.pt > 0.0 { st.pt / k } else { st.px }
 }
 
 /// The scan's resolution along a measured line (pixels per inch).
@@ -1103,15 +1119,16 @@ pub(crate) fn edit(
             let shown = if rtl { crate::bidi::display(&joined) } else { joined.clone() };
             let w0 = ml.m.words.first();
             let end = ml.m.words.last().map_or(ml.frame.len, |w| w.ink_s.map_or(w.box_s.1, |s| s.1));
-            let width = metrics.advance(&shown) * st.px;
+            let px = em_along(&scan, ml, &st);
+            let width = metrics.advance(&shown) * px;
             let (start, scale, shrink) = if rtl {
                 // Right to left: the line keeps its right end.
                 (end - width, 1.0, 1.0)
             } else {
                 // Left to right: from its first letter, fitted into the room up to the next ink
                 // on its row (within its own length when it can be, see [`fit`]).
-                let start = w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * st.px;
-                let (scale, shrink) = fit::room_fit(&scan, ml, (start, end, None, end), width, st.px, true).unwrap_or((1.0, 1.0));
+                let start = w0.map_or(0.0, |w| w.ink_s.map_or(w.box_s.0, |s| s.0)) - metrics.lsb(&joined) * px;
+                let (scale, shrink) = fit::room_fit(&scan, ml, (start, end, None, end), width, px, true).unwrap_or((1.0, 1.0));
                 (start, scale, shrink)
             };
             if let Some(e) = erase_words.first_mut() {

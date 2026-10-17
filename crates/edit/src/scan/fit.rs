@@ -17,7 +17,7 @@
 
 use std::ops::Range;
 
-use super::{Measured, Metrics, Run, Scan, Slot, Style, direction, kept_words, layer_size, look};
+use super::{Measured, Metrics, Run, Scan, Slot, Style, direction, em_along, kept_words, layer_size, look};
 use crate::EditError;
 
 /// The most new letters are condensed before the row moves along or they get smaller.
@@ -183,13 +183,26 @@ pub(crate) fn lay_words(
                     let ink = (spans.iter().map(|s| s.0).reduce(f64::min)?, spans.iter().map(|s| s.1).reduce(f64::max)?);
                     Some(Item { m, words: w.words.clone(), old, new: w.new.clone(), ink })
                 })
-                .collect()
+                .collect::<Vec<Item>>()
+        })
+        .map(|mut row| {
+            // In the order the words stand along the row (its runs may be drawn in another
+            // order): words are consecutive, and a run of them one run, only side by side.
+            let key = |it: &Item| -> f64 {
+                let (Some(base), Some(other)) = (row.first().and_then(|f| measured.get(f.m)), measured.get(it.m)) else { return it.ink.0 };
+                let (a, b) = other.m.baseline();
+                base.frame.local(other.frame.at(it.ink.0, a + b * it.ink.0)).map_or(it.ink.0, |p| p.0)
+            };
+            let keys: Vec<f64> = row.iter().map(key).collect();
+            let mut order: Vec<usize> = (0..row.len()).collect();
+            order.sort_by(|x, y| keys.get(*x).unwrap_or(&0.0).total_cmp(keys.get(*y).unwrap_or(&0.0)));
+            let mut slots: Vec<Option<Item>> = row.drain(..).map(Some).collect();
+            order.iter().filter_map(|&k| slots.get_mut(k).and_then(Option::take)).collect()
         })
         .collect();
     // One face for every run: the new words and, for rows that may move along, the rest of them.
     let all: Vec<&str> = rows.iter().flatten().map(|i| i.new.as_deref().unwrap_or(&i.old)).collect();
     let metrics = pick(&all.join(" "));
-    let px = st.px;
     let mut erase: Vec<Vec<usize>> = measured.iter().map(|_| Vec::new()).collect();
     let mut runs: Vec<Run> = Vec::new();
     // Per measured line: the runs it owns, by where they start along it.
@@ -207,6 +220,7 @@ pub(crate) fn lay_words(
                 j += 1;
             }
             let Some(ml) = measured.get(first.m) else { break };
+            let px = em_along(scan, ml, st);
             // Every word of the row along this line (its frame, pixels).
             let along = |it: &Item| -> Option<(f64, f64)> {
                 if it.m == first.m {

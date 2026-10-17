@@ -1504,11 +1504,16 @@ fn words_swapped_across_runs_are_repainted_in_place_not_rewrapped() {
 
 #[test]
 fn a_misread_with_tall_letters_the_ink_lacks_is_sized_by_its_x_height() {
-    // Two lines of the same small letters (no ascenders in the picture), one recognised as
-    // "Hill" (capital and ascenders), the other as "oven": both are measured the same size.
+    // Three lines of the same small letters (no ascenders in the picture), recognised as "Hen"
+    // (a capital, small letters), "oven" and "HIM": the first two are measured the same size;
+    // a line of capitals only is its capitals' height (its band is theirs, not an x-height).
     let Some(face) = arimo() else { return };
     pdfcraft_fonts::faces::override_on_this_thread(Some(face));
-    let words = [Word { text: "Hill", px: [40.0, 34.0, 88.0, 76.0] }, Word { text: "oven", px: [40.0, 104.0, 88.0, 146.0] }];
+    let words = [
+        Word { text: "Hen", px: [40.0, 34.0, 88.0, 76.0] },
+        Word { text: "oven", px: [40.0, 104.0, 88.0, 146.0] },
+        Word { text: "HIM", px: [300.0, 34.0, 348.0, 76.0] },
+    ];
     let px = draw(600, 200, &words, 0);
     let doc = scan_pdf(
         (300.0, 100.0),
@@ -1518,6 +1523,39 @@ fn a_misread_with_tall_letters_the_ink_lacks_is_sized_by_its_x_height() {
         &ocr_layer(&words, 0.5, 100.0),
         &[],
     );
-    let (hill, oven) = (scan_look(&doc, 0, 0).unwrap().size, scan_look(&doc, 0, 1).unwrap().size);
-    assert!((hill / oven - 1.0).abs() < 0.1, "{hill} vs {oven}");
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let size = |t: &str| scan_look(&doc, 0, lines.iter().position(|l| l.text == t).unwrap()).unwrap().size;
+    let (hen, oven, him) = (size("Hen"), size("oven"), size("HIM"));
+    assert!((hen / oven - 1.0).abs() < 0.1, "{hen} vs {oven}");
+    assert!(him < 0.85 * oven, "{him} vs {oven}");
+}
+
+#[test]
+fn new_words_on_a_scan_with_oblong_pixels_are_measured_along_the_line() {
+    // A fax-like picture: 2 pixels a point across, 1 down. "Hello" retyped longer must make room
+    // in the line's own pixels (twice as many as its size in pixels down says).
+    let Some(face) = arimo() else { return };
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    let words = [Word { text: "Hello", px: [40.0, 10.0, 140.0, 52.0] }, Word { text: "world", px: [160.0, 10.0, 260.0, 52.0] }];
+    let px = draw(600, 100, &words, 0);
+    let mut layer = String::from("/OCR BMC\nBT\n3 Tr\n/PCHelv 1 Tf\n");
+    for w in &words {
+        let [l, t, r, b] = w.px;
+        let (across, up) = ((r - l) * 0.5, b - t);
+        let em = up / 0.93;
+        let width = pdfcraft_fonts::helvetica_width(w.text, 1.0);
+        layer.push_str(&format!("{} 0 0 {} {} {} Tm ({}) Tj\n", num(across / width), num(em), num(l * 0.5), num(100.0 - b + em * 0.21), w.text));
+    }
+    layer.push_str("ET\nEMC\n");
+    let mut doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &layer,
+        &[],
+    );
+    crate::replace_word(&mut doc, 0, 0, 0, "Helloooo").unwrap();
+    let lines = crate::text_lines(&reopen(&doc), 0).unwrap();
+    assert!(lines.iter().any(|l| l.text == "Helloooo world"), "{:?}", lines.iter().map(|l| &l.text).collect::<Vec<_>>());
 }
