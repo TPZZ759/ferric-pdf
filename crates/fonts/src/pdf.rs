@@ -82,6 +82,10 @@ pub struct Metrics {
     dw2: (f64, f64),
     w2: HashMap<u32, (f64, f64, f64)>,
     w2_ranges: Vec<(u32, u32, (f64, f64, f64))>,
+    /// A simple subset font's embedded TrueType program: one bit per code whose glyph is in the
+    /// program (a subset's `/Widths` often lists every code; its program has only the glyphs the
+    /// page used, and new text in the others drew nothing).
+    program_codes: Option<[u64; 4]>,
 }
 
 fn nums(doc: &Document, o: Option<&Object>) -> Vec<f64> {
@@ -180,6 +184,98 @@ fn program_stroke(doc: &Document, font: &Dict) -> Option<f64> {
     }
     cache.push((key, value));
     value
+}
+
+/// Which codes 0–255 of a simple font have a glyph in its embedded TrueType program
+/// (`/FontFile2`), looked up as ISO 32000-2 §9.6.5.4 says: through the (3,1) cmap by the code's
+/// Unicode meaning for a nonsymbolic font, else through (3,0) (the code, or it plus 0xF000,
+/// 0xF100 or 0xF200) and (1,0). A glyph counts when it has an outline, or when it is a space.
+/// `None` without such a program (or one that can't be read). Cached per program stream.
+fn program_codes(doc: &Document, font: &Dict, m: &Metrics) -> Option<[u64; 4]> {
+    use skrifa::raw::TableProvider as _;
+    type Cache = Vec<((u32, u16, usize, u64, u64), Option<[u64; 4]>)>;
+    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(Vec::new());
+    let descriptor = dict(doc, font.get(b"FontDescriptor"))?;
+    let Some(reference) = descriptor.get(b"FontFile2").and_then(Object::as_ref) else {
+        return charset_codes(doc, &descriptor, m);
+    };
+    let object = doc.get(reference);
+    let Object::Stream(stream) = object.as_ref() else { return None };
+    let head = stream.raw.get(..stream.raw.len().min(512)).unwrap_or_default();
+    let fnv = head.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    // The lookup depends on the font's encoding too: key it by the meanings of the codes.
+    let meanings = (0..256u32).fold(0xcbf2_9ce4_8422_2325_u64, |h, c| {
+        m.unicode.encoding.get(&c).map_or(h, |t| t.bytes().fold(h ^ u64::from(c), |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)))
+    });
+    let key = (reference.num, reference.generation, stream.raw.len(), fnv, meanings ^ u64::from(m.flags));
+    if let Some((_, v)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return *v;
+    }
+    let value = stream.decoded_within(16 << 20).ok().and_then(|bytes| {
+        let f = skrifa::FontRef::from_index(&bytes, 0).ok()?;
+        let (loca, glyf) = (f.loca(None).ok()?, f.glyf().ok()?);
+        let cmap = f.cmap().ok()?;
+        let table = |platform: u16, encoding: u16| {
+            cmap.encoding_records()
+                .iter()
+                .find(|r| r.platform_id() == skrifa::raw::tables::cmap::PlatformId::new(platform) && r.encoding_id() == encoding)
+                .and_then(|r| r.subtable(cmap.offset_data()).ok())
+        };
+        let (unicode, symbol, mac) = (table(3, 1), table(3, 0), table(1, 0));
+        let nonsymbolic = m.flags & 4 == 0 || m.flags & 32 != 0;
+        let mut bits = [0u64; 4];
+        for code in 0..256u32 {
+            // The encoding's meaning picks the (3,1) glyph; any meaning (ToUnicode too) says
+            // whether an empty glyph is a space.
+            let named = m.unicode.encoding.get(&code);
+            let text = m.unicode.text(code);
+            let by_unicode = || unicode.as_ref().zip(named.and_then(|t| t.chars().next())).and_then(|(t, c)| t.map_codepoint(c));
+            let by_symbol =
+                || symbol.as_ref().and_then(|t| [code, 0xF000 | code, 0xF100 | code, 0xF200 | code].into_iter().find_map(|c| t.map_codepoint(c)));
+            let by_mac = || mac.as_ref().and_then(|t| t.map_codepoint(code));
+            let gid = if nonsymbolic { by_unicode().or_else(by_symbol).or_else(by_mac) } else { by_symbol().or_else(by_mac).or_else(by_unicode) };
+            let Some(gid) = gid.filter(|g| g.to_u32() != 0) else { continue };
+            let blank = text.as_deref().is_some_and(|t| !t.is_empty() && t.chars().all(char::is_whitespace));
+            let present = match loca.get_glyf(gid, &glyf) {
+                Ok(Some(_)) => true,
+                Ok(None) => blank,
+                Err(_) => false,
+            };
+            if present && let Some(word) = bits.get_mut((code / 64) as usize) {
+                *word |= 1 << (code % 64);
+            }
+        }
+        Some(bits)
+    });
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 512 {
+        cache.remove(0);
+    }
+    cache.push((key, value));
+    value
+}
+
+/// Which codes 0–255 of a Type 1 subset have a glyph, from its descriptor's `/CharSet` (the glyph
+/// names the subset keeps, which pdfTeX and others write): a code counts when a standard name of
+/// its character (or `uniXXXX`) is listed. `None` without a `/CharSet`.
+fn charset_codes(doc: &Document, descriptor: &Dict, m: &Metrics) -> Option<[u64; 4]> {
+    let charset = doc.resolve(descriptor.get(b"CharSet")?);
+    let listed = charset.as_string()?;
+    let names: HashSet<&[u8]> = listed.bytes.split(|b| *b == b'/' || b.is_ascii_whitespace()).filter(|n| !n.is_empty()).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut bits = [0u64; 4];
+    for code in 0..256u32 {
+        let Some(c) = m.unicode.text(code).as_deref().and_then(only_char) else { continue };
+        let standard = crate::encodings::NAMES.iter().filter(|(_, u)| *u == u32::from(c)).any(|(n, _)| names.contains(n.as_bytes()));
+        if (standard || names.contains(format!("uni{:04X}", u32::from(c)).as_bytes()))
+            && let Some(word) = bits.get_mut((code / 64) as usize)
+        {
+            *word |= 1 << (code % 64);
+        }
+    }
+    Some(bits)
 }
 
 /// The font's embedded TrueType or OpenType program as stored (`/FontFile2`, or `/FontFile3` of
@@ -688,6 +784,7 @@ impl Metrics {
             dw2: (880.0, -1000.0),
             w2: HashMap::new(),
             w2_ranges: Vec::new(),
+            program_codes: None,
         }
     }
 
@@ -721,6 +818,9 @@ impl Metrics {
             Codes::Ranges(r) => r.last().map_or(2, |x| x.0),
         };
         m.unicode = unicode_map(doc, font, m.composite);
+        if m.subset && !m.composite {
+            m.program_codes = program_codes(doc, font, &m);
+        }
         let mut reverse = HashMap::new();
         for (&code, text) in m.unicode.explicit.iter().map(|(c, (_, t))| (c, t)).chain(m.unicode.encoding.iter()) {
             if let Some(ch) = only_char(text)
@@ -986,10 +1086,17 @@ impl Metrics {
             let cid = self.cid(code);
             return self.cid_widths.contains_key(&cid) || self.cid_ranges.iter().any(|(a, b, _)| cid >= *a && cid <= *b) || !self.subset;
         }
-        match code.checked_sub(self.first).and_then(|i| self.widths.get(i as usize)) {
+        let listed = match code.checked_sub(self.first).and_then(|i| self.widths.get(i as usize)) {
             Some(w) => *w > 0.0 || code == 32,
             None => self.widths.is_empty() && !self.subset,
-        }
+        };
+        // A subset's ToUnicode maps the codes its producer used: a code it leaves out has no
+        // glyph in the program as a rule, and new text in it would not read back either.
+        let mapped = !self.subset || (self.unicode.explicit.is_empty() && self.unicode.ranges.is_empty()) || {
+            self.unicode.covering(code).is_some() || (self.unicode.may_be_explicit(code) && self.unicode.explicit.contains_key(&code))
+        };
+        let in_program = self.program_codes.is_none_or(|bits| code < 256 && bits[(code / 64) as usize] >> (code % 64) & 1 == 1);
+        listed && mapped && in_program
     }
 
     /// Whether `code` shows exactly `c` and has a glyph for it. A CID font's explicit ToUnicode
@@ -1498,6 +1605,45 @@ mod tests {
         assert_eq!(source.decoded().unwrap(), subset, "only an in-memory editor copy is adapted");
         let mut broken = vec![0; 16];
         assert!(append_editor_cmap(&mut broken, &std::collections::BTreeMap::from([(65, 1)])).is_none());
+    }
+
+    /// A subset's `/Widths` often lists every code (Word, pdfTeX), but its program has only the
+    /// glyphs the page used: new text in another code drew nothing and didn't read back (pdf.js
+    /// TAMReview, bug1308536, issue8844). A code counts only when the subset's ToUnicode maps it
+    /// (when it has one) and its `/CharSet` (Type 1) lists the glyph.
+    #[test]
+    fn subset_codes_outside_the_program_are_not_reused() {
+        use pdfcraft_cos::Stream;
+        let widths = || Object::Array((97..=122).map(|_| Object::Int(500)).collect());
+        let entries = |doc: &mut Document, base: &str, extra: Vec<(&'static str, Object)>| {
+            let mut e = vec![
+                ("Subtype", Object::name("Type1")),
+                ("BaseFont", Object::name(base)),
+                ("FirstChar", Object::Int(97)),
+                ("LastChar", Object::Int(122)),
+                ("Widths", widths()),
+                ("Encoding", Object::name("WinAnsiEncoding")),
+            ];
+            e.extend(extra);
+            font(doc, e)
+        };
+        let mut doc = Document::new_empty();
+        // A ToUnicode for a and b only.
+        let unicode = doc.add(Object::Stream(Stream::flate(Dict::new(), b"2 beginbfchar <61> <0061> <62> <0062> endbfchar")));
+        let f = entries(&mut doc, "ABCDEF+Sans", vec![("ToUnicode", Object::Ref(unicode))]);
+        let m = Metrics::from_dict(&doc, &f);
+        assert!(m.encode("ab").is_some());
+        assert!(m.encode("abz").is_none(), "z has a width but no ToUnicode entry");
+        // A /CharSet naming a and b.
+        let mut descriptor = Dict::new();
+        descriptor.set(b"CharSet".to_vec(), Object::String(pdfcraft_cos::PdfString::literal(b"/a/b".to_vec())));
+        let f = entries(&mut doc, "ABCDEF+Serif", vec![("FontDescriptor", Object::Dict(descriptor))]);
+        let m = Metrics::from_dict(&doc, &f);
+        assert!(m.encode("ab").is_some());
+        assert!(m.encode("az").is_none(), "z is not in the subset's CharSet");
+        // Not a subset: every listed code is trusted, as before.
+        let f = entries(&mut doc, "Sans", vec![("ToUnicode", Object::Ref(unicode))]);
+        assert!(Metrics::from_dict(&doc, &f).encode("abz").is_some());
     }
 
     fn metrics_with_flags(flags: Option<Object>) -> Metrics {
