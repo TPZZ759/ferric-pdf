@@ -208,9 +208,10 @@ pub(crate) fn invisible_win_ansi_font(doc: &mut pdfcraft_cos::Document, empty: p
     font.set(b"Type".to_vec(), Object::name("Font"));
     font.set(b"Subtype".to_vec(), Object::name("Type3"));
     font.set(b"Name".to_vec(), Object::name(OCR_WIN_ANSI));
-    // Helvetica's descent and ascent, so the words' boxes (highlights, selections, the scan
-    // edits' frames) are what they were in standard Helvetica.
-    font.set(b"FontBBox".to_vec(), Object::Array([-166, -207, 1000, 718].map(Object::Int).to_vec()));
+    // The descent and ascent text extraction gives standard Helvetica (-0.25 and 0.9 em, it has
+    // no descriptor), so the words' boxes (highlights, selections, the frames scan edits measure
+    // in) are as tall as they were.
+    font.set(b"FontBBox".to_vec(), Object::Array([-166, -250, 1000, 900].map(Object::Int).to_vec()));
     font.set(
         b"FontMatrix".to_vec(),
         Object::Array(vec![Object::Real(0.001), Object::Int(0), Object::Int(0), Object::Real(0.001), Object::Int(0), Object::Int(0)]),
