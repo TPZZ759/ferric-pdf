@@ -316,7 +316,8 @@ pub(super) fn shape_source(doc: &Document, fonts: &Dict, name: &str, text: &str,
     }
     let source =
         fonts.get(name.as_bytes()).and_then(|f| doc.dict(f)).ok_or_else(|| EditError::Invalid("the shaped text has no font resource".into()))?;
-    let family = Metrics::from_dict(doc, &source).base_font;
+    let source_metrics = Metrics::from_dict(doc, &source);
+    let family = source_metrics.base_font.clone();
     let mut candidates = vec![source];
     candidates.extend(
         fonts
@@ -336,7 +337,10 @@ pub(super) fn shape_source(doc: &Document, fonts: &Dict, name: &str, text: &str,
         return Ok(None);
     }
     let (base_font, bold, italic) = style;
-    if let Some(face) = crate::fallback::face_for(base_font, None, bold, italic, text)
+    // The source run's own font gives the look-alike its weight and slant (its descriptor and
+    // program, not only its name).
+    let own = (source_metrics.base_font == base_font).then_some(&source_metrics);
+    if let Some(face) = crate::fallback::face_for(base_font, own, bold, italic, text)
         && face.source == pdfcraft_fonts::faces::Source::LookAlike
         && let Ok(shaped) = face.shape(text)
     {

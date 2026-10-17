@@ -64,6 +64,12 @@ pub struct Metrics {
     pub flags: u32,
     pub weight: f64,
     pub italic_angle: f64,
+    /// The descriptor's `/StemV` (0 without one).
+    stem_v: f64,
+    /// The thickness of the embedded program's strokes in em ([`crate::weight::program_stroke`]),
+    /// when the font embeds one: a look-alike standing in for it takes the weight with strokes as
+    /// thick.
+    pub stroke: Option<f64>,
     /// Bytes per code for writing new text (1 for simple fonts, else the codespace length).
     code_len: usize,
     /// Valid single-character explicit mappings, preindexed once for large full CJK fonts.
@@ -132,6 +138,48 @@ pub fn embedded_sfnt(doc: &Document, font: &Dict) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// The weight the font's embedded program states ([`crate::weight::program_weight`]): its
+/// `/FontFile`, `/FontFile2` or `/FontFile3`, when it decodes to at most 4 MiB.
+fn program_weight(doc: &Document, font: &Dict) -> Option<f64> {
+    let descendant = dict(doc, font.get(b"DescendantFonts").and_then(|o| doc.resolve(o).as_array().and_then(|a| a.first()).cloned()).as_ref());
+    let descriptor = dict(doc, descendant.as_ref().unwrap_or(font).get(b"FontDescriptor"))?;
+    for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice(), b"FontFile".as_slice()] {
+        let Some(object) = descriptor.get(key) else { continue };
+        let object = doc.resolve(object);
+        let Object::Stream(stream) = object.as_ref() else { continue };
+        let Ok(bytes) = stream.decoded_within(4 << 20) else { continue };
+        if let Some(w) = crate::weight::program_weight(&bytes) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// The stroke thickness of the font's embedded program ([`crate::weight::program_stroke`]),
+/// measured once per program (a few hundred kept, by the program stream's object and bytes).
+fn program_stroke(doc: &Document, font: &Dict) -> Option<f64> {
+    type Cache = Vec<((u32, u16, usize, u64), Option<f64>)>;
+    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(Vec::new());
+    let descendant = dict(doc, font.get(b"DescendantFonts").and_then(|o| doc.resolve(o).as_array().and_then(|a| a.first()).cloned()).as_ref());
+    let descriptor = dict(doc, descendant.as_ref().unwrap_or(font).get(b"FontDescriptor"))?;
+    let reference = [b"FontFile2".as_slice(), b"FontFile3".as_slice(), b"FontFile".as_slice()].iter().find_map(|k| descriptor.get(k)?.as_ref())?;
+    let object = doc.get(reference);
+    let Object::Stream(stream) = object.as_ref() else { return None };
+    let head = stream.raw.get(..stream.raw.len().min(512)).unwrap_or_default();
+    let fnv = head.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    let key = (reference.num, reference.generation, stream.raw.len(), fnv);
+    if let Some((_, v)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return *v;
+    }
+    let value = stream.decoded_within(4 << 20).ok().and_then(|b| crate::weight::program_stroke(&b));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 512 {
+        cache.remove(0);
+    }
+    cache.push((key, value));
+    value
 }
 
 /// The font's embedded TrueType or OpenType program as stored (`/FontFile2`, or `/FontFile3` of
@@ -632,6 +680,8 @@ impl Metrics {
             flags: 0,
             weight: 400.0,
             italic_angle: 0.0,
+            stem_v: 0.0,
+            stroke: None,
             code_len: 1,
             explicit_reverse: (32..127u8).map(|c| (char::from(c), u32::from(c))).collect(),
             vertical: false,
@@ -654,14 +704,13 @@ impl Metrics {
             })
             .unwrap_or_default();
         m.subset = base.len() > 7 && base.as_bytes()[6] == b'+' && base[..6].bytes().all(|b| b.is_ascii_uppercase());
-        let (bold, italic) = style_from_name(&base);
-        m.bold |= bold;
-        m.italic |= italic;
-        if m.weight <= 0.0 {
-            m.weight = if m.bold { 700.0 } else { 400.0 };
-        } else if m.bold && m.weight < 600.0 {
-            m.weight = 700.0;
-        }
+        // The weight: the name's, else the embedded program's, else the descriptor's
+        // (crate::weight); bold from 600.
+        let named = crate::weight::named_style(&base);
+        m.weight = crate::weight::resolve(&base, m.weight, m.stem_v, m.flags, || program_weight(doc, font));
+        m.bold = m.weight >= 600.0;
+        m.italic |= named.italic;
+        m.stroke = program_stroke(doc, font);
         if m.italic && m.italic_angle.abs() <= 0.1 {
             m.italic_angle = -12.0;
         }
@@ -779,14 +828,13 @@ impl Metrics {
             let flags = descriptor_flags(doc, &d);
             let angle = d.get(b"ItalicAngle").and_then(|v| doc.resolve(v).as_f64()).unwrap_or(0.0);
             let weight = d.get(b"FontWeight").and_then(|v| doc.resolve(v).as_f64()).unwrap_or(0.0);
-            // Without `/FontWeight`, a heavy vertical stem (`/StemV`) says bold: regular text faces sit
-            // near 80-100, bold ones from about 130.
+            // The weight is settled in `from_dict`, where the name is known (crate::weight).
             let stem_v = d.get(b"StemV").and_then(|v| doc.resolve(v).as_f64()).unwrap_or(0.0);
             m.italic |= flags & 64 != 0 || angle.abs() > 0.1;
-            m.bold |= flags & 262_144 != 0 || weight >= 600.0 || weight <= 0.0 && stem_v >= 130.0;
             m.flags = flags;
             m.italic_angle = if angle.is_finite() { angle } else { 0.0 };
             m.weight = if weight.is_finite() { weight.max(0.0) } else { 0.0 };
+            m.stem_v = if stem_v.is_finite() { stem_v } else { 0.0 };
             // Type 3 descriptors may omit these metrics; the glyph-space FontBBox still applies.
             let ascent = d.get(b"Ascent").and_then(|v| doc.resolve(v).as_f64());
             let descent = d.get(b"Descent").and_then(|v| doc.resolve(v).as_f64());

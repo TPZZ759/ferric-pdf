@@ -84,7 +84,9 @@ fn add_descriptor(doc: &mut Document, subset: &Subset, base: &str, file: ObjRef)
     descriptor.set(b"Ascent".to_vec(), real(subset.ascent * k));
     descriptor.set(b"Descent".to_vec(), real(subset.descent * k));
     descriptor.set(b"CapHeight".to_vec(), real(subset.cap_height * k));
-    descriptor.set(b"StemV".to_vec(), Object::Int(80));
+    // The stem the weight suggests (80 regular, about 140 bold), and the weight itself.
+    descriptor.set(b"StemV".to_vec(), Object::Int((80.0 + (subset.weight - 400.0).max(-300.0) * 0.2).round() as i64));
+    descriptor.set(b"FontWeight".to_vec(), Object::Int(subset.weight.round() as i64));
     descriptor.set(b"FontFile2".to_vec(), Object::Ref(file));
     doc.add(Object::Dict(descriptor))
 }
