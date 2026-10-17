@@ -32,3 +32,12 @@ Later rendering errors, device loss, and non-winit renderer construction are unc
 Temporary: hayro is the bootstrap renderer and lopdf the bootstrap inspector (ADR-0004); M2.6 replaces them with our own devices and `cos`/`model`.
 
 Text extraction: hayro-interpret exposes `OutlineGlyph::is_vertical` from a Type0 font’s CMap writing mode. PdfCraft follows negative glyph-space y for WMode 1 so upright vertical columns can be searched (#126).
+
+Large 1-bit masks (pdf.js issue 16263: a 2×2 image with a 34862×4332 soft mask drawn 40 times took
+55 s per page): hayro-interpret `reduced_bit_mask` reduces a 1-bit mask of at least 4 Mpx to twice
+the renderer's decode hint while unpacking it (box filter; masks with `/Matte` keep full size);
+hayro's decode hint is the image's device size along each axis (upstream mapped corner points,
+translation included, so one image drawn at 40 places got 40 hints and cache entries, and an image
+near the top edge got a hint below its size); `draw_image_with_alpha_mask` minifies a mask larger
+than its device area before staging the RGB copy. Test: pdfcraft-render
+`raster::tests::huge_bit_masks_drawn_many_times_render_quickly` (26.7 s before, 0.14 s after).

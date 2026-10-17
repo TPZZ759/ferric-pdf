@@ -508,7 +508,59 @@ impl Renderer {
         reach
     }
 
-    fn draw_image_with_alpha_mask(&mut self, image_data: ImageData, alpha_data: LumaData) {
+    fn draw_image_with_alpha_mask(&mut self, image_data: ImageData, mut alpha_data: LumaData) {
+        // PdfCraft patch: a mask much larger than the area it covers on the device is minified
+        // first (once, in one channel), so the RGB staging image below has the device's size,
+        // not the mask's. pdf.js issue 16263 draws a 2×2 image with a 34862×4332 soft mask 40
+        // times: each draw staged 450 MB of RGB and resampled it, 55 s for one page.
+        let alpha_transform = *self.ctx.transform()
+            * Affine::scale_non_uniform(
+                image_data.width() as f64 / alpha_data.width.max(1) as f64,
+                image_data.height() as f64 / alpha_data.height.max(1) as f64,
+            );
+        let (ax, ay) = {
+            let (x, y) = x_y_advances(&alpha_transform);
+            (x.length() as f32, y.length() as f32)
+        };
+        if (ax < 1.0 || ay < 1.0)
+            && let Some((w, h)) = image_resampling_size(
+                alpha_data.width,
+                alpha_data.height,
+                1,
+                alpha_data.data.len(),
+                ax,
+                ay,
+                MAX_IMAGE_PIXELS,
+                alpha_data.interpolate,
+            )
+            && (w, h) != (alpha_data.width, alpha_data.height)
+            && source_byte_len(alpha_data.width, alpha_data.height, 1, MAX_IMAGE_PIXELS)
+                == Some(alpha_data.data.len())
+        {
+            let (sw, sh) = (alpha_data.width, alpha_data.height);
+            let data = std::mem::take(&mut alpha_data.data);
+            let (data, nw, nh) = self.resize_image_data(
+                data,
+                sw,
+                sh,
+                w,
+                h,
+                ImagePixelFormat::Luma,
+                alpha_data.interpolate,
+            );
+            if source_byte_len(nw, nh, 1, MAX_IMAGE_PIXELS) != Some(data.len()) {
+                log::warn!("Image alpha mask could not be minified; image skipped");
+                return;
+            }
+            let (fx, fy) = alpha_data.scale_factors;
+            alpha_data = LumaData {
+                data,
+                width: nw,
+                height: nh,
+                interpolate: alpha_data.interpolate,
+                scale_factors: (fx * sw as f32 / nw.max(1) as f32, fy * sh as f32 / nh.max(1) as f32),
+            };
+        }
         // PdfCraft patch: mismatched masks need a dummy RGB staging image. Validate and
         // reserve it before creating/pushing any mask, so failure skips the whole image.
         let Some(len) = source_byte_len(alpha_data.width, alpha_data.height, 3, MAX_IMAGE_PIXELS)
@@ -1306,18 +1358,22 @@ impl<'a> Device<'a> for Renderer {
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));
 
-        let target_width = (transform * Point::new(image.width() as f64, 0.0))
-            .to_vec2()
-            .length()
-            .ceil() as u32;
-        let target_height = (transform * Point::new(0.0, image.height() as f64))
-            .to_vec2()
-            .length()
-            .ceil() as u32;
+        // PdfCraft patch: the decode hint is the image's device size along each axis. Upstream
+        // mapped the corner points, translation included, so an image near the top or left edge
+        // got a hint far below its size (decoders that reduce resolution by it, such as large
+        // 1-bit masks, would blur it), and the same image drawn at 40 places got 40 hints, each
+        // a separate entry in the decoded-image cache.
+        let (target_width, target_height) = {
+            let c = transform.as_coeffs();
+            let axis = |len: f64, a: f64, b: f64| {
+                let v = (len * (a * a + b * b).sqrt()).ceil();
+                if v.is_finite() { v.clamp(0.0, f64::from(u32::MAX)) as u32 } else { 0 }
+            };
+            (axis(f64::from(image.width()), c[0], c[1]), axis(f64::from(image.height()), c[2], c[3]))
+        };
 
         // PdfCraft patch: previews skip images that would cover only a few device pixels.
-        // Final renders always draw them. (Measured as axis lengths: the `target_*` above
-        // map a point, so they include the translation and only suit the decode hint.)
+        // Final renders always draw them. (Measured as axis lengths, like the hint above.)
         if self.preview {
             let c = transform.as_coeffs();
             let tiny_w = (f64::from(image.width()) * (c[0] * c[0] + c[1] * c[1]).sqrt()).ceil() as u32;
