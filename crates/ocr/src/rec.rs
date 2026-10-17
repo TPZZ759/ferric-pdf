@@ -391,14 +391,20 @@ const WORD_GAP_MIN: f32 = 0.2;
 const WORD_GAP_SPACE: f32 = 0.7;
 /// …and this many times the paper typically between the letters it read together.
 const WORD_GAP_LETTERS: f32 = 1.8;
+/// On a line where the model read no space, paper this wide (a fraction of the cut's height) is a
+/// gap between words; paper this wide is one too where at least half the places between its
+/// characters have as much (a list of single letters: no other measure there).
+const NO_SPACE_GAP: f32 = 0.3;
+const NO_SPACE_LIST_GAP: f32 = 0.22;
 
 /// Put a space where two characters read with none between them have paper between them as wide
 /// as the line's gaps between words: blurred, compressed or low-resolution scans close the gaps
 /// the model reads as spaces ("Westudy", "English日本語", Arabic words run together), while the
-/// paper between the words stays. Lines where the model read no space give no measure and are
-/// left alone, as are characters of scripts written without spaces (Chinese, Japanese, Thai),
-/// digits next to digits (tabular figures have wide side bearings), and places before closing
-/// or after opening punctuation and currency signs.
+/// paper between the words stays. On lines where the model read no space only much wider paper
+/// counts ([`NO_SPACE_GAP`]). Characters of scripts written without spaces (Chinese, Japanese,
+/// Thai) and digits next to digits (tabular figures have wide side bearings) are left together,
+/// and no space goes before closing or after opening punctuation and currency signs, nor after a
+/// full stop or comma before a small letter.
 pub(crate) fn split_at_gaps(line: &mut LineRead) {
     let width = line.core.len();
     if width == 0 || line.glyphs.len() < 2 {
@@ -424,6 +430,8 @@ pub(crate) fn split_at_gaps(line: &mut LineRead) {
         (best, mid)
     };
     let shown: Vec<usize> = (0..line.glyphs.len()).filter(|&i| line.glyphs.get(i).is_some_and(|g| !g.is_space())).collect();
+    // Chinese and Japanese characters and their punctuation (full-width forms included).
+    let cjk = |c: char| crate::mixed::writing(c) == Some(crate::mixed::Writing::Cjk) || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFFEF);
     // The paper at the spaces the model read, between the letters it read together, and the
     // places worth a space.
     let mut spaces: Vec<usize> = Vec::new();
@@ -439,8 +447,8 @@ pub(crate) fn split_at_gaps(line: &mut LineRead) {
         }
         letters.push(len);
         let both = |f: &dyn Fn(char) -> bool| a.text.chars().any(f) && b.text.chars().any(f);
-        let script = |s: crate::mixed::Writing| move |c: char| crate::mixed::writing(c) == Some(s);
-        if both(&script(crate::mixed::Writing::Cjk)) || both(&script(crate::mixed::Writing::Thai)) || both(&|c: char| c.is_numeric()) {
+        let thai = |c: char| crate::mixed::writing(c) == Some(crate::mixed::Writing::Thai);
+        if both(&cjk) || both(&thai) || both(&|c: char| c.is_numeric()) {
             continue;
         }
         // Never before closing punctuation, after opening punctuation or a currency sign.
@@ -449,17 +457,29 @@ pub(crate) fn split_at_gaps(line: &mut LineRead) {
         {
             continue;
         }
+        // A full stop or comma inside a name or a number ("example.com", "3,5") is no end of a
+        // word: one is only before a capital letter, a digit or another script.
+        if a.text.ends_with(['.', ',']) && b.text.chars().next().is_some_and(char::is_lowercase) {
+            continue;
+        }
         if len as f32 >= min_gap {
             pairs.push((i, len as f32, mid));
         }
     }
     spaces.sort_unstable();
     letters.sort_unstable();
-    // A line without spaces read gives no measure of a space.
-    let Some(&typical) = spaces.get(spaces.len() / 2) else { return };
     let letter = letters.get(letters.len() / 2).copied().unwrap_or(0) as f32;
-    let after: Vec<(usize, f32)> =
-        pairs.into_iter().filter(|p| p.1 >= WORD_GAP_SPACE * typical as f32 && p.1 >= WORD_GAP_LETTERS * letter).map(|p| (p.0, p.2)).collect();
+    // A line without spaces read gives no measure of a space: only paper much wider than between
+    // letters counts there.
+    let list = 2 * letters.iter().filter(|&&l| l as f32 >= NO_SPACE_LIST_GAP * HEIGHT as f32).count() >= letters.len();
+    let (space_min, letters_k) = match spaces.get(spaces.len() / 2) {
+        Some(&typical) => (WORD_GAP_SPACE * typical as f32, WORD_GAP_LETTERS),
+        // Chinese and Japanese are written without spaces, also next to Latin words.
+        None if line.glyphs.iter().any(|g| g.text.chars().any(cjk)) => return,
+        None if list => (NO_SPACE_LIST_GAP * HEIGHT as f32, 0.0),
+        None => (NO_SPACE_GAP * HEIGHT as f32, 0.0),
+    };
+    let after: Vec<(usize, f32)> = pairs.into_iter().filter(|p| p.1 >= space_min && p.1 >= letters_k * letter).map(|p| (p.0, p.2)).collect();
     if after.is_empty() {
         return;
     }
@@ -1106,17 +1126,29 @@ mod tests {
             split_at_gaps(&mut line);
             assert_eq!(text(&line), format!("{a}{b} x"));
         }
-        // No space before a full stop, and none on a line where the model read no space.
+        // No space before a full stop, and none for narrow paper on a line where the model read no
+        // space.
         let mut line = inked(&[("a", 0), (".", 30), (" ", 50), ("x", 60)]);
         split_at_gaps(&mut line);
         assert_eq!(text(&line), "a. x");
-        let mut line = inked(&[("a", 0), ("b", 30)]);
+        let mut line = inked(&[("a", 0), ("b", 20)]);
         split_at_gaps(&mut line);
         assert_eq!(text(&line), "ab");
         // Paper narrower than the line's spaces is no space.
         let mut line = inked(&[("a", 0), ("b", 22), (" ", 40), ("x", 70)]);
         split_at_gaps(&mut line);
         assert_eq!(text(&line), "ab x");
+        // A list of single letters read without spaces gets them back; a name with a full stop
+        // in it ("a.com") and a Japanese line read without spaces stay as they are.
+        let mut list = inked(&[("ü", 0), ("ş", 24), ("ö", 48), ("ç", 72)]);
+        split_at_gaps(&mut list);
+        assert_eq!(text(&list), "ü ş ö ç");
+        let mut name = inked(&[("a", 0), (".", 30), ("c", 60), (" ", 80), ("x", 90)]);
+        split_at_gaps(&mut name);
+        assert_eq!(text(&name), "a.c x");
+        let mut ja = inked(&[("研", 0), ("。", 30), ("P", 60), ("D", 74)]);
+        split_at_gaps(&mut ja);
+        assert_eq!(text(&ja), "研。PD");
         // Nothing measured: nothing changes.
         let mut empty = LineRead::default();
         split_at_gaps(&mut empty);
