@@ -251,6 +251,11 @@ fn measure_line(scan: &Scan, line: &TextLine) -> Result<Measured, EditError> {
     let [bl, _, tl] = first.quad.map(px);
     let br = px(last.quad[1]);
     let mut frame = Frame::of(bl, br, tl).ok_or_else(|| EditError::Invalid("the line has no size in the scan".into()))?;
+    // Oblong pixels (a 200 × 100 dpi fax): pixels along the line per pixel across it.
+    let (k_along, k_up) = (scale_along(scan, frame.o, frame.ax), scale_along(scan, frame.o, frame.ay));
+    if k_along > 1e-9 && k_up.is_finite() && (k_up / k_along).is_finite() {
+        frame.aspect = k_up / k_along;
+    }
     let mut spans = Vec::with_capacity(line.words.len());
     let mut height = frame.height;
     for w in &line.words {
@@ -1331,8 +1336,9 @@ fn finish(
         let (Some(a), Some(b)) = (ink(lo), ink(hi)) else { continue };
         // Up to the neighbours' ink (their pieces aren't the word's; `erase` keeps them), or half
         // an em past the ends of the line (a T's bar overhangs its stem).
-        let left = lo.checked_sub(1).and_then(ink).map_or(a.0 - 0.6 * st.px, |p| p.1 + 0.5);
-        let right = ink(hi + 1).map_or(b.1 + 0.6 * st.px, |n| n.0 - 0.5);
+        let em = em_along(scan, ml, st);
+        let left = lo.checked_sub(1).and_then(ink).map_or(a.0 - 0.6 * em, |p| p.1 + 0.5);
+        let right = ink(hi + 1).map_or(b.1 + 0.6 * em, |n| n.0 - 0.5);
         let lim = (left.min(a.0), right.max(b.1));
         // From below the descenders to above the accents; pieces of the lines above and below
         // reaching in are told apart by `erase`.

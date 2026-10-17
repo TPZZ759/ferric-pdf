@@ -20,6 +20,10 @@ pub(crate) struct Frame {
     /// Length along `ax` and height along `ay`, in pixels.
     pub len: f64,
     pub height: f64,
+    /// Pixels along `ax` per pixel along `ay` for the same length on the page: 1 for square
+    /// pixels, 2 along the line of a 200 × 100 dpi fax. Lengths along the line that are read
+    /// from heights across it (letter and word spacing from the x-height) are scaled by it.
+    pub aspect: f64,
 }
 
 impl Frame {
@@ -29,7 +33,7 @@ impl Frame {
         let up = [tl[0] - bl[0], tl[1] - bl[1]];
         let (len, height) = (along[0].hypot(along[1]), up[0].hypot(up[1]));
         let ok = len.is_finite() && height.is_finite() && len > 0.5 && height > 0.5;
-        ok.then(|| Frame { o: bl, ax: [along[0] / len, along[1] / len], ay: [up[0] / height, up[1] / height], len, height })
+        ok.then(|| Frame { o: bl, ax: [along[0] / len, along[1] / len], ay: [up[0] / height, up[1] / height], len, height, aspect: 1.0 })
     }
 
     /// The pixel position at `s` along and `t` up.
@@ -177,12 +181,15 @@ const MAX_CELLS: f64 = 4.0e6;
 /// Measure a line given its frame and its words' boxes along it (`s` ranges, pixels).
 pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<Measure> {
     let h = line.height;
-    let (pad_t, pad_s) = (0.35 * h, 0.5 * h);
+    // The line's height in pixels along it (more than across it on oblong pixels).
+    let aspect = if line.aspect.is_finite() { line.aspect.clamp(0.1, 10.0) } else { 1.0 };
+    let h_along = h * aspect;
+    let (pad_t, pad_s) = (0.35 * h, 0.5 * h_along);
     let area = (line.len + 2.0 * pad_s) * (h + 2.0 * pad_t);
     let step = (area / MAX_CELLS).sqrt().max(1.0);
     // Along the line the patch reaches [`ALIGN_REACH`] further, a whole number of cells, to find
     // letters the recognised boxes sit off ([`align_boxes`]); only the ink there is read.
-    let extra = (ALIGN_REACH * h / step).ceil() * step;
+    let extra = (ALIGN_REACH * h_along / step).ceil() * step;
     let (s0, s1, t0, t1) = (-pad_s - extra, line.len + pad_s + extra, -pad_t, h + pad_t);
     let cols = ((s1 - s0) / step).ceil() as usize;
     let rows = ((t1 - t0) / step).ceil() as usize;
@@ -460,9 +467,11 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
     // don't). Recognised boxes are approximate, so the ink found in the box grows outwards over
     // columns of ink and gaps narrower than a letter's spacing, up to half way to the next box.
     let inked_col = |c: usize| rows_in.iter().any(|&row| ink_at(row, c) && (base_t..=x_t).contains(&tp(row, c)));
-    let tol = (0.25 * (x_t - base_t)).max(step);
+    // Spacing along the line read from the x-height across it: in pixels along the line.
+    let xh_along = (x_t - base_t) * aspect;
+    let tol = (0.25 * xh_along).max(step);
     let inked_cols: Vec<bool> = (0..cols).map(inked_col).collect();
-    let words = &align_boxes(words, &inked_cols, &s_of, step, ALIGN_REACH * h);
+    let words = &align_boxes(words, &inked_cols, &s_of, step, ALIGN_REACH * h_along);
     let mut out_words = Vec::with_capacity(words.len());
     for (wi, &(ws0, ws1)) in words.iter().enumerate() {
         let wc: Vec<usize> = (0..cols).filter(|&c| (ws0..=ws1).contains(&s_of(c))).collect();
@@ -470,7 +479,7 @@ pub(crate) fn measure(r: &Raster, line: &Frame, words: &[(f64, f64)]) -> Option<
         // A recognised box often reaches over the last letter of the word before or the first
         // of the word after: ink at the box's ends cut off by a word space (wider than half
         // the x-height), and narrower than the rest, belongs to the neighbour.
-        let space = 0.45 * (x_t - base_t) / step;
+        let space = 0.45 * xh_along / step;
         let gaps: Vec<usize> = inked.windows(2).enumerate().filter(|(_, w)| (w[1] - w[0]) as f64 > space).map(|(i, _)| i).collect();
         let width = |v: &[usize]| v.first().zip(v.last()).map_or(0, |(a, b)| b - a + 1);
         if let Some(&g) = gaps.first() {

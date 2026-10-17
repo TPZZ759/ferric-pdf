@@ -1560,3 +1560,38 @@ fn new_words_on_a_scan_with_oblong_pixels_are_measured_along_the_line() {
     let lines = crate::text_lines(&reopen(&doc), 0).unwrap();
     assert!(lines.iter().any(|l| l.text == "Helloooo world"), "{:?}", lines.iter().map(|l| &l.text).collect::<Vec<_>>());
 }
+
+#[test]
+fn a_word_whose_recognised_box_stops_short_is_erased_whole_on_oblong_pixels() {
+    // "Courtrt": on a 200 × 100 dpi fax, the recognised box of "Court" ends three letters short
+    // of its ink. Read along the line, the letters' spacing is twice what the x-height in pixels
+    // across says; the word's ink is followed to its end and erased whole, its neighbour kept.
+    let words = [Word { text: "Mill", px: [40.0, 10.0, 140.0, 52.0] }, Word { text: "Court", px: [160.0, 10.0, 268.0, 52.0] }];
+    let px = draw(600, 100, &words, 0);
+    let mut layer = String::from("/OCR BMC\nBT\n3 Tr\n/PCHelv 1 Tf\n");
+    for w in &words {
+        let [l, t, mut r, b] = w.px;
+        if w.text == "Court" {
+            r -= 44.0;
+        }
+        let (across, up) = ((r - l) * 0.5, b - t);
+        let em = up / 0.93;
+        let width = pdfcraft_fonts::helvetica_width(w.text, 1.0);
+        layer.push_str(&format!("{} 0 0 {} {} {} Tm ({}) Tj\n", num(across / width), num(em), num(l * 0.5), num(100.0 - b + em * 0.21), w.text));
+    }
+    layer.push_str("ET\nEMC\n");
+    let mut doc = scan_pdf(
+        (300.0, 100.0),
+        "/Type /XObject /Subtype /Image /Width 600 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &pdfcraft_filters::encode_flate(&px),
+        "300 0 0 100 0 0 cm",
+        &layer,
+        &[],
+    );
+    pdfcraft_fonts::faces::override_on_this_thread(None);
+    crate::replace_word(&mut doc, 0, 0, 1, "Hall").unwrap();
+    let (after, _) = image_pixels(&doc);
+    assert!(!has_ink(&after.data, 600, [150, 10, 290, 52]), "no letter of \"Court\" is left behind");
+    let (_, outside) = diff(&px, &after.data, 600, [148, 0, 299, 99]);
+    assert_eq!(outside, 0, "\"Mill\" keeps its pixels");
+}
