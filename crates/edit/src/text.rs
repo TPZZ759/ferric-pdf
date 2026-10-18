@@ -2746,7 +2746,26 @@ fn swapped_runs(
         return Ok(None);
     }
     let unlimited: Vec<(usize, &str, Option<f64>)> = changes.iter().map(|(li, t, _)| (*li, t.as_str(), None)).collect();
-    patched_runs(doc, page, lines, &unlimited, Some((b, crop)))
+    // A row goes on in runs grouped apart from it (pieces of a word that touch, "Ile" "-" "de"):
+    // those move along too, or the moved runs would run over them.
+    let mut b = b.clone();
+    for row in b.rows.iter_mut().filter(|r| changes.iter().any(|c| r.contains(&c.0))) {
+        let Some(&first) = row.first() else { continue };
+        let Some(f0) = lines.get(first).map(|l| l.origin.frame) else { continue };
+        let mut next = row.last().map_or(lines.len(), |l| l + 1);
+        while let (Some(prev), Some(l)) = (row.last().and_then(|i| lines.get(*i)), lines.get(next)) {
+            let (along, across) = prev.origin.frame.coords(l.origin.frame.origin);
+            let gap = along - prev.origin.frame.u[1];
+            let size = prev.size.max(l.size).max(1.0);
+            if l.vertical || l.rtl || l.scanned || !f0.parallel(&l.origin.frame) || across.abs() > size * 0.2 || gap < -size * 0.2 || gap > size * 1.5
+            {
+                break;
+            }
+            row.push(next);
+            next += 1;
+        }
+    }
+    patched_runs(doc, page, lines, &unlimited, Some((&b, crop)))
 }
 
 /// How far each run of paragraph `b`'s rows that hold a changed run (`changed`: line index and new

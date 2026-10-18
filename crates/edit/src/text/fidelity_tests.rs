@@ -978,7 +978,9 @@ fn a_word_retyped_longer_moves_the_runs_after_it_on_its_row_along() {
     // Word writes a sentence as runs placed one after another, each in its own text object.
     // "PARIS" retyped "EXAMPLE" grows its run past where "- SIRET 852" starts: that run moves along
     // (drawn as it was) instead of being overdrawn.
-    let mut doc = helvetica_page("BT 0.04 Tc /F1 10 Tf 50 700 Td (de PARIS ) Tj ET BT 0 Tc /F1 10 Tf 97.05 700 Td (- SIRET 852) Tj ET");
+    let mut doc = helvetica_page(
+        "BT 0.04 Tc /F1 10 Tf 50 700 Td (de PARIS ) Tj ET BT 0 Tc /F1 10 Tf 97.05 700 Td (- SIRET 852) Tj ET BT 0.03 Tc /F1 10 Tf 152.07 700 Td (-de) Tj ET",
+    );
     let lines = text_lines(&doc, 0).unwrap();
     let at = lines.iter().position(|l| l.text.contains("PARIS")).unwrap();
     replace_word(&mut doc, 0, at, 1, "EXAMPLE").unwrap();
@@ -991,4 +993,8 @@ fn a_word_retyped_longer_moves_the_runs_after_it_on_its_row_along() {
     if !std::ptr::eq(word, next) {
         assert!(next.rect[0] >= word.rect[2] - 0.2, "{:?} overlaps {:?}: {}", word.rect, next.rect, content(&doc));
     }
+    // "-de" touched "852" (grouped apart from the row) and moves along with it.
+    let tail = after.iter().find(|l| l.text.ends_with("-de")).unwrap_or_else(|| panic!("{text}"));
+    let before_tail = lines.iter().find(|l| l.text == "-de").unwrap();
+    assert!(tail.rect[0] > before_tail.rect[0] + 5.0, "{:?} -> {:?}: {}", before_tail.rect, tail.rect, content(&doc));
 }
