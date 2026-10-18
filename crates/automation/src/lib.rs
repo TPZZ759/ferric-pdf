@@ -404,6 +404,8 @@ impl Automation {
                             // `rect` is the bounding box of the (possibly turned) text.
                             "angle": displayed_angle(l.angle, info.rotation),
                             "scanned": l.scanned,
+                            // Drawn invisibly, or painted over by a picture or a filled shape.
+                            "hidden": l.hidden(),
                         })
                     })
                     .collect();
@@ -512,6 +514,7 @@ impl Automation {
                 let doc = self.doc_to_copy(&a)?;
                 let info = &doc.info.pages[page];
                 let r = |x: f32| (x as f64 * 100.0).round() / 100.0;
+                let all_lines = doc.text_lines(page);
                 let blocks: Vec<Value> = doc
                     .text_blocks(page)
                     .iter()
@@ -529,6 +532,7 @@ impl Automation {
                             "size": (b.size * 100.0).round() / 100.0,
                             "angle": displayed_angle(b.angle, info.rotation),
                             "scanned": b.scanned,
+                            "hidden": !b.lines.is_empty() && b.lines.iter().all(|i| all_lines.get(*i).is_some_and(|l| l.hidden())),
                         })
                     })
                     .collect();
