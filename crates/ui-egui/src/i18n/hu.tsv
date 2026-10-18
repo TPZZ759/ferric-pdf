@@ -2411,3 +2411,6 @@ animation effects	Off	Ki
 	Replaced {n}	Lecserélve: {n}
 	Replaced {n}, could not replace {failed}	Lecserélve: {n}; nem sikerült lecserélni: {failed}
 	Could not replace {n}:	Nem sikerült lecserélni ({n}):
+	Alt-click selects artwork that covers the whole page.	Alt+kattintással kijelölheti az egész oldalt borító grafikát.
+	Shown in {font}: the document's font doesn't have these characters.	{font} betűtípussal megjelenítve: a dokumentum betűtípusában nincsenek meg ezek a karakterek.
+	Approximate preview: this text can't be set in the document's fonts.	Hozzávetőleges előnézet: ez a szöveg nem szedhető a dokumentum betűtípusaival.

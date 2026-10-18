@@ -2408,3 +2408,6 @@ animation effects	Off	Kapalı
 	Replaced {n}	Değiştirilen: {n}
 	Replaced {n}, could not replace {failed}	Değiştirilen: {n}; değiştirilemeyen: {failed}
 	Could not replace {n}:	Değiştirilemeyen ({n}):
+	Alt-click selects artwork that covers the whole page.	Alt ile tıklama, tüm sayfayı kaplayan resmi seçer.
+	Shown in {font}: the document's font doesn't have these characters.	{font} ile gösteriliyor: belgenin yazı tipinde bu karakterler yok.
+	Approximate preview: this text can't be set in the document's fonts.	Yaklaşık önizleme: bu metin belgenin yazı tipleriyle dizilemiyor.

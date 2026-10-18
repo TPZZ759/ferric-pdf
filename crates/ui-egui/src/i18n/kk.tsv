@@ -2410,3 +2410,6 @@ animation effects	Off	Өшірулі
 	Replaced {n}	Ауыстырылды: {n}
 	Replaced {n}, could not replace {failed}	Ауыстырылды: {n}; ауыстырылмады: {failed}
 	Could not replace {n}:	Ауыстырылмады ({n}):
+	Alt-click selects artwork that covers the whole page.	Бүкіл бетті жабатын графиканы таңдау үшін Alt пернесін басып тұрып шертіңіз.
+	Shown in {font}: the document's font doesn't have these characters.	{font} қарпімен көрсетілген: құжат қарпінде бұл таңбалар жоқ.
+	Approximate preview: this text can't be set in the document's fonts.	Шамамен алдын ала қарау: бұл мәтінді құжат қаріптерімен теру мүмкін емес.

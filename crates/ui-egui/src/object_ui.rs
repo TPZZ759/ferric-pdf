@@ -197,8 +197,10 @@ fn leave_single(view: &mut DocView) {
 /// Returns true while group selection owns the interaction. Ordinary clicks still reach the
 /// single-object text/resize tools. A text draft is finished or discarded through its editor.
 pub(crate) fn page_input(ui: &egui::Ui, resp: &egui::Response, xf: &PageXform, page: usize, doc: &Document, view: &mut DocView) -> bool {
+    // Group gestures pause while blocked; the single-object tools still draw their outlines
+    // (an unfocused window keeps showing what can be edited) and take the clicks that reach them.
     if view.objects.input_blocked {
-        return true;
+        return false;
     }
     if view.content.draft.is_some() || view.line_editor.as_ref().is_some_and(|e| e.has_changes()) {
         let blocked = view.objects.blocked_page == Some(page);
@@ -285,7 +287,15 @@ fn input(s: &mut ObjectSelection, ui: &egui::Ui, resp: &egui::Response, xf: &Pag
                     && area.height() > 3.0
                     && let Ok(objects) = s.inventory(doc, page)
                 {
-                    let candidates: Vec<_> = objects.into_iter().filter(|o| area.intersects(screen(xf, info, page, o))).collect();
+                    // The page's background artwork joins only when the area encloses it.
+                    let candidates: Vec<_> = objects
+                        .into_iter()
+                        .filter(|o| {
+                            let r = screen(xf, info, page, o);
+                            area.intersects(r)
+                                && !(o.target.kind == ObjectKind::Image && crate::edit_text_ui::is_background(xf, r) && !area.contains_rect(r))
+                        })
+                        .collect();
                     let mut selected = s.selected.clone();
                     for object in candidates {
                         if !selected.iter().any(|o| o.target == object.target) {
@@ -362,9 +372,15 @@ fn input(s: &mut ObjectSelection, ui: &egui::Ui, resp: &egui::Response, xf: &Pag
     }
     // A page-sized background image must not hide editable labels or added notes.
     // Within each kind, prefer the last object as the ordinary single-item tools do.
-    let hit = [ObjectKind::Added, ObjectKind::Text, ObjectKind::Image]
-        .into_iter()
-        .find_map(|kind| objects.iter().rev().find(|o| o.target.kind == kind && screen(xf, info, page, o).expand(2.0).contains(p)));
+    // The page's background artwork is picked only with Alt (see `edit_text_ui::is_background`).
+    // (Only on a page with text: a page that is only a picture is picked as before.)
+    let protect = !crate::edit_text_ui::alt_press(ui) && objects.iter().any(|o| o.target.kind == ObjectKind::Text);
+    let hit = [ObjectKind::Added, ObjectKind::Text, ObjectKind::Image].into_iter().find_map(|kind| {
+        objects.iter().rev().find(|o| {
+            let r = screen(xf, info, page, o);
+            o.target.kind == kind && r.expand(2.0).contains(p) && !(kind == ObjectKind::Image && protect && crate::edit_text_ui::is_background(xf, r))
+        })
+    });
     // A shape is picked by what it paints (its fill, or within a few pixels of its line), and
     // only when nothing else is under the pointer; a shape as large as the page is its
     // background and does not take the click.

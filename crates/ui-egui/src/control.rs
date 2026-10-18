@@ -16,8 +16,9 @@
 //!   notice and observed window dimensions in logical points.
 //! - `ui.inspect {query?, role?, focused?, limit?}`: widgets in tree order with `id` (a string), `role`, `label`,
 //!   `value`, `rect` (points), `enabled`, `toggled`, `selected`, `clickable`, `focusable`, `focused`, `depth`.
-//! - `ui.click {id}` | `{label}` | `{x, y, button?}`: click a widget (by its AccessKit action) or a
-//!   point (`button`: primary, secondary, or middle).
+//! - `ui.click {id}` | `{label}` | `{x, y, button?, count?, modifiers?}`: click a widget (by its
+//!   AccessKit action) or a point (`button`: primary, secondary, or middle; `count` 2 or 3 for a
+//!   double or triple click; `modifiers` held during it, e.g. `["alt"]`).
 //! - `ui.focus {id}` | `{label}`: focus one enabled widget through its AccessKit action.
 //! - `ui.resize {width, height}`: request a native window size (320–8192 logical points per dimension).
 //!   The window manager may constrain it; `ui.state.window` reports the observed result.
@@ -27,6 +28,9 @@
 //! - `ui.drag {from: [x, y], to: [x, y], steps?, modifiers?, button?}`: press, move and release (drawing
 //!   comments, selecting text, moving comments). `ui.state` reports `pages_on_screen` to aim at.
 //! - `ui.type {text}`, `ui.key {key, modifiers?}`: keyboard input to the focused widget / app.
+//!   Modifiers given with a key or click are held for that frame, as a real keyboard's are.
+//! - `ui.state.active.text_editor`: the paragraph open in Edit text (its text, selection, and
+//!   whether the page shows the engine's rewrite of it, mapped glyph for glyph).
 //! - `ui.command {id}`: run a registry command (as the menu would). `ui.commands` lists them.
 //! - `ui.set {key, value}`: view options (`--page`, `--zoom`, …), plus persistent preferences.
 //!   `select` accepts physical page numbers and ranges such as `1,12,16-18`; blank clears the
@@ -109,6 +113,8 @@ struct Shared {
     inject: VecDeque<Vec<egui::Event>>,
     /// Real egui passes so far (counted in `output_hook`, which `logic`-only calls never reach).
     passes: u64,
+    /// Modifiers of an injected key or click are held (see `input_hook`).
+    modifiers_held: bool,
 }
 
 /// The egui plugin half of the control channel.
@@ -124,7 +130,28 @@ impl egui::Plugin for ControlPlugin {
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         let Ok(mut s) = self.shared.lock() else { return };
         if let Some(batch) = s.inject.pop_front() {
+            // Modifiers held with an injected key or click are held for that frame, as a real
+            // keyboard's are (shortcuts read `InputState::modifiers`, not the event's copy).
+            let held = batch.iter().find_map(|e| match e {
+                egui::Event::Key { modifiers, .. } | egui::Event::PointerButton { modifiers, .. } if !modifiers.is_none() => Some(*modifiers),
+                _ => None,
+            });
+            match held {
+                Some(m) => {
+                    input.events.push(egui::Event::ModifiersChanged(m));
+                    s.modifiers_held = true;
+                }
+                None if s.modifiers_held => {
+                    input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+                    s.modifiers_held = false;
+                }
+                None => {}
+            }
             input.events.extend(batch);
+            // Release them on the next frame, after the shortcut has seen them.
+            if s.inject.is_empty() && s.modifiers_held {
+                s.inject.push_back(Vec::new());
+            }
         }
         if !s.inject.is_empty() {
             ctx.request_repaint();
@@ -418,9 +445,20 @@ impl Control {
         if let (Some(x), Some(y)) = (p.get("x").and_then(Value::as_f64), p.get("y").and_then(Value::as_f64)) {
             let pos = egui::pos2(x as f32, y as f32);
             let which = pointer_button(p, "ui.click")?;
-            let button = |pressed| egui::Event::PointerButton { pos, button: which, pressed, modifiers: egui::Modifiers::NONE };
-            let frames = self.inject(vec![vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]]);
-            return Ok(Handled::AfterFrames(frames, json!({ "clicked": [x, y] })));
+            let modifiers = modifiers(p.get("modifiers"))?;
+            // count 2 or 3: a double or triple click (the presses land within one frame each).
+            let count = match p.get("count") {
+                None => 1,
+                Some(c) => c.as_u64().filter(|c| (1..=3).contains(c)).ok_or("ui.click: count must be 1, 2 or 3")?,
+            };
+            let button = |pressed| egui::Event::PointerButton { pos, button: which, pressed, modifiers };
+            let mut events = vec![vec![egui::Event::PointerMoved(pos)]];
+            for _ in 0..count {
+                events.push(vec![button(true)]);
+                events.push(vec![button(false)]);
+            }
+            let frames = self.inject(events);
+            return Ok(Handled::AfterFrames(frames, json!({ "clicked": [x, y], "count": count })));
         }
         let s = self.shared.lock().map_err(|_| "control state poisoned")?;
         let id = match (p.get("id"), p.get("label").and_then(Value::as_str)) {
@@ -664,6 +702,21 @@ impl Host for crate::PdfCraftApp {
                 "pages_on_screen": v.visible_page_rects().iter().map(|(p, r)| json!({ "page": p + 1, "rect": [r.min.x, r.min.y, r.max.x, r.max.y] })).collect::<Vec<_>>(),
                 "selected_comment": v.comments.selected.map(|(p, i)| json!({ "page": p + 1, "index": i + 1 })),
                 "comment_composer_open": v.comments.composer.is_some(),
+                // Edit text & images: the open paragraph, its selection and what its preview shows.
+                "text_editor": v.line_editor.as_ref().map(|ed| {
+                    let draft = v.editor_draft().unwrap_or_default();
+                    json!({
+                        "page": ed.page + 1,
+                        "paragraph": ed.block + 1,
+                        "text": ed.text,
+                        "selection": ed.selection.as_ref().and_then(|r| ed.text.get(r.clone())),
+                        "engine_preview": draft.drafting,
+                        "preview_current": draft.current,
+                        "glyphs_mapped": draft.mapped,
+                        "substitute_fonts": draft.substitutes,
+                        "preview_error": draft.failed,
+                    })
+                }),
             })),
             // The Combine files tab: how its files show, and each grid thumbnail's state.
             "combine": {

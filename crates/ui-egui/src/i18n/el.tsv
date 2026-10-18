@@ -2428,3 +2428,6 @@ animation effects	Off	Ανενεργά
 	Replaced {n}	Αντικαταστάθηκαν: {n}
 	Replaced {n}, could not replace {failed}	Αντικαταστάθηκαν: {n}· δεν ήταν δυνατή η αντικατάσταση: {failed}
 	Could not replace {n}:	Δεν ήταν δυνατή η αντικατάσταση ({n}):
+	Alt-click selects artwork that covers the whole page.	Κάντε κλικ με Alt για να επιλέξετε γραφικά που καλύπτουν ολόκληρη τη σελίδα.
+	Shown in {font}: the document's font doesn't have these characters.	Εμφανίζεται με {font}: η γραμματοσειρά του εγγράφου δεν έχει αυτούς τους χαρακτήρες.
+	Approximate preview: this text can't be set in the document's fonts.	Κατά προσέγγιση προεπισκόπηση: αυτό το κείμενο δεν μπορεί να στοιχειοθετηθεί με τις γραμματοσειρές του εγγράφου.

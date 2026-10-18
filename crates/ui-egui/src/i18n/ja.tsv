@@ -2412,3 +2412,6 @@ animation effects	Off	オフ
 	Replaced {n}	{n} 件を置換しました
 	Replaced {n}, could not replace {failed}	{n} 件を置換しました（{failed} 件は置換できませんでした）
 	Could not replace {n}:	置換できなかったもの（{n} 件）:
+	Alt-click selects artwork that covers the whole page.	Alt キーを押しながらクリックすると、ページ全体を覆う図形を選択します。
+	Shown in {font}: the document's font doesn't have these characters.	{font} で表示しています。文書のフォントにはこれらの文字がありません。
+	Approximate preview: this text can't be set in the document's fonts.	おおよそのプレビューです。このテキストは文書のフォントでは組めません。

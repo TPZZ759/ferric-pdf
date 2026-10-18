@@ -2434,3 +2434,6 @@ animation effects	Off	Вимкнено
 	Replaced {n}	Замінено: {n}
 	Replaced {n}, could not replace {failed}	Замінено: {n}; не вдалося замінити: {failed}
 	Could not replace {n}:	Не вдалося замінити ({n}):
+	Alt-click selects artwork that covers the whole page.	Клацання з Alt виділяє графіку, що вкриває всю сторінку.
+	Shown in {font}: the document's font doesn't have these characters.	Показано шрифтом {font}: у шрифті документа немає цих символів.
+	Approximate preview: this text can't be set in the document's fonts.	Приблизний перегляд: цей текст не можна набрати шрифтами документа.

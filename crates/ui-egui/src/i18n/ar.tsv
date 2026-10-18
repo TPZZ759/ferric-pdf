@@ -2433,3 +2433,6 @@ animation effects	Off	معطّلة
 	Replaced {n}	تم استبدال {n}
 	Replaced {n}, could not replace {failed}	تم استبدال {n}، وتعذّر استبدال {failed}
 	Could not replace {n}:	تعذّر استبدال {n}:
+	Alt-click selects artwork that covers the whole page.	انقر مع الضغط على Alt لتحديد الرسوم التي تغطي الصفحة بأكملها.
+	Shown in {font}: the document's font doesn't have these characters.	معروض بخط {font}: خط المستند لا يحتوي على هذه الأحرف.
+	Approximate preview: this text can't be set in the document's fonts.	معاينة تقريبية: لا يمكن كتابة هذا النص بخطوط المستند.

@@ -187,6 +187,7 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
                 ui.label(tl!("Drag the selection to move it. Esc clears the selection."));
             } else {
                 ui.label(tl!("Shift-click to select several objects. Drag empty space to select an area."));
+                ui.label(egui::RichText::new(tl!("Alt-click selects artwork that covers the whole page.")).small().color(t.text_faint));
             }
             ui.add_space(6.0);
             crate::object_panel::section(app, ui, t);
@@ -391,7 +392,9 @@ fn format_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 ui.label(tl!("Finding document fonts…"));
             }
         });
-        if let Some(look) = crate::content_ui::format_panel(ui, t, &ed.look) {
+        // The paragraph's own font and size, not a default: nothing is applied until changed.
+        let face = ed.source_face();
+        if let Some(look) = crate::content_ui::format_panel_with(ui, t, &ed.look, face.as_deref()) {
             ed.look = look;
             changed = true;
         }

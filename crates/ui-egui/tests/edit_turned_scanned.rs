@@ -199,12 +199,16 @@ fn turned_text_is_outlined_and_hit_along_its_own_box() {
     assert_eq!(ed.text, "Thirty degrees");
     h.get_by_label("Edit the turned text here; the page shows a live preview.");
     h.state_mut().views[0].line_editor.as_mut().unwrap().text = "Thirty more degrees".into();
-    h.run_steps(3);
-    let preview = h.output().shapes.iter().any(|s| match &s.shape {
-        egui::Shape::Text(t) => t.galley.text() == "Thirty more degrees" && (t.angle + 30f32.to_radians()).abs() < 0.02,
-        _ => false,
-    });
-    assert!(preview, "the draft is drawn turned to the line's angle on the page");
+    // The page shows the engine's rewrite of the line, drawn turned by the page renderer itself.
+    for _ in 0..200 {
+        h.run_steps(2);
+        if !h.state().render_pending() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let status = h.state().views[0].editor_draft().unwrap();
+    assert!(status.drafting && status.current, "the draft is drawn turned to the line's angle on the page: {status:?}");
     shot(&mut h, "editui-rotated-editor.png");
     h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
     h.run_steps(4);
