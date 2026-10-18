@@ -783,3 +783,22 @@ fn a_word_hyphenated_across_justified_rows_is_retyped_in_place_and_its_rows_keep
     assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, new);
     assert!(content(&doc).contains("[(path.)] TJ"), "{}", content(&doc));
 }
+
+#[test]
+fn two_words_of_one_line_swapped_between_placed_operators_keep_the_line_s_length() {
+    // "text52" and "st" are placed one after another (Td) on one line; swapped, the second
+    // operator moves along with the first's new width, so the line ends where it did instead of
+    // running "text52" from where "st" was into the gap before the next column.
+    let mut doc = helvetica_page("BT /F1 10 Tf 100 700 Td (text52) Tj 29.52 0 Td (st) Tj 77.544 0 Td (text53) Tj ET");
+    let blocks = text_blocks(&doc, 0).unwrap();
+    let at = blocks.iter().position(|b| b.text == "text52 st").unwrap();
+    let before = text_lines(&doc, 0).unwrap();
+    let old_end = before.iter().find(|l| l.text.starts_with("text52")).unwrap().rect[2];
+    replace_block(&mut doc, 0, at, "st text52").unwrap();
+    let doc = reopen(&doc);
+    let after = text_lines(&doc, 0).unwrap();
+    let line = after.iter().find(|l| l.text.starts_with("st")).unwrap_or_else(|| panic!("{after:?}"));
+    assert_eq!(line.text.split_whitespace().collect::<Vec<_>>(), ["st", "text52"]);
+    assert!(line.rect[2] <= old_end + 0.05, "{} -> {}: {}", old_end, line.rect[2], content(&doc));
+    assert!(content(&doc).contains("77.544 0 Td (text53) Tj"), "{}", content(&doc));
+}

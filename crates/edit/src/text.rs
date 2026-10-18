@@ -2845,6 +2845,16 @@ fn in_place_changes(lines: &[TextLine], b: &TextBlock, new: &str, crop: [f64; 4]
     Some(out)
 }
 
+/// Whether `new` has the words of `old` in another order (and no other change).
+fn reordered(old: &str, new: &str) -> bool {
+    fn sorted(s: &str) -> Vec<&str> {
+        let mut w: Vec<&str> = s.split_whitespace().collect();
+        w.sort_unstable();
+        w
+    }
+    old.split_whitespace().ne(new.split_whitespace()) && sorted(old) == sorted(new)
+}
+
 /// Combining marks (accents, Arabic and Hebrew points, Indic signs, Thai and Lao vowels and tones)
 /// that belong with the letter before them.
 fn rides_on(c: char) -> bool {
@@ -3406,10 +3416,18 @@ fn edit_block(
                 _ => Ok(edit),
             }
         };
-        if let Some((index, line_text, limit)) = one_line_change(&lines, &b, &new, crop)
-            && let Some(edit) = patched_line(doc, page, &lines, index, &line_text, Some(limit))?
-        {
-            return settle(doc, edit);
+        if let Some((index, line_text, limit)) = one_line_change(&lines, &b, &new, crop) {
+            // Words of a line put in another order: the operators placed after a changed one move
+            // along with it, so the line keeps its gaps and its length (two words swapped between
+            // operators placed one after another).
+            if reordered(&b.text, &new)
+                && let Some(edit) = swapped_runs(doc, page, &lines, &b, &[(index, line_text.clone(), limit)], crop)?
+            {
+                return settle(doc, edit);
+            }
+            if let Some(edit) = patched_line(doc, page, &lines, index, &line_text, Some(limit))? {
+                return settle(doc, edit);
+            }
         }
         // Words replaced in place in several runs (two words of different runs swapped): each run
         // is patched with its own words, keeping its style; when one can't be, nothing changes.
