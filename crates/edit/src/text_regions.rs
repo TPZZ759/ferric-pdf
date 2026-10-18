@@ -209,11 +209,23 @@ fn same_main_style(a: &[usize], b: &[usize], lines: &[TextLine]) -> bool {
 
 /// Whether a row starts a list item: a bullet, or a number or letter followed by `.` or `)`.
 fn starts_item(row: &[usize], lines: &[TextLine]) -> bool {
+    let bullet =
+        |c: char| matches!(c, '•' | '◦' | '▪' | '▫' | '■' | '□' | '●' | '○' | '►' | '▸' | '‣' | '⁃' | '∙' | '✓' | '✔' | '\u{F0B7}' | '\u{F0A7}');
     let Some(text) = row.first().and_then(|i| lines.get(*i)).map(|l| l.text.trim_start()) else { return false };
     let Some(c) = text.chars().next() else { return false };
-    if matches!(c, '•' | '◦' | '▪' | '▫' | '■' | '□' | '●' | '○' | '►' | '▸' | '‣' | '⁃' | '∙' | '✓' | '✔' | '\u{F0B7}' | '\u{F0A7}')
-    {
+    if bullet(c) {
         return true;
+    }
+    // A bullet drawn last on its row, on its own (a right-to-left list's marker is drawn at the
+    // row's right end).
+    if let Some(last) = row.last().and_then(|i| lines.get(*i)) {
+        let tail = last.text.trim_end();
+        let token = tail.rsplit(char::is_whitespace).next().unwrap_or_default();
+        let mut marker = token.chars();
+        let lone = marker.next().is_some_and(bullet) && marker.next().is_none();
+        if lone && (row.len() > 1 || tail.len() > token.len()) {
+            return true;
+        }
     }
     // "[12] Huber, P. J. (1964)." starts a reference whose next rows hang under its text.
     if let Some(inner) = text.strip_prefix('[')

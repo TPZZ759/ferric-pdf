@@ -802,3 +802,20 @@ fn two_words_of_one_line_swapped_between_placed_operators_keep_the_line_s_length
     assert!(line.rect[2] <= old_end + 0.05, "{} -> {}: {}", old_end, line.rect[2], content(&doc));
     assert!(content(&doc).contains("77.544 0 Td (text53) Tj"), "{}", content(&doc));
 }
+
+#[test]
+fn a_list_item_whose_bullet_was_moved_to_its_end_stays_an_item_of_its_own() {
+    // Each item's bullet and text are separate runs. With the bullet of the second item retyped
+    // to its end, the row no longer starts with it but still ends with it alone: it stays its own
+    // paragraph instead of joining the item above.
+    let mut doc = helvetica_page(concat!(
+        r"BT /F1 10 Tf 100 700 Td (\225) Tj ET BT /F1 10 Tf 110 700 Td (111) Tj ET ",
+        r"BT /F1 10 Tf 100 686 Td (\225) Tj ET BT /F1 10 Tf 110 686 Td (222) Tj ET ",
+        r"BT /F1 10 Tf 100 672 Td (\225) Tj ET BT /F1 10 Tf 110 672 Td (333) Tj ET",
+    ));
+    let texts = |doc: &Document| text_blocks(doc, 0).unwrap().iter().map(|b| b.text.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&doc), ["\u{2022} 111", "\u{2022} 222", "\u{2022} 333"]);
+    replace_block(&mut doc, 0, 1, "222 \u{2022}").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(texts(&doc), ["\u{2022} 111", "222 \u{2022}", "\u{2022} 333"], "{}", content(&doc));
+}
