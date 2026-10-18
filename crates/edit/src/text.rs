@@ -2095,6 +2095,9 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
     if let Some(edit) = patched_line(doc, page, &lines, line, &text, None)? {
         return Ok(edit);
     }
+    if has_emoji(&text) {
+        return Err(emoji_refused());
+    }
     // A vertical line is rewritten as the paragraph it is, a character at a time down its column.
     if target.vertical
         && let Some(block) = group_blocks(&lines).iter().position(|b| b.lines.contains(&line))
@@ -2338,6 +2341,10 @@ fn patched_runs(
             }
             if let Some(moved) = page_words.word(s, word, None) {
                 return Some(moved);
+            }
+            // Colour emoji the page doesn't draw aren't set in an outline fallback (see `has_emoji`).
+            if has_emoji(word) {
+                return None;
             }
             // A vertical run takes the look-alike's glyphs in a font written vertically too.
             if s.vertical {
@@ -2805,7 +2812,10 @@ fn in_place_changes(lines: &[TextLine], b: &TextBlock, new: &str, crop: [f64; 4]
             let count = parts.len();
             for (k, (li, from, to)) in parts.into_iter().enumerate() {
                 let mut until = if k + 1 == count { new_chars.len() } else { (taken + (to - from)).min(new_chars.len()) };
-                while new_chars.get(until).is_some_and(|c| rides_on(*c)) {
+                while new_chars
+                    .get(until)
+                    .is_some_and(|c| rides_on(*c) || until.checked_sub(1).and_then(|p| new_chars.get(p)).is_some_and(|p| joins_emoji(*p, *c)))
+                {
                     until += 1;
                 }
                 let piece: String = new_chars.get(taken..until.max(taken)).unwrap_or_default().iter().collect();
@@ -2854,6 +2864,29 @@ fn reordered(old: &str, new: &str) -> bool {
         w
     }
     old.split_whitespace().ne(new.split_whitespace()) && sorted(old) == sorted(new)
+}
+
+/// Whether `c` continues the emoji `prev` belongs to (one grapheme cluster: a zero-width joiner
+/// and what it joins, a variation selector, a skin tone, a keycap, a flag's second letter or a tag).
+pub(crate) fn joins_emoji(prev: char, c: char) -> bool {
+    let regional = |x: char| matches!(u32::from(x), 0x1F1E6..=0x1F1FF);
+    matches!(u32::from(c), 0x200D | 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
+        || u32::from(prev) == 0x200D
+        || regional(prev) && regional(c)
+}
+
+/// Whether `text` holds colour emoji (pictographs, or the joiners, selectors and flags that make
+/// their sequences). They are drawn by the page's own emoji fonts (often Type 3 pictures) and can't
+/// be set again in an outline fallback without losing their colour and their sequences.
+pub(crate) fn has_emoji(text: &str) -> bool {
+    text.chars().any(|c| matches!(u32::from(c), 0x1F000..=0x1FAFF | 0x200D | 0xFE0F | 0xE0020..=0xE007F))
+}
+
+/// The error for an edit that would set colour emoji again (see [`has_emoji`]).
+fn emoji_refused() -> EditError {
+    EditError::Invalid(
+        "colour emoji can't be set again in an outline font without losing their colour and sequences; change the words around them, or retype them line by line".into(),
+    )
 }
 
 /// Combining marks (accents, Arabic and Hebrew points, Indic signs, Thai and Lao vowels and tones)
@@ -3429,6 +3462,15 @@ fn edit_block(
             if let Some(edit) = patched_line(doc, page, &lines, index, &line_text, Some(limit))? {
                 return settle(doc, edit);
             }
+            // A run that grew past its end with other runs after it on its row (a word typed
+            // before a run of emoji in their own font): the runs after it move along, each drawn
+            // as it was.
+            if !reordered(&b.text, &new)
+                && b.rows.iter().any(|row| row.len() > 1 && row.contains(&index))
+                && let Some(edit) = swapped_runs(doc, page, &lines, &b, &[(index, line_text.clone(), limit)], crop)?
+            {
+                return settle(doc, edit);
+            }
         }
         // Words replaced in place in several runs (two words of different runs swapped): each run
         // is patched with its own words, keeping its style; when one can't be, nothing changes.
@@ -3447,6 +3489,11 @@ fn edit_block(
                 return settle(doc, edit);
             }
         }
+    }
+    // Laid out again, every character is set anew: colour emoji would lose their colour and
+    // sequences (see `has_emoji`).
+    if has_emoji(text.unwrap_or(&b.text)) {
+        return Err(emoji_refused());
     }
     let members: Vec<&TextLine> = b.lines.iter().map(|i| &lines[*i]).collect();
     let first = members.first().copied().ok_or_else(|| EditError::Invalid("the paragraph has no source runs".into()))?;

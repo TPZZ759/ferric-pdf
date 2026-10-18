@@ -884,3 +884,48 @@ fn a_reversed_arabic_word_takes_the_forms_the_page_draws_in_its_own_font() {
         .collect();
     assert!(shown.contains(&vec![0, 5, 0, 3]), "{shown:?}: {}", content(&doc));
 }
+
+/// A page with Helvetica (`/F1`) and a Type 3 picture font (`/F2`) whose one glyph reads as a
+/// colour emoji with a skin tone (two code points), as browsers draw colour emoji.
+fn emoji_page(content: &str) -> Document {
+    let to_unicode = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <01> <D83DDC4DD83CDFFB> endbfchar endcmap end end";
+    let proc = "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f";
+    page_with(
+        content,
+        "<< /Font << /F1 5 0 R /F2 6 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 8 0 R >> \
+             /Encoding << /Type /Encoding /Differences [1 /a] >> /FirstChar 1 /LastChar 1 /Widths [1000] /Resources << >> /ToUnicode 7 0 R >>"
+                .into(),
+            format!("<< /Length {} >>\nstream\n{to_unicode}\nendstream", to_unicode.len()),
+            format!("<< /Length {} >>\nstream\n{proc}\nendstream", proc.len()),
+        ],
+    )
+}
+
+#[test]
+fn a_word_typed_before_emoji_moves_them_along_and_leaves_them_as_drawn() {
+    // "skin" retyped "Ångström" grows its run past the emoji drawn after it in a Type 3 picture
+    // font. The emoji keep their own operator and font (moved along the row); the paragraph is
+    // not laid out again, which would set them in an outline font.
+    let mut doc = emoji_page("BT /F1 12 Tf 50 700 Td (and skin tones ) Tj ET BT /F2 12 Tf 131.1 700 Td <01> Tj ET");
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    let new = blocks[0].text.replace("skin", "\u{C5}ngstr\u{F6}m");
+    replace_block(&mut doc, 0, 0, &new).unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, new, "{}", content(&doc));
+    let c = content(&doc);
+    assert!(c.contains("/F2 12 Tf") && c.contains("<01> Tj"), "{c}");
+}
+
+#[test]
+fn colour_emoji_typed_where_no_font_of_the_page_draws_them_are_refused() {
+    let mut doc = helvetica_page("BT /F1 12 Tf 50 700 Td (hello world) Tj ET");
+    let r = replace_line(&mut doc, 0, 0, "hello \u{1F44D}\u{1F3FB}");
+    assert!(matches!(&r, Err(EditError::Invalid(m)) if m.contains("emoji")), "{r:?}");
+    let r = replace_block(&mut doc, 0, 0, "hello \u{1F468}\u{200D}\u{1F469}");
+    assert!(matches!(&r, Err(EditError::Invalid(m)) if m.contains("emoji")), "{r:?}");
+    assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "hello world");
+}
