@@ -929,3 +929,18 @@ fn colour_emoji_typed_where_no_font_of_the_page_draws_them_are_refused() {
     assert!(matches!(&r, Err(EditError::Invalid(m)) if m.contains("emoji")), "{r:?}");
     assert_eq!(text_lines(&doc, 0).unwrap()[0].text, "hello world");
 }
+
+#[test]
+fn a_text_object_an_edit_leaves_showing_nothing_goes_but_its_text_state_stays() {
+    let data = b"BT /F1 12 Tf 0 0 1 rg 50 700 Td (gone) Tj ET BT (kept) Tj ET BT ET".to_vec();
+    let pieces = Pieces::join(&[data.as_slice()]);
+    let ops = pieces.parse().ops;
+    let gone = ops.iter().position(|o| o.is("Tj")).unwrap();
+    let out = splice(&pieces, &ops, |i| (Vec::new(), i != gone));
+    let text = String::from_utf8(out.concat()).unwrap();
+    let ops = pdfcraft_content::parse(text.as_bytes()).ops;
+    let names: Vec<String> = ops.iter().map(|o| String::from_utf8_lossy(&o.op).into_owned()).collect();
+    // The emptied object's font and colour stay (outside a text object); its move goes. The object
+    // that still shows text and the one that was empty before stay as they were.
+    assert_eq!(names, ["Tf", "rg", "BT", "Tj", "ET", "BT", "ET"], "{text}");
+}

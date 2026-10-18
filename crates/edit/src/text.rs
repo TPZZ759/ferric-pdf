@@ -476,9 +476,11 @@ pub(crate) fn content_streams(doc: &Document, page: &Dict) -> Vec<(Object, Vec<u
 /// each piece's new bytes.
 pub(crate) fn splice(pieces: &Pieces, ops: &[Op], mut edit: impl FnMut(usize) -> (Vec<Op>, bool)) -> Vec<Vec<u8>> {
     let data = pieces.data();
+    let mut results: Vec<(Vec<Op>, bool)> = (0..ops.len()).map(&mut edit).collect();
+    drop_emptied_text_objects(ops, &mut results);
     let mut edits = Vec::new();
     for (i, op) in ops.iter().enumerate() {
-        let (insert, keep) = edit(i);
+        let (insert, keep) = results.get_mut(i).map_or((Vec::new(), true), std::mem::take);
         if insert.is_empty() && keep {
             continue;
         }
@@ -493,6 +495,48 @@ pub(crate) fn splice(pieces: &Pieces, ops: &[Op], mut edit: impl FnMut(usize) ->
         edits.push((op.span.start..end, bytes));
     }
     pieces.splice(edits)
+}
+
+/// Text objects an edit left showing nothing (every show operator in them removed): their `BT` and
+/// `ET` go, and so do the operators placing text in them (which mean nothing outside one); the text
+/// state and colour they set stay, outside a text object, for what is drawn after. Text objects that
+/// showed nothing before the edit stay as they were.
+fn drop_emptied_text_objects(ops: &[Op], results: &mut [(Vec<Op>, bool)]) {
+    let shows = |op: &Op| matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"");
+    let places = |op: &Op| matches!(op.op.as_slice(), b"Td" | b"TD" | b"Tm" | b"T*");
+    let mut open: Option<usize> = None;
+    for (i, op) in ops.iter().enumerate() {
+        if op.is("BT") {
+            open = Some(i);
+            continue;
+        }
+        if !op.is("ET") {
+            continue;
+        }
+        let Some(bt) = open.take() else { continue };
+        let inside = || (bt + 1..i).filter_map(|j| ops.get(j).zip(results.get(j)));
+        let showed = inside().any(|(o, _)| shows(o));
+        let still = inside().any(|(o, (insert, keep))| *keep && shows(o) || insert.iter().any(shows))
+            || results.get(i).is_some_and(|(insert, _)| insert.iter().any(shows));
+        if !showed || still {
+            continue;
+        }
+        for j in [bt, i] {
+            if let Some(r) = results.get_mut(j) {
+                r.1 = false;
+            }
+        }
+        for j in bt + 1..i {
+            let (Some(o), Some(r)) = (ops.get(j), results.get_mut(j)) else { continue };
+            r.0.retain(|x| !places(x));
+            if places(o) {
+                r.1 = false;
+            }
+        }
+        if let Some(r) = results.get_mut(i) {
+            r.0.retain(|x| !places(x));
+        }
+    }
 }
 
 /// The page's `/Contents` after a [`splice`]: pieces whose bytes changed become new streams
