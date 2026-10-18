@@ -801,6 +801,37 @@ fn restricted_documents_refuse_changes_unless_opened_by_the_owner() {
     s.apply(oid, Edit::DeletePages { pages: vec![0] }).unwrap();
 }
 
+/// A document whose security settings forbid changes (Table 22, bit 4 clear) opens without a
+/// password but says it can't be edited, why, and what is still allowed, before any edit is
+/// refused (bank statements: printing and copying only).
+#[test]
+fn restricted_documents_say_why_they_can_t_be_edited() {
+    let print_copy = 0b1000_0001_0100; // bits 3, 5 and 12
+    let bytes = protected("", "owner", print_copy);
+    let mut s = Session::new();
+    let id = s.open("r.pdf", None, bytes.clone(), None).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.editable() && !d.allows_modification() && d.read_only_reason.is_none());
+    let why = d.modification_refusal().unwrap();
+    assert!(why.contains("don't allow changes to its content") && why.contains("owner password"), "{why}");
+    assert!(why.contains("They still allow printing, copying text and images."), "{why}");
+    assert!(!why.contains("form fields") && !why.contains("comments") && !why.contains("page changes"), "{why}");
+    assert_eq!(s.apply(id, Edit::EditTextLine { page: 0, line: 0, text: "x".into() }), Err(EditError::NotPermitted("changes to the document")));
+    // Comments and form filling (bits 6 and 9) are listed when allowed; low-resolution printing too.
+    let bytes = protected("", "owner", 0b1_0010_0100); // bits 3, 6 and 9
+    let id = s.open("c.pdf", None, bytes, None).unwrap();
+    let why = s.get(id).unwrap().modification_refusal().unwrap();
+    assert!(why.contains("filling in form fields, adding and changing comments, printing (low resolution)."), "{why}");
+    // Nothing at all.
+    let id = s.open("n.pdf", None, protected("", "owner", 0), None).unwrap();
+    assert!(s.get(id).unwrap().modification_refusal().unwrap().ends_with("They allow only viewing it."));
+    // The owner password lifts it; an unrestricted document has nothing to say.
+    let oid = s.open("r.pdf", None, protected("", "owner", print_copy), Some("owner")).unwrap();
+    assert_eq!(s.get(oid).unwrap().modification_refusal(), None);
+    let id = s.open("u.pdf", None, protected("pw", "owner", -1), Some("pw")).unwrap();
+    assert_eq!(s.get(id).unwrap().modification_refusal(), None);
+}
+
 /// Table 22, bit 5: "Copy or otherwise extract text and graphics" (#568). Snapshots, exports and
 /// Save Image As are refused, other permissions are untouched, and the owner password lifts it.
 #[test]
@@ -3705,6 +3736,105 @@ fn annotations_without_appearances_draw_the_same_after_save_as_and_undo() {
         let reopened = pdfcraft_cos::Document::open(saved).unwrap();
         assert!(pdfcraft_annot::with_missing_appearances(&reopened).is_some(), "{name}: saved without /AP");
     }
+}
+
+/// A one-page 200 × 200 document with a line of text and markup annotations without `/AP`, as
+/// in `issue13447.pdf`: a Line inside its `/Rect`, and a Line, an Ink and a Highlight whose
+/// `/Rect` misses what they draw (transposed, or somewhere else on the page).
+fn markup_without_appearances_document() -> Arc<Vec<u8>> {
+    let content = "BT /F1 12 Tf 20 100 Td (Hello world) Tj ET";
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R] /Resources << /Font << /F1 9 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Annot /F 132 /Subtype /Line /Rect [15 15 65 65] /L [20 20 60 60] /C [0 0.2 1] /BS << /W 4 /S /S >> /LE [/None /None] >>".into(),
+        "<< /Type /Annot /F 132 /Subtype /Line /Rect [30 120 40 180] /L [120 30 180 40] /C [0 0.2 1] /BS << /W 4 /S /S >> /LE [/None /ClosedArrow] >>".into(),
+        "<< /Type /Annot /F 132 /Subtype /Ink /Rect [10 110 30 130] /InkList [[110 150 130 170 150 150 170 170]] /C [0 0.2 1] /BS << /W 3 >> >>".into(),
+        "<< /Type /Annot /F 132 /Subtype /Highlight /Rect [150 0 160 10] /QuadPoints [20 111 100 111 20 97 100 97] /C [1 1 0] >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        bytes.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    Arc::new(bytes)
+}
+
+/// Pixels of a page drawn at 72 dpi inside `[x0, y0, x1, y1]` (user space) that `keep` accepts.
+fn pixels_in(page: &pdfcraft_render::RenderedPage, [x0, y0, x1, y1]: [u32; 4], keep: impl Fn(&[u8; 4]) -> bool) -> usize {
+    let px = page.rgba.as_chunks::<4>().0;
+    (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, page.height - 1 - y))).filter(|&(x, row)| keep(&px[(row * page.width + x) as usize])).count()
+}
+
+/// Markup annotations without `/AP` (`issue13447.pdf`): every path draws them alike. The
+/// session draws them, also where their `/Rect` misses their geometry (as pdf.js and Acrobat
+/// do), keeps drawing them the same after a paragraph edit, a Save As and an undo (the Line
+/// vanished), and a plain render of the file ([`crate::display_file`], `pdfcraft-cli render`)
+/// draws the very same pixels. The saved file still carries no appearance and its `/Rect`s.
+#[test]
+fn markup_without_appearances_draws_alike_on_every_path() {
+    let original = markup_without_appearances_document();
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("markup.pdf", None, original.clone(), None).expect("opens");
+    let before = shown(&s, id, 0);
+    let blue = |p: &[u8; 4]| p[2] > 150 && p[0] < 120;
+    let yellow = |p: &[u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 120;
+    assert!(pixels_in(&before, [25, 25, 55, 55], blue) > 40, "the Line inside its /Rect is drawn");
+    assert!(pixels_in(&before, [120, 28, 180, 42], blue) > 100, "the Line outside its /Rect is drawn");
+    assert!(pixels_in(&before, [108, 148, 172, 172], blue) > 60, "the Ink outside its /Rect is drawn");
+    assert!(pixels_in(&before, [20, 98, 100, 110], yellow) > 300, "the Highlight outside its /Rect is drawn");
+
+    // The plain-file path draws exactly what the session shows.
+    let config = RenderConfig::default();
+    let plain = pdfcraft_render::PageRenderer::new(crate::display_file(original.clone(), None), config.clone())
+        .render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+    assert!(plain.rgba == before.rgba, "a plain render draws the comments as the session does");
+    let bare = pdfcraft_render::PageRenderer::new(original.clone(), config).render(pdfcraft_render::RenderRequest {
+        page: 0,
+        scale: 1.0,
+        ..Default::default()
+    });
+    assert!(pixels_in(&bare, [120, 28, 180, 42], blue) == 0, "the file itself has no appearance for them");
+
+    // The MCP repro: a paragraph edit, Save As (a full rewrite), then undo.
+    s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: "Hello there".into(), style: pdfcraft_edit::BlockStyle::default() }).unwrap();
+    let edited = shown(&s, id, 0);
+    assert!(pixels_in(&edited, [120, 28, 180, 42], blue) > 100, "still drawn after the edit");
+    let saved = s.save_full_bytes(id).unwrap();
+    s.mark_saved(id, saved.clone(), Some("/tmp/out/markup.pdf".into())).unwrap();
+    assert!(shown(&s, id, 0).rgba == edited.rgba, "the page looks the same after saving");
+    s.undo(id).unwrap();
+    assert!(shown(&s, id, 0).rgba == before.rgba, "the page looks the same after saving and undoing");
+    s.redo(id).unwrap();
+    assert!(shown(&s, id, 0).rgba == edited.rgba, "the page looks the same after saving, undoing and redoing");
+
+    // Display only: the saved file has neither appearances nor moved rectangles.
+    let reopened = pdfcraft_cos::Document::open(saved).unwrap();
+    assert!(pdfcraft_annot::with_missing_appearances(&reopened).is_some(), "saved without /AP");
+    let page = reopened.get(pdfcraft_annot::page_refs(&reopened).unwrap()[0]);
+    let annots = reopened.resolve(page.as_dict().unwrap().get(b"Annots").unwrap());
+    let rects: Vec<Vec<f64>> = annots
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            let a = reopened.resolve(a);
+            a.as_dict().unwrap().get(b"Rect").unwrap().as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()
+        })
+        .collect();
+    assert_eq!(
+        rects,
+        vec![vec![15.0, 15.0, 65.0, 65.0], vec![30.0, 120.0, 40.0, 180.0], vec![10.0, 110.0, 30.0, 130.0], vec![150.0, 0.0, 160.0, 10.0]]
+    );
 }
 
 /// Titles a browser writes for a blank page or a pop-up name no document; real titles stay.

@@ -391,7 +391,10 @@ fn edit_in<T>(doc: &mut Document, page: usize, mut v: Virtual, edit: impl FnOnce
 /// the form that draws it. See [`text::replace_line`].
 pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) -> Result<LineEdit, EditError> {
     match locate_line(doc, page, line)? {
-        None => text::replace_line(doc, page, line, text),
+        None => {
+            crate::scan::check_shown(doc, page, &[line])?;
+            text::replace_line(doc, page, line, text)
+        }
         Some((v, local)) => edit_in(doc, page, v, |w| text::replace_line(w, page, local, text)),
     }
 }
@@ -399,7 +402,10 @@ pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) ->
 /// Replace word `word` of line `line` (an index into [`text_lines`]). See [`text::replace_word`].
 pub fn replace_word(doc: &mut Document, page: usize, line: usize, word: usize, text: &str) -> Result<LineEdit, EditError> {
     match locate_line(doc, page, line)? {
-        None => text::replace_word(doc, page, line, word, text),
+        None => {
+            crate::scan::check_shown(doc, page, &[line])?;
+            text::replace_word(doc, page, line, word, text)
+        }
         Some((v, local)) => edit_in(doc, page, v, |w| text::replace_word(w, page, local, word, text)),
     }
 }
@@ -412,7 +418,11 @@ pub fn replace_block(doc: &mut Document, page: usize, block: usize, text: &str) 
 /// Rewrite paragraph `block` (an index into [`text_blocks`]). See [`text::rewrite_block`].
 pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option<&str>, style: &BlockStyle) -> Result<LineEdit, EditError> {
     match locate_block(doc, page, block)? {
-        None => text::rewrite_block(doc, page, block, text, style),
+        None => {
+            let lines = text::text_blocks(doc, page)?.get(block).map(|b| b.lines.clone()).unwrap_or_default();
+            crate::scan::check_shown(doc, page, &lines)?;
+            text::rewrite_block(doc, page, block, text, style)
+        }
         Some((v, local)) => edit_in(doc, page, v, |w| text::rewrite_block(w, page, local, text, style)),
     }
 }

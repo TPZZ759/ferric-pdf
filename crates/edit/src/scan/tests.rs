@@ -1985,3 +1985,222 @@ fn white_letters_on_a_dark_band_are_erased_to_the_band_and_drawn_light() {
         }
     }
 }
+
+/// A one-page PDF of `content`, with the grey image `image` (`w × h`, Flate) as `/Im0`, `/GS0`
+/// at half opacity and Courier as `/F1`.
+fn page_with_image(page: (f64, f64), content: &str, (w, h): (usize, usize), image: &[u8], image_extra: &str) -> Document {
+    let data = pdfcraft_filters::encode_flate(image);
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /XObject << /Im0 5 0 R >> /Font << /F1 6 0 R >> /ExtGState << /GS0 << /ca 0.5 >> >> >> /Contents 4 0 R >>",
+            page.0, page.1
+        )
+        .into_bytes(),
+        [format!("<< /Length {} >>\nstream\n", content.len()).into_bytes(), content.as_bytes().to_vec(), b"\nendstream".to_vec()].concat(),
+        [
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode {image_extra} /Length {} >>\nstream\n",
+                data.len()
+            )
+            .into_bytes(),
+            data,
+            b"\nendstream".to_vec(),
+        ]
+        .concat(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".to_vec(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    Document::open(Arc::new(out)).unwrap()
+}
+
+/// The recognised words as Microsoft Lens writes them: ordinary (visible) Courier text, one text
+/// object per word placed with `Tm` at the word's baseline, each its own size (Courier's width
+/// fitted to the word's), for an image drawn at `scale` points per pixel with its top-left at
+/// (0, `page_h`).
+fn lens_layer(words: &[Word], scale: f64, page_h: f64, render_mode: Option<u8>) -> String {
+    let mut out = String::new();
+    for w in words {
+        let [l, _, r, b] = w.px;
+        let size = (r - l) * scale / (0.6 * w.text.chars().count() as f64);
+        let mode = render_mode.map(|m| format!("{m} Tr ")).unwrap_or_default();
+        out.push_str(&format!(
+            "BT {mode}1 0 0 1 {} {} Tm /F1 {} Tf ({}) Tj ET\n",
+            num(l * scale),
+            num(page_h - (b - 6.0) * scale),
+            num(size),
+            w.text
+        ));
+    }
+    out
+}
+
+/// The words of a Lens page: the sizes Courier fits them to are within a few percent.
+fn lens_words() -> Vec<Word> {
+    let mut words = two_lines();
+    if let Some(w) = words.last_mut() {
+        w.px = [170.0, 104.0, 247.0, 146.0];
+    }
+    words
+}
+
+/// A Microsoft Lens page: the words first, then the photo over the whole page (`photo_extra`
+/// goes in its image dictionary, `before_photo` before it is drawn).
+fn lens_scan(photo_extra: &str, before_photo: &str) -> (Document, Vec<u8>) {
+    let words = lens_words();
+    let px = draw(600, 200, &words, 0);
+    let content = format!("{}{before_photo}q 300 0 0 100 0 0 cm /Im0 Do Q\n", lens_layer(&words, 0.5, 100.0, None));
+    (page_with_image((300.0, 100.0), &content, (600, 200), &px, photo_extra), px)
+}
+
+/// The page's content after the photo is drawn.
+fn after_photo(doc: &Document) -> String {
+    let c = page_content(doc);
+    c.split_once("/Im0 Do").map(|(_, after)| after.to_string()).unwrap_or_default()
+}
+
+#[test]
+fn visible_words_a_later_photo_covers_are_the_scan_s_recognised_text() {
+    let (doc, _) = lens_scan("", "");
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    let texts: Vec<(&str, bool, bool)> = lines.iter().map(|l| (l.text.as_str(), l.scanned, l.hidden())).collect();
+    assert_eq!(texts, [("Hello world", true, true), ("Second line", true, true)]);
+    assert_eq!(painted_over(&doc, 0).unwrap(), [Some(Cover::Image), Some(Cover::Image)]);
+    assert!(crate::text_blocks(&doc, 0).unwrap().iter().all(|b| b.scanned));
+    // A photo that is half transparent, or has a soft mask, shows the words: ordinary text.
+    for (extra, before) in [("", "/GS0 gs "), ("/SMask 5 0 R", "")] {
+        let (doc, _) = lens_scan(extra, before);
+        let lines = crate::text_lines(&doc, 0).unwrap();
+        assert!(lines.iter().all(|l| !l.scanned && !l.hidden()), "{extra} {before}: {lines:?}");
+    }
+    // The same words drawn after the photo are visible text over it.
+    let words = lens_words();
+    let px = draw(600, 200, &words, 0);
+    let content = format!("q 300 0 0 100 0 0 cm /Im0 Do Q\n{}", lens_layer(&words, 0.5, 100.0, None));
+    let doc = page_with_image((300.0, 100.0), &content, (600, 200), &px, "");
+    assert!(crate::text_lines(&doc, 0).unwrap().iter().all(|l| !l.scanned && !l.hidden()));
+    // Adobe Scan and iOS write the words invisibly (rendering mode 3, or 7) over the photo.
+    for mode in [3, 7] {
+        let content = format!("q 300 0 0 100 0 0 cm /Im0 Do Q\n{}", lens_layer(&words, 0.5, 100.0, Some(mode)));
+        let doc = page_with_image((300.0, 100.0), &content, (600, 200), &px, "");
+        let lines = crate::text_lines(&doc, 0).unwrap();
+        assert!(lines.len() == 2 && lines.iter().all(|l| l.scanned && l.hidden()), "mode {mode}: {lines:?}");
+    }
+}
+
+#[test]
+fn editing_a_word_under_a_lens_photo_repaints_the_photo() {
+    for face in [None, arimo()] {
+        let with_face = face.is_some();
+        pdfcraft_fonts::faces::override_on_this_thread(face);
+        let (mut doc, before) = lens_scan("", "");
+        crate::replace_word(&mut doc, 0, 0, 1, "earth").unwrap();
+        let doc = reopen(&doc);
+        // "world" (pixels 160–260 of the first line) is erased from the photo; nothing else moved.
+        let (after, _) = image_pixels(&doc);
+        let (inside, outside) = diff(&before, &after.data, 600, [148, 20, 275, 82]);
+        assert!(inside > 100, "the photo changed at the word ({with_face})");
+        assert_eq!(outside, 0, "the photo changed elsewhere ({with_face})");
+        let lines = crate::text_lines(&doc, 0).unwrap();
+        let all: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" / ");
+        assert!(all.contains("earth") && !all.contains("world"), "{all}");
+        // No Courier is drawn over the photo: the recognised words stay under it, in a font
+        // that draws nothing.
+        let over = after_photo(&doc);
+        assert!(!over.contains("/F1 "), "{over}");
+        if with_face {
+            // Drawn into the photo (144 dpi): nothing at all is drawn over it, and the line is
+            // still the scan's recognised text.
+            assert!(!over.contains("Tj") && !over.contains(" f\n"), "{over}");
+            let first = lines.iter().find(|l| l.text.contains("earth")).unwrap();
+            assert!(first.scanned && first.hidden(), "{first:?}");
+            assert_eq!(first.text, "Hello earth");
+        }
+    }
+}
+
+#[test]
+fn text_a_filled_shape_covers_is_hidden_and_isn_t_edited_as_visible_text() {
+    let page = |content: &str| page_with_image((300.0, 100.0), content, (1, 1), &[255], "");
+    let text = "BT /F1 12 Tf 20 40 Td (Secret) Tj ET\n";
+    for (cover, hidden) in [
+        // White-out over the word: hidden.
+        ("1 g 15 30 70 25 re f\n", true),
+        ("1 g 15 30 m 85 30 l 85 55 l 15 55 l h f\n", true),
+        ("q 2 0 0 2 0 0 cm 1 g 7 15 35 13 re f Q\n", true),
+        // Covering half the word, half transparent, a pattern, only stroked or clipped away: shown.
+        ("1 g 15 30 30 25 re f\n", false),
+        ("/GS0 gs 1 g 15 30 70 25 re f\n", false),
+        ("/Pattern cs /P0 scn 15 30 70 25 re f\n", false),
+        ("1 G 15 30 70 25 re S\n", false),
+        ("q 200 0 50 50 re W n 1 g 15 30 70 25 re f Q\n", false),
+        // Two pieces turning opposite ways (a frame with a hole) cut a hole; even-odd too.
+        ("1 g 0 0 300 100 re 15 55 m 85 55 l 85 30 l 15 30 l h f\n", false),
+        ("1 g 0 0 300 100 re 15 30 70 25 re f*\n", false),
+    ] {
+        let doc = page(&format!("{text}{cover}"));
+        let lines = crate::text_lines(&doc, 0).unwrap();
+        assert_eq!(lines.len(), 1, "{cover}");
+        assert_eq!((lines[0].hidden(), lines[0].scanned), (hidden, false), "{cover}");
+        assert_eq!(painted_over(&doc, 0).unwrap()[0], hidden.then_some(Cover::Shape), "{cover}");
+    }
+    // The shape drawn first is a background.
+    let doc = page(&format!("1 g 15 30 70 25 re f\n{text}"));
+    assert!(!crate::text_lines(&doc, 0).unwrap()[0].hidden());
+    // Editing the hidden word would show nowhere: refused, whatever way it is asked.
+    let mut doc = page(&format!("{text}1 g 15 30 70 25 re f\n"));
+    for e in [
+        crate::replace_line(&mut doc, 0, 0, "Public").map(|_| ()),
+        crate::replace_word(&mut doc, 0, 0, 0, "Public").map(|_| ()),
+        crate::replace_block(&mut doc, 0, 0, "Public").map(|_| ()),
+    ] {
+        let Err(EditError::Invalid(m)) = e else { panic!("refused: {e:?}") };
+        assert!(m.contains("hidden by a filled shape"), "{m}");
+    }
+    // A one-pixel image stretched over it, and an inline image, are white-out too.
+    let doc = page(&format!("{text}q 70 0 0 25 15 30 cm /Im0 Do Q\n"));
+    assert_eq!(painted_over(&doc, 0).unwrap()[0], Some(Cover::Shape));
+    let doc = page(&format!("{text}q 70 0 0 25 15 30 cm BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q\n"));
+    assert_eq!(painted_over(&doc, 0).unwrap()[0], Some(Cover::Shape));
+    // A white-out over a Lens photo hides the line under it: it isn't the scan's text to repaint.
+    let (lens, _) = lens_scan("", "");
+    let c = format!("{}1 g 15 55 120 30 re f\n", page_content(&lens));
+    let px = draw(600, 200, &lens_words(), 0);
+    let mut doc = page_with_image((300.0, 100.0), &c, (600, 200), &px, "");
+    let lines = crate::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| (l.scanned, l.hidden())).collect::<Vec<_>>(), [(false, true), (true, true)]);
+    assert!(crate::replace_word(&mut doc, 0, 0, 0, "Howdy").is_err());
+}
+
+#[test]
+fn hostile_cover_content_never_panics() {
+    for content in [
+        "BT /F1 12 Tf 20 40 Td (A) Tj ET re f W n Q Q Q cm 1 0 0 cm",
+        "BT /F1 12 Tf 20 40 Td (A) Tj ET 1e308 1e308 1e308 1e308 re f 0 0 0 0 0 0 cm /Im0 Do",
+        "BT /F1 12 Tf 20 40 Td (A) Tj ET l l c h m 0 0 l 1 1 l 2 2 l 3 3 l 4 4 l 5 5 l 6 6 l 7 7 l 8 8 l 9 9 l f",
+        "BT /F1 12 Tf 20 40 Td (A) Tj ET /OC /x BDC 0 0 300 100 re f EMC EMC EMC BI ID EI",
+        "BT /F1 12 Tf 20 40 Td (A) Tj ET 0 0 300 100 re W n BT 7 Tr /F1 12 Tf (B) Tj ET 0 0 300 100 re f",
+    ] {
+        let doc = page_with_image((300.0, 100.0), content, (2, 2), &[0; 4], "");
+        crate::text_lines(&doc, 0).unwrap();
+        let covers = painted_over(&doc, 0).unwrap();
+        // Optional content and text clipping never cover.
+        if content.contains("/OC") || content.contains("7 Tr") {
+            assert!(covers.iter().all(Option::is_none), "{content}: {covers:?}");
+        }
+    }
+}

@@ -1010,7 +1010,10 @@ fn read_text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErr
     // joined, so an operator whose operands end one piece still has them.
     let pieces = Pieces::join(&content_streams(doc, &p.dict).into_iter().map(|(_, d)| d).collect::<Vec<_>>());
     let ops = pieces.parse().ops;
-    let shown = interpret(doc, &ops, &fonts_res, &mut cache, &mut carry, None, true);
+    let mut shown = interpret(doc, &ops, &fonts_res, &mut cache, &mut carry, None, true);
+    // Text a later picture or filled shape paints over is hidden, as invisible text is (see `crate::scan::covered`).
+    let covered = crate::scan::covered_runs(doc, page, &ops, &shown.iter().map(|s| (s.op, s.quad)).collect::<Vec<_>>());
+    shown.iter_mut().zip(covered).for_each(|(s, c)| s.invisible |= c);
     let mut last: Option<(usize, usize, Frame, f64)> = None; // (piece, bt, previous run's frame, size)
     for s in shown {
         // A line belongs to one stream piece. Within it, PDF producers often put every word

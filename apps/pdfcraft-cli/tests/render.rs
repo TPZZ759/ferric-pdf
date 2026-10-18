@@ -77,3 +77,56 @@ fn an_unknown_extension_fails_and_writes_nothing() {
     assert!(stderr.contains(".png, .jpg, .tif or .pam"), "{stderr}");
     assert!(!out.exists());
 }
+
+/// A one-page 200 × 200 PDF whose Lines have no `/AP`: one inside its `/Rect`, one whose
+/// `/Rect` is transposed and misses it (as in pdf.js's `issue13447.pdf`).
+fn lines_without_appearances(test: &str) -> PathBuf {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >>",
+        "<< /Type /Annot /F 132 /Subtype /Line /Rect [15 15 65 65] /L [20 20 60 60] /C [0 0.2 1] /BS << /W 4 >> >>",
+        "<< /Type /Annot /F 132 /Subtype /Line /Rect [30 120 40 180] /L [120 30 180 40] /C [0 0.2 1] /BS << /W 4 >> >>",
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        bytes.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let pdf = tmp(test, "lines.pdf");
+    std::fs::write(&pdf, bytes).unwrap();
+    pdf
+}
+
+/// `render` draws comments that have no appearance as the app (and MCP `page_render`) shows
+/// them: it used to draw the file bare, so such Lines never showed.
+#[test]
+fn comments_without_appearances_render_as_the_app_shows_them() {
+    let pdf = lines_without_appearances("noap");
+    let out = tmp("noap", "p1.pam");
+    let r = Command::new(BIN).args(["render", pdf.to_str().unwrap(), "--page", "1", "--dpi", "72", "--out", out.to_str().unwrap()]).output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let pam = std::fs::read(&out).unwrap();
+    let header = b"P7\nWIDTH 200\nHEIGHT 200\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+    assert!(pam.starts_with(header));
+    let pixels = &pam[header.len()..];
+    // What the app displays for the same file.
+    let mut s = pdfcraft_engine::Session::new();
+    let id = s.open("lines.pdf", None, std::sync::Arc::new(std::fs::read(&pdf).unwrap()), None).unwrap();
+    let shown = pdfcraft_render::PageRenderer::new(s.get(id).unwrap().display.clone(), pdfcraft_render::RenderConfig::default())
+        .render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+    assert!(&shown.rgba[..] == pixels, "render draws what the app shows");
+    // Both Lines are drawn: blue pixels along each (rows count from the top).
+    let blue = |x0: usize, y0: usize, x1: usize, y1: usize| {
+        (200 - y1..200 - y0).flat_map(|row| (x0..x1).map(move |x| (row * 200 + x) * 4)).filter(|&i| pixels[i + 2] > 150 && pixels[i] < 120).count()
+    };
+    assert!(blue(25, 25, 55, 55) > 40, "the Line inside its /Rect");
+    assert!(blue(120, 28, 180, 42) > 100, "the Line outside its /Rect");
+}
