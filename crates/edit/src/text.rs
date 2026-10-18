@@ -2789,6 +2789,9 @@ fn row_shifts(
         let mut prev: Option<(f64, f64)> = None;
         let mut carried = 0.0;
         let mut last_run: Option<&TextLine> = None;
+        // The row's runs with text: index, where each now starts and ends, and its size.
+        let mut placed: Vec<(usize, f64, f64, f64)> = Vec::new();
+        let mut old_end = f64::MIN;
         for &li in row {
             let l = lines.get(li)?;
             let at = f0.coords(l.origin.frame.origin).0;
@@ -2807,16 +2810,38 @@ fn row_shifts(
                 shifts.push((li, start - start_now));
             }
             prev = Some((oe, start + (end_now + moved_with - start_now)));
+            placed.push((li, start, start + (end_now + moved_with - start_now), l.size));
+            old_end = old_end.max(oe);
         }
         // The row ends no further than its last run could reach.
         let (&last, (_, end)) = (row.last()?, prev?);
         let l = lines.get(last)?;
         let reach = f0.coords(l.origin.frame.origin).0 + line_limit(lines, b, last, crop)?;
         if end > reach + 0.5 {
-            return None;
+            // A row spread across its column (forced justification: wide gaps between its runs)
+            // takes the growth in its gaps and still ends where it did, each gap narrowed alike
+            // but none below a space.
+            let gaps = placed.len().saturating_sub(1);
+            let overflow = end - old_end.min(reach);
+            let per = overflow / gaps.max(1) as f64;
+            let room = placed.windows(2).all(|w| matches!(w, [a, b] if b.1 - a.2 - per >= a.3.max(b.3) * 0.25));
+            if gaps == 0 || !per.is_finite() || !room {
+                return None;
+            }
+            for (k, run) in placed.iter().enumerate().skip(1) {
+                shifts.push((run.0, -per * k as f64));
+            }
         }
     }
-    Some(shifts)
+    // A run moved twice (along with a grown run, then into a justified row's gaps) moves by both.
+    let mut merged: Vec<(usize, f64)> = Vec::new();
+    for (li, d) in shifts {
+        match merged.iter_mut().find(|m| m.0 == li) {
+            Some(m) => m.1 += d,
+            None => merged.push((li, d)),
+        }
+    }
+    Some(merged)
 }
 
 /// The pair kerning of fonts `names` (resources in `fonts`): from the embedded program when it

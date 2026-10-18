@@ -998,3 +998,24 @@ fn a_word_retyped_longer_moves_the_runs_after_it_on_its_row_along() {
     let before_tail = lines.iter().find(|l| l.text == "-de").unwrap();
     assert!(tail.rect[0] > before_tail.rect[0] + 5.0, "{:?} -> {:?}: {}", before_tail.rect, tail.rect, content(&doc));
 }
+
+#[test]
+fn a_forced_justified_row_takes_a_longer_last_word_in_its_gaps_and_keeps_its_right_edge() {
+    // `text-align-last: justify`: each word its own run, spread to the column's right edge near
+    // the page's. "line" retyped "lineage" would run off the page; the gaps narrow alike instead
+    // and the row still ends where it did.
+    let mut doc = helvetica_page(concat!(
+        "BT 0 Tc /F1 12 Tf 390 700 Td (Fully) Tj ET BT 0.001 Tc /F1 12 Tf 429.3 700 Td (justified) Tj ET ",
+        "BT 0 Tc /F1 12 Tf 484 700 Td (single) Tj ET BT 0.001 Tc /F1 12 Tf 529.3 700 Td (short) Tj ET ",
+        "BT 0 Tc /F1 12 Tf 570 700 Td (line) Tj ET"
+    ));
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.clone()).collect::<Vec<_>>(), ["Fully justified single short line"]);
+    let end = |doc: &Document| text_lines(doc, 0).unwrap().iter().map(|l| l.rect[2]).fold(f64::MIN, f64::max);
+    let old_end = end(&doc);
+    replace_block(&mut doc, 0, 0, "Fully justified single short lineage").unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, "Fully justified single short lineage", "{}", content(&doc));
+    assert!((end(&doc) - old_end).abs() < 0.6, "{old_end} -> {}: {}", end(&doc), content(&doc));
+    assert!(content(&doc).contains("390 700 Td (Fully) Tj"), "{}", content(&doc));
+}
