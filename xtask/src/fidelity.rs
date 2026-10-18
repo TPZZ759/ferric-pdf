@@ -850,7 +850,22 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
     let candidates: Vec<(usize, (String, String, String))> =
         paras.iter().enumerate().filter_map(|(i, p)| retype_word(&p.text).map(|r| (i, r))).collect();
     // The page's text-showing operators as the file draws them (for `unedited_lines_reemitted`).
-    let source_ops = if candidates.is_empty() { None } else { show_ops(path, page) };
+    // A file lopdf can't read as it is (a damaged cross-reference table, say) is read as the
+    // CLI saves it unedited: a rewrite keeps every content stream as it was.
+    let source_ops = match candidates.is_empty() {
+        true => None,
+        false => match show_ops(path, page) {
+            Some(ops) => Some(ops),
+            None => match save_copy(m, doc)? {
+                Some(copy) => {
+                    let ops = show_ops(&copy, page);
+                    let _ = std::fs::remove_file(&copy);
+                    ops
+                }
+                None => None,
+            },
+        },
+    };
     for j in sample(candidates.len(), o.retypes) {
         let (i, (from, to, text)) = &candidates[j];
         let p = &paras[*i];
@@ -895,12 +910,8 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
                 }
                 let mut saved_once = false;
                 if let (Some(s), Some(source)) = (&split, &source_ops) {
-                    // Unique across the worker threads (each has its own request ids).
-                    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let saved = std::env::temp_dir().join(format!("pdfcraft-fidelity-{}-{n}.pdf", std::process::id()));
                     saved_once = true;
-                    if m.tool("doc_save", json!({ "doc": doc, "path": saved.to_string_lossy() }))?.is_ok() {
+                    if let Some(saved) = save_copy(m, doc)? {
                         if let Some(edited) = show_ops(&saved, page) {
                             let (n, re) =
                                 reemitted(&s.unedited, (&lines, after.as_deref().unwrap_or_default()), (source, &edited), (&s.before, &s.after));
@@ -925,6 +936,22 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
         pr.retype.push(rec);
     }
     Ok(())
+}
+
+/// The document as it now is, saved by the CLI to a temporary file of its own (rewritten, else
+/// saved incrementally: rewriting a signed document would break its signatures, and the tool
+/// refuses to). `None` when it can't be saved.
+fn save_copy(m: &mut Mcp, doc: u64) -> Result<Option<PathBuf>, Fatal> {
+    // Unique across the worker threads (each has its own request ids).
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let saved = std::env::temp_dir().join(format!("pdfcraft-fidelity-{}-{n}.pdf", std::process::id()));
+    for full in [true, false] {
+        if m.tool("doc_save", json!({ "doc": doc, "path": saved.to_string_lossy(), "full": full }))?.is_ok() {
+            return Ok(Some(saved));
+        }
+    }
+    Ok(None)
 }
 
 fn push(pr: &mut PageReport, kind: &str, rec: Identity) {
@@ -1373,8 +1400,8 @@ struct ShowOp {
 }
 
 /// The text-showing operators of `page` (1-based) of the PDF at `path`, read with lopdf in a
-/// thread of its own (a panic or a hang on a hostile file costs only this metric). `None` for a
-/// rotated page or one lopdf can't read.
+/// thread of its own (a panic or a hang on a hostile file costs only this metric), placed as the
+/// page is shown (turned by its /Rotate). `None` for a page lopdf can't read.
 fn show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
     let (tx, rx) = channel();
     let path = path.to_path_buf();
@@ -1464,7 +1491,9 @@ fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
     let doc = lopdf::Document::load_mem(&bytes).ok()?;
     let id = *doc.get_pages().get(&u32::try_from(page).ok()?)?;
     let dict = doc.get_dictionary(id).ok()?;
-    if inherited(&doc, dict, b"Rotate").map(|r| lo_num(Some(r)) as i64 % 360).is_some_and(|r| r != 0) {
+    // The tools give boxes on the page as it is shown, turned by its /Rotate (clockwise).
+    let rotate = inherited(&doc, dict, b"Rotate").map_or(0, |r| (lo_num(Some(r)) as i64).rem_euclid(360));
+    if rotate % 90 != 0 {
         return None;
     }
     let boxed = |key: &[u8]| -> Option<[f64; 4]> {
@@ -1474,7 +1503,7 @@ fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
     };
     let crop = boxed(b"CropBox").or_else(|| boxed(b"MediaBox"))?;
     let fonts: HashMap<Vec<u8>, LoFont> = doc.get_page_fonts(id).ok()?.into_iter().map(|(n, f)| (n, lo_font(&doc, f))).collect();
-    let content = lopdf::content::Content::decode(&doc.get_page_content(id)).ok()?;
+    let content = lopdf::content::Content::decode(&without_inline_images(&doc.get_page_content(id))).ok()?;
     type M = [f64; 6];
     let mul = |a: M, b: M| -> M {
         [
@@ -1566,7 +1595,7 @@ fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
                     tm = tlm;
                 }
                 let trm = mul(mul([1.0, 0.0, 0.0, 1.0, 0.0, st.ts], tm), st.ctm);
-                let (x, y) = (trm[4] - crop[0], crop[3] - trm[5]);
+                let (x, y) = shown_at(rotate, crop, trm[4] - crop[0], crop[3] - trm[5]);
                 let pieces: Vec<lopdf::Object> = match op.operator.as_str() {
                     "TJ" => a.first().and_then(|x| x.as_array().ok()).cloned().unwrap_or_default(),
                     _ => a.last().cloned().into_iter().collect(),
@@ -1621,7 +1650,7 @@ fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
                     shown
                 );
                 let m = mul(tm, st.ctm);
-                let angle = m[1].atan2(m[0]).to_degrees();
+                let angle = m[1].atan2(m[0]).to_degrees() - rotate as f64;
                 out.push(ShowOp { x, y, angle: if angle.is_finite() { angle } else { 0.0 }, key });
                 tm = mul([1.0, 0.0, 0.0, 1.0, advance, 0.0], tm);
             }
@@ -1629,6 +1658,42 @@ fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
         }
     }
     Some(out)
+}
+
+/// Content `data` with its inline images (`BI` … `ID` data `EI`) left out: they show no text, and
+/// lopdf can't read every one of them.
+fn without_inline_images(data: &[u8]) -> Vec<u8> {
+    let delim = |b: Option<&u8>| b.is_none_or(|b| b.is_ascii_whitespace() || b"()<>[]{}/%".contains(b));
+    let token_at =
+        |i: usize, t: &[u8]| data.get(i..i + t.len()) == Some(t) && delim(i.checked_sub(1).and_then(|j| data.get(j))) && delim(data.get(i + t.len()));
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if token_at(i, b"BI")
+            && let Some(id) = (i + 2..data.len()).find(|&j| token_at(j, b"ID"))
+            && let Some(ei) = (id + 3..data.len()).find(|&j| token_at(j, b"EI"))
+        {
+            i = ei + 2;
+            continue;
+        }
+        if let Some(b) = data.get(i) {
+            out.push(*b);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Where point `(x, y)` of a page's crop box (top-left origin, unturned) is shown when the page is
+/// turned clockwise by `rotate` degrees (a multiple of 90), as the tools' boxes give it.
+fn shown_at(rotate: i64, crop: [f64; 4], x: f64, y: f64) -> (f64, f64) {
+    let (w, h) = (crop[2] - crop[0], crop[3] - crop[1]);
+    match rotate {
+        90 => (h - y, x),
+        180 => (w - x, h - y),
+        270 => (y, w - x),
+        _ => (x, y),
+    }
 }
 
 /// The operators drawn at line `rect` (top-left-origin points): those starting inside it (its
@@ -2091,6 +2156,24 @@ mod tests {
         let edited = [op(110.0, 360.0, -26.57, "own"), op(500.0, 400.0, -26.57, "etus nisi cen")];
         assert_eq!(reemitted(&[(0, 0)], (&lines, &lines), (&source, &edited), (&[], &[])), (1, 1));
         assert_eq!(reemitted(&[(0, 0)], (&lines, &lines), (&source, &edited), (&edited_box, &edited_box)), (1, 0));
+    }
+
+    #[test]
+    fn inline_images_are_left_out_of_the_content_read() {
+        let data = b"BT (a) Tj ET 1 0 0 1 0 0 cm BI /W 1 /H 1 /BPC 1 /IM true ID \x00EI\x00 EI\nBT (b) Tj ET";
+        assert_eq!(without_inline_images(data), b"BT (a) Tj ET 1 0 0 1 0 0 cm \nBT (b) Tj ET");
+    }
+
+    #[test]
+    fn a_turned_page_places_operators_as_it_is_shown() {
+        let crop = [0.0, 0.0, 600.0, 800.0];
+        // The crop box's top-left corner goes to the top right (90), bottom right (180) and
+        // bottom left (270) of the page as shown.
+        assert_eq!(shown_at(0, crop, 0.0, 0.0), (0.0, 0.0));
+        assert_eq!(shown_at(90, crop, 0.0, 0.0), (800.0, 0.0));
+        assert_eq!(shown_at(180, crop, 0.0, 0.0), (600.0, 800.0));
+        assert_eq!(shown_at(270, crop, 0.0, 0.0), (0.0, 600.0));
+        assert_eq!(shown_at(90, crop, 72.0, 100.0), (700.0, 72.0));
     }
 
     #[test]
