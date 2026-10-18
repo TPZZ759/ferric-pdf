@@ -944,3 +944,31 @@ fn a_text_object_an_edit_leaves_showing_nothing_goes_but_its_text_state_stays() 
     // that still shows text and the one that was empty before stay as they were.
     assert_eq!(names, ["Tf", "rg", "BT", "Tj", "ET", "BT", "ET"], "{text}");
 }
+
+#[test]
+fn new_words_are_spaced_with_actual_text_spans_where_the_page_spaces_its_words_so() {
+    // The subset's space (code 3) means nothing in its ToUnicode; the page draws each space inside
+    // an `/ActualText ( )` span. Words the editor sets in this font are spaced the same way, so they
+    // read apart (not as one long word).
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap 1 begincodespacerange <00> <FF> endcodespacerange \
+                4 beginbfchar <61> <0061> <62> <0062> <63> <0063> <64> <0064> endbfchar endcmap end end";
+    let content = "BT /F1 12 Tf 72 700 Td (ab) Tj /Span << /ActualText ( ) >> BDC <03> Tj EMC (cd) Tj ET";
+    let doc = page_with(
+        content,
+        "<< /Font << /F1 5 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Test /FirstChar 3 /LastChar 100 /Widths [250 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 500 520 480 510] /ToUnicode 6 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+        ],
+    );
+    let p = page_dict(&doc, 0).unwrap();
+    let ops = pdfcraft_content::parse(content.as_bytes()).ops;
+    let font = font_resources(&doc, &p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default());
+    let mut m = Metrics::from_dict(&doc, &doc.resolve(font.get(b"F1").unwrap()).as_dict().cloned().unwrap());
+    assert_eq!(actual_text_space(&ops, b"F1"), Some(vec![3]));
+    learn_span_space(&mut m, &ops, b"F1");
+    let shown = source_show(&m, "dc ab", 12.0, 0.25, 0.0, 0.0).unwrap();
+    let names: Vec<String> = shown.iter().map(|o| String::from_utf8_lossy(&o.op).into_owned()).collect();
+    assert_eq!(names, ["Tj", "BDC", "Tj", "EMC", "Tj"], "{shown:?}");
+    assert_eq!(shown[2].operands[0].as_string().unwrap().bytes, vec![3]);
+}

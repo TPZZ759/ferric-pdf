@@ -2097,7 +2097,12 @@ fn source_width(metrics: &Metrics, text: &str, size: f64, space: f64, char_spaci
 }
 
 fn source_show(metrics: &Metrics, text: &str, size: f64, space: f64, char_spacing: f64, word_spacing: f64) -> Result<Vec<Op>, EditError> {
-    if let Some(bytes) = own_encode(metrics, text) {
+    // A space the font draws only inside `/ActualText ( )` spans (it has no meaning of its own) is
+    // written the same way, so that the new words read apart as the page's do.
+    let span_space = metrics.encode(" ").is_none().then(|| metrics.learned(' ')).flatten();
+    if span_space.is_none()
+        && let Some(bytes) = own_encode(metrics, text)
+    {
         return Ok(vec![Op::new("Tj", vec![Object::String(PdfString::literal(bytes))])]);
     }
     let adjustment = -1000.0 * (space + (char_spacing + word_spacing) / size);
@@ -2107,7 +2112,17 @@ fn source_show(metrics: &Metrics, text: &str, size: f64, space: f64, char_spacin
     let mut out = Vec::new();
     for (i, word) in text.split(' ').enumerate() {
         if i > 0 {
-            out.push(Op::new("TJ", vec![Object::Array(vec![pdfcraft_content::num(adjustment)])]));
+            match span_space {
+                Some(glyph) => {
+                    let mut properties = Dict::new();
+                    properties.set(b"ActualText".to_vec(), Object::String(PdfString::text(" ")));
+                    out.push(Op::new("BDC", vec![Object::name("Span"), Object::Dict(properties)]));
+                    out.push(Op::new("Tj", vec![Object::String(PdfString::literal(glyph.to_vec()))]));
+                    // Its own advance: `source_width` measures the line with it.
+                    out.push(Op::new("EMC", vec![]));
+                }
+                None => out.push(Op::new("TJ", vec![Object::Array(vec![pdfcraft_content::num(adjustment)])])),
+            }
         }
         if !word.is_empty() {
             let bytes = own_encode(metrics, word).ok_or_else(|| EditError::Invalid("the source font cannot show the replacement text".into()))?;
@@ -2115,6 +2130,43 @@ fn source_show(metrics: &Metrics, text: &str, size: f64, space: f64, char_spacin
         }
     }
     Ok(out)
+}
+
+/// The code font resource `font` draws a space with inside `/ActualText ( )` spans, when the page
+/// draws its spaces that way (a subset whose space glyph has no meaning of its own).
+pub(crate) fn actual_text_space(ops: &[Op], font: &[u8]) -> Option<Vec<u8>> {
+    let mut current: Option<&[u8]> = None;
+    let mut in_space = false;
+    for op in ops.iter().take(500_000) {
+        match op.op.as_slice() {
+            b"Tf" => current = op.operands.first().and_then(Object::as_name),
+            b"BDC" => {
+                in_space = op
+                    .operands
+                    .get(1)
+                    .and_then(Object::as_dict)
+                    .and_then(|d| d.get(b"ActualText"))
+                    .and_then(Object::as_string)
+                    .is_some_and(|t| t.to_text() == " ")
+            }
+            b"EMC" => in_space = false,
+            b"Tj" if in_space && current == Some(font) => {
+                return op.operands.first().and_then(Object::as_string).map(|t| t.bytes.clone()).filter(|b| (1..=4).contains(&b.len()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Teaches `m` (font resource `font`) the space the page draws inside `/ActualText` spans, when
+/// its own mapping has none ([`actual_text_space`]).
+pub(crate) fn learn_span_space(m: &mut Metrics, ops: &[Op], font: &[u8]) {
+    if m.encode(" ").is_none()
+        && let Some(glyph) = actual_text_space(ops, font)
+    {
+        m.learn(' ', glyph);
+    }
 }
 
 /// Replace the text of line `line` (an index into [`text_lines`]) on `page` with `text`.
@@ -2159,7 +2211,11 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
     let ops = pieces.parse().ops;
     let first = target.ops.first().copied().filter(|i| *i < ops.len()).ok_or_else(|| EditError::Invalid("the page's content changed".into()))?;
     // The line's own font, when it can show every character (spaces may be drawn as moves).
-    let font = fonts_res.get(target.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).map(|d| Metrics::from_dict(doc, &d));
+    let font = fonts_res.get(target.font.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).map(|d| {
+        let mut m = Metrics::from_dict(doc, &d);
+        learn_span_space(&mut m, &ops, target.font.as_bytes());
+        m
+    });
     let reused = font.as_ref().filter(|m| source_encodes(m, &shown));
     // Words the line's font can't show go to a fallback; the rest keep the font.
     let runs = font_runs(&shown, font.as_ref());
@@ -3629,6 +3685,9 @@ fn edit_block(
         for (form, bytes) in arabic_forms::learned_forms(&lines, &ops, &shown_runs, &font_name) {
             m.learn(form, bytes);
         }
+    }
+    if let Some(m) = metrics.as_mut() {
+        learn_span_space(m, &ops, font_name.as_bytes());
     }
     let metrics = metrics;
     // Typed in logical order; each line is drawn in display order (right-to-left runs reversed,

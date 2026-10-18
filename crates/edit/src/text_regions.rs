@@ -618,6 +618,14 @@ fn styled_rewrite(
             metrics.insert(line.font.clone(), Metrics::from_dict(doc, &font));
         }
     }
+    // Spaces a font draws only inside `/ActualText ( )` spans are written that way too.
+    {
+        let streams = content_streams(doc, &page_dict(doc, page)?.dict);
+        let page_ops = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>()).parse().ops;
+        for (name, m) in metrics.iter_mut() {
+            learn_span_space(m, &page_ops, name.as_bytes());
+        }
+    }
     if [style.size, style.line_spacing, style.char_spacing, style.scale, style.width].iter().flatten().any(|v| !v.is_finite())
         || style.color.is_some_and(|c| c.iter().any(|v| !v.is_finite()))
     {
