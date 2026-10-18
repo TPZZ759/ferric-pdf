@@ -128,11 +128,12 @@ pub(crate) const ALTERNATE_MIN: f32 = 0.75;
 pub(crate) const MARGIN: f32 = 0.15;
 
 /// The parts of a line (fractions along its cut) worth reading again with other models: all of
-/// it when the line as a whole is unsure; otherwise ink nothing was read in (`unread`, from
-/// [`crate::rec::unread_ink`]) and words in a script `model` doesn't own or mixing Latin, Greek
-/// and Cyrillic letters ([`look_alike_mix`]) or the letters of another script with any
-/// ([`script_mix`]), and, when
-/// `eager` (the language is detected, not given), words read unsurely. A word's part reaches
+/// it when the line as a whole is read poorly, or unsurely and largely in a script `model` doesn't
+/// own; otherwise ink nothing was read in (`unread`, from [`crate::rec::unread_ink`]) and words in
+/// a script `model` doesn't own or mixing Latin, Greek and Cyrillic letters ([`look_alike_mix`])
+/// or the letters of another script with any ([`script_mix`]), and, when `eager` (the language is
+/// detected, or the page mixes scripts), words read unsurely: word by word, not the whole line (a
+/// line of many scripts reads worse as a whole with every model). A word's part reaches
 /// halfway to its neighbours on either side, so it holds the whole word and none of the next;
 /// parts that touch are joined.
 pub(crate) fn suspects(
@@ -153,7 +154,7 @@ pub(crate) fn suspects(
     let letters: Vec<&Glyph> = line.glyphs.iter().filter(|g| g.text.chars().any(|c| writing(c).is_some())).collect();
     let foreign_share = letters.iter().filter(|g| foreign(&g.text)).count() as f32 / letters.len().max(1) as f32;
     let unsure = line.confidence < UNSURE_LINE;
-    if line.confidence < LOST_LINE || (unsure && (eager || foreign_share >= 0.2)) {
+    if line.confidence < LOST_LINE || (unsure && foreign_share >= 0.2) {
         return vec![(0.0, 1.0)];
     }
     // The script most of the line's sure letters are in (Latin, Greek or Cyrillic).
@@ -928,6 +929,12 @@ mod tests {
         // taking in the unread ink after it; the two touch, so they are one part.
         assert_eq!(s.len(), 1, "{s:?}");
         assert!((s[0].0 - (0.07 + 0.3) / 2.0).abs() < 1e-4 && s[0].1 == 1.0, "{s:?}");
+        // An unsure line in the model's own script, the language detected: its unsure words, not
+        // the whole line (a line of many scripts reads worse as a whole).
+        let unsure =
+            vec![g("E", 0.0, 0.99), g("n", 0.05, 0.99), g(" ", 0.1, 0.9), g("e", 0.3, 0.6), g("v", 0.35, 0.6), g(" ", 0.4, 0.9), g("o", 0.6, 0.7)];
+        let s = suspects(&read(unsure), &[], Script::Main, &installed, true, &[]);
+        assert!(!s.is_empty() && s[0].0 > 0.05, "{s:?}");
         // A word mixing Greek and Latin letters is one, read surely or not.
         let mix = vec![g("o", 0.1, 0.99), g(" ", 0.2, 0.9), g("O", 0.5, 0.99), g("v", 0.52, 0.99), g("μ", 0.54, 0.99), g("α", 0.56, 0.99)];
         let s = suspects(&read(mix), &[], Script::Main, &installed, false, &[]);

@@ -534,6 +534,9 @@ type Words = Vec<Vec<rec::Glyph>>;
 /// Doubtful parts of lines every other model reads, a round at a time, before the rest are read
 /// only by those that won some ([`Ocr::merge_parts`]).
 const MIX_SAMPLE: usize = 4;
+/// A page with at least this many words read in scripts its model doesn't own is a page of
+/// mixed scripts: its unsure words are read again too, as on a page whose language is detected.
+const MIXED_PAGE: usize = 2;
 /// How much paper (a fraction of the line height) a letter read alone gets the second time
 /// ([`Ocr::read_alone`]).
 const ALONE_PAD: f32 = 0.1;
@@ -705,7 +708,24 @@ impl Ocr {
         // read the line again.
         let lists: Vec<Vec<(f32, f32)>> = reads.iter().map(rec::letter_list).collect();
         if options.mixed_scripts {
-            let eager = auto && !sure && matches!(script, Script::Main | Script::Greek | Script::Cyrillic | Script::EastSlavic);
+            // Words read unsurely are read again by the other models where the language was
+            // detected (unless the main model read the page surely), and on a page with words in
+            // scripts the page's model does not own ([`MIXED_PAGE`]): only on pages in a script
+            // whose letters pass for another's (on a Tamil page the other packs read the strokes of
+            // unsure Tamil words as letters of their own).
+            let lookalike = matches!(script, Script::Main | Script::Greek | Script::Cyrillic | Script::EastSlavic);
+            let installed = self.installed();
+            let foreign_words = reads
+                .iter()
+                .flat_map(|l| l.glyphs.split(|g| g.text.trim().is_empty()))
+                .filter(|w| {
+                    // (Latin words on a Cyrillic or Greek page are words of their own: "Windows".)
+                    mixed::writing_of(w.iter().map(|g| g.text.as_str()))
+                        .is_some_and(|wr| !mixed::owners(wr, &installed).contains(&script) && (script == Script::Main || wr != mixed::Writing::Latin))
+                })
+                .count();
+            let mixed_page = foreign_words >= MIXED_PAGE;
+            let eager = ((auto && !sure) || mixed_page) && lookalike;
             self.mix(img, &crops, &mut reads, &lists, script, &main, eager)?;
         }
         self.list_letters(img, &crops, &mut reads, &main)?;
