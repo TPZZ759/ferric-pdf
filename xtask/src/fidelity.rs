@@ -873,6 +873,9 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
         let styled = fonts.len() > 1;
         let mut rec =
             Retype { paragraph: p.index, angle: p.angle, styled, scanned: p.scanned, from: from.clone(), to: to.clone(), ..Default::default() };
+        if std::env::var_os("FIDELITY_DEBUG").is_some() {
+            eprintln!("retype {} page {page} paragraph {}: {from:?} -> {to:?}", path.display(), p.index);
+        }
         match m.tool("text_edit", json!({ "doc": doc, "page": page, "paragraph": p.index, "text": text }))? {
             Err(e) => rec.error = Some(e),
             Ok(_) => {
@@ -1594,12 +1597,20 @@ fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
                     tlm = mul([1.0, 0.0, 0.0, 1.0, 0.0, -st.tl], tlm);
                     tm = tlm;
                 }
-                let trm = mul(mul([1.0, 0.0, 0.0, 1.0, 0.0, st.ts], tm), st.ctm);
-                let (x, y) = shown_at(rotate, crop, trm[4] - crop[0], crop[3] - trm[5]);
                 let pieces: Vec<lopdf::Object> = match op.operator.as_str() {
                     "TJ" => a.first().and_then(|x| x.as_array().ok()).cloned().unwrap_or_default(),
                     _ => a.last().cloned().into_iter().collect(),
                 };
+                // The operator is placed where its first glyph is drawn: after the adjustments
+                // it starts with (a `TJ` may open with a long move to the next column).
+                let lead: f64 = pieces
+                    .iter()
+                    .take_while(|p| !matches!(p, lopdf::Object::String(bytes, _) if !bytes.is_empty()))
+                    .filter(|p| !matches!(p, lopdf::Object::String(..)))
+                    .map(|n| -lo_num(Some(n)) / 1000.0 * st.size * st.tz / 100.0)
+                    .sum();
+                let trm = mul(mul([1.0, 0.0, 0.0, 1.0, lead, st.ts], tm), st.ctm);
+                let (x, y) = shown_at(rotate, crop, trm[4] - crop[0], crop[3] - trm[5]);
                 let font = fonts.get(&st.font);
                 let mut shown = String::new();
                 let mut advance = 0.0;
@@ -1651,7 +1662,12 @@ fn page_show_ops(path: &Path, page: u64) -> Option<Vec<ShowOp>> {
                 );
                 let m = mul(tm, st.ctm);
                 let angle = m[1].atan2(m[0]).to_degrees() - rotate as f64;
-                out.push(ShowOp { x, y, angle: if angle.is_finite() { angle } else { 0.0 }, key });
+                // An operator that shows no glyph (a `TJ` of adjustments only) draws nothing: it
+                // only moves the text position, which the operators after it are placed by.
+                let glyphs = pieces.iter().any(|p| matches!(p, lopdf::Object::String(bytes, _) if !bytes.is_empty()));
+                if glyphs {
+                    out.push(ShowOp { x, y, angle: if angle.is_finite() { angle } else { 0.0 }, key });
+                }
                 tm = mul([1.0, 0.0, 0.0, 1.0, advance, 0.0], tm);
             }
             _ => {}
@@ -1729,15 +1745,27 @@ fn reemitted(
 ) -> (usize, usize) {
     let inside =
         |o: &ShowOp, boxes: &[[f64; 4]]| boxes.iter().any(|r| o.x >= r[0] - 0.5 && o.x <= r[2] + 0.5 && o.y >= r[1] - 0.5 && o.y <= r[3] + 0.5);
-    let source: Vec<ShowOp> = source.iter().filter(|o| !inside(o, edited_before)).cloned().collect();
-    let edited: Vec<ShowOp> = edited.iter().filter(|o| !inside(o, edited_after)).cloned().collect();
+    if std::env::var_os("FIDELITY_DEBUG").is_some() {
+        eprintln!("edited boxes before {edited_before:?} after {edited_after:?}");
+    }
+    // Both listings leave out what starts in an edited line's box before or after: lines of a
+    // scan's text overlap, and an edited one that moved must not leave a neighbour's words counted
+    // on one side only.
+    let edited_boxes: Vec<[f64; 4]> = edited_before.iter().chain(edited_after).copied().collect();
+    let source: Vec<ShowOp> = source.iter().filter(|o| !inside(o, &edited_boxes)).cloned().collect();
+    let edited: Vec<ShowOp> = edited.iter().filter(|o| !inside(o, &edited_boxes)).cloned().collect();
     let mut n = 0;
     let mut changed = 0;
     for (b, a) in unedited {
         let (Some(b), Some(a)) = (before.get(*b), after.get(*a)) else { continue };
         n += 1;
-        if ops_at(&source, b.rect, b.size, b.angle) != ops_at(&edited, a.rect, a.size, a.angle) {
+        let (was, now) = (ops_at(&source, b.rect, b.size, b.angle), ops_at(&edited, a.rect, a.size, a.angle));
+        if was != now {
             changed += 1;
+            // `FIDELITY_DEBUG=1` says which line was written again, and how.
+            if std::env::var_os("FIDELITY_DEBUG").is_some() {
+                eprintln!("re-emitted {:?} at {:?}:\n  before {was:?}\n  after  {now:?}", b.text, b.rect);
+            }
         }
     }
     (n, changed)
@@ -2156,6 +2184,12 @@ mod tests {
         let edited = [op(110.0, 360.0, -26.57, "own"), op(500.0, 400.0, -26.57, "etus nisi cen")];
         assert_eq!(reemitted(&[(0, 0)], (&lines, &lines), (&source, &edited), (&[], &[])), (1, 1));
         assert_eq!(reemitted(&[(0, 0)], (&lines, &lines), (&source, &edited), (&edited_box, &edited_box)), (1, 0));
+        // An edited line of a scan's text moved down off a neighbour's word: the word, unchanged,
+        // is left out on both sides, not counted after only.
+        let lines = [item("invidunt ut labore", [28.0, 281.0, 419.0, 321.0])];
+        let words = [op(30.0, 290.0, 0.0, "invidunt"), op(122.0, 305.8, 0.0, "labore")];
+        let (was, now) = ([[26.0, 305.4, 418.0, 345.0]], [[26.0, 309.2, 419.0, 345.0]]);
+        assert_eq!(reemitted(&[(0, 0)], (&lines, &lines), (&words, &words), (&was, &now)), (1, 0));
     }
 
     #[test]
