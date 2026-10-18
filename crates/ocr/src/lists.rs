@@ -15,8 +15,8 @@ use crate::rec::{Glyph, LineRead};
 const SWAP_MARGIN: f32 = 0.1;
 /// A letter read alone counts from this probability…
 const ALONE_MIN: f32 = 0.5;
-/// …and replaces a digit read in a list from this one.
-const DIGIT_SWAP: f32 = 0.8;
+/// …but replaces a digit read in a list (more surely than the digit was read) from this one.
+const DIGIT_SWAP: f32 = 0.4;
 /// The paper between the letters of a list read as one word is typically at least this share of
 /// the typical paper between those read apart ([`read_as_list`])…
 const LIST_EVEN: f32 = 0.75;
@@ -136,7 +136,7 @@ fn look_alike(c: char, script: Writing) -> Option<char> {
 /// The letter a list letter becomes: `current` is what the line's reading has there (glyphs, maybe
 /// none), `alone` what the letter read alone in the line's `script` gives (its best glyph).
 /// - Nothing read there: the letter read alone, if sure enough ([`ALONE_MIN`]); a digit read there
-///   gives way only to a letter read alone surely ([`DIGIT_SWAP`]).
+///   gives way to a letter read alone more surely than it (from [`DIGIT_SWAP`]).
 /// - A reading that differs only in case keeps the line's case (a letter alone loses its size
 ///   against the others: "Ö" reads "ö").
 /// - Read in another alphabet (or as a mark): the letter read alone; failing that, the letter of
@@ -148,13 +148,14 @@ pub(crate) fn choose(current: &[Glyph], alone: Option<(&str, f32)>, script: Writ
     let shown: Vec<&Glyph> = current.iter().filter(|g| !g.text.trim().is_empty()).collect();
     let text: String = shown.iter().map(|g| g.text.as_str()).collect();
     let prob = if shown.is_empty() { 0.0 } else { shown.iter().map(|g| g.prob).sum::<f32>() / shown.len() as f32 };
-    let alone = alone.filter(|(t, p)| *p >= ALONE_MIN && !t.trim().is_empty());
+    let alone = alone.filter(|(t, _)| !t.trim().is_empty());
+    // A digit read for a letter ("1" for "І") gives way to a letter read alone more surely.
+    if !text.is_empty() && text.chars().all(|c| c.is_numeric()) {
+        return alone.filter(|(_, p)| *p >= DIGIT_SWAP && *p > prob).map(|(t, _)| t.to_string());
+    }
+    let alone = alone.filter(|(_, p)| *p >= ALONE_MIN);
     if text.is_empty() {
         return alone.map(|(t, _)| t.to_string());
-    }
-    // A digit read for a letter gives way only to a letter read alone surely ("1" for "І").
-    if text.chars().all(|c| c.is_numeric()) {
-        return alone.filter(|(_, p)| *p >= DIGIT_SWAP).map(|(t, _)| t.to_string());
     }
     if let Some((t, _)) = alone
         && t.to_lowercase() == text.to_lowercase()
@@ -342,6 +343,9 @@ mod tests {
         assert_eq!(choose(&[g("i", 0.39)], Some(("Ї", 0.86)), Writing::Cyrillic).as_deref(), Some("Ї"));
         assert_eq!(choose(&[g("I", 0.90)], Some(("І", 0.30)), Writing::Cyrillic).as_deref(), Some("І"));
         assert_eq!(choose(&[g("í", 0.32)], None, Writing::Cyrillic), None);
+        // A digit for a letter gives way to a letter read alone more surely than the digit.
+        assert_eq!(choose(&[g("1", 0.41)], Some(("І", 0.49)), Writing::Cyrillic).as_deref(), Some("І"));
+        assert_eq!(choose(&[g("1", 0.76)], Some(("i", 0.69)), Writing::Latin), None);
         // Nothing read: the letter alone, if sure enough.
         assert_eq!(choose(&[], Some(("ö", 0.7)), Writing::Latin).as_deref(), Some("ö"));
         assert_eq!(choose(&[], Some(("ö", 0.3)), Writing::Latin), None);

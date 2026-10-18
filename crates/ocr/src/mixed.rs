@@ -181,7 +181,7 @@ pub(crate) fn suspects(
 /// ("pycckuǔ" for "русский", "py6." for "руб.", "Kατ" for "Κατ").
 fn look_alike(c: char, to: Writing) -> bool {
     match to {
-        Writing::Cyrillic => "abcehijkmnoprstuxyǔëABCEHIJKMOPSTXY0346αβγδεικλμνοπρστυφχΑΒΓΔΕΗΙΚΛΜΝΟΠΡΣΤΥΦΧ".contains(c),
+        Writing::Cyrillic => "abcehijkmnoprstuxyǔëABCEHIJKLMOPSTXY0346αβγδεικλμνοπρστυφχΑΒΓΔΕΗΙΚΛΜΝΟΠΡΣΤΥΦΧ".contains(c),
         Writing::Greek => "abeiknoptuvwxyABEHIKMNOPTXYZ0авгдеиклмнопрстуфхАВГДЕКЛМНОПРСТУФХ".contains(c),
         Writing::Latin => "авекмнорстухіјѕгпиьбАВЕКМНОРСТХУІЈЅαβεικνορτυχγηωΑΒΕΗΙΚΜΝΟΡΤΧΥΖ".contains(c),
         _ => false,
@@ -1174,6 +1174,8 @@ mod tests {
         assert!(look_alike_word("pycckuǔ", Writing::Cyrillic, 2) && look_alike_word("py6.", Writing::Cyrillic, 2));
         assert!(!look_alike_word("Windows", Writing::Cyrillic, 2) && !look_alike_word("a", Writing::Cyrillic, 2));
         assert!(look_alike_word("ε", Writing::Cyrillic, 1) && look_alike_word("I", Writing::Cyrillic, 1));
+        // "LeHa:" for "Цена:" (models read Ц as L).
+        assert!(look_alike_word("LeHa:", Writing::Cyrillic, 2));
         assert!(odd_accent("pycckuǔ") && !odd_accent("Zażółć"));
         assert_eq!(latin_base('Ü'), Some('U'));
         assert_eq!(latin_base('ł'), Some('l'));
