@@ -462,6 +462,8 @@ const WORD_GAP_LETTERS: f32 = 1.8;
 /// gap between words; paper this wide is one too where at least half the places between its
 /// characters have as much (a list of single letters: no other measure there).
 const NO_SPACE_GAP: f32 = 0.3;
+/// Next to a middle dot or a bullet, paper this share of a space is one.
+const DOT_SPACE: f32 = 0.75;
 const NO_SPACE_LIST_GAP: f32 = 0.22;
 
 /// Put a space where two characters read with none between them have paper between them as wide
@@ -472,7 +474,29 @@ const NO_SPACE_LIST_GAP: f32 = 0.22;
 /// Thai) and digits next to digits (tabular figures have wide side bearings) are left together,
 /// and no space goes before closing or after opening punctuation and currency signs, nor after a
 /// full stop or comma before a small letter.
+#[cfg(test)]
 pub(crate) fn split_at_gaps(line: &mut LineRead) {
+    split_at_gaps_on(line, None);
+}
+
+/// The paper (pixels of the cut) at the spaces a model read in `line`: the widest run of paper
+/// between the characters either side of each.
+pub(crate) fn read_spaces(line: &LineRead) -> Vec<usize> {
+    let shown: Vec<usize> = (0..line.glyphs.len()).filter(|&i| line.glyphs.get(i).is_some_and(|g| !g.is_space())).collect();
+    shown
+        .windows(2)
+        .filter_map(|p| {
+            let (&i, &j) = (p.first()?, p.get(1)?);
+            let (a, b) = (line.glyphs.get(i)?, line.glyphs.get(j)?);
+            (j > i + 1).then(|| paper_run(line, a.centre(), b.centre()))
+        })
+        .collect()
+}
+
+/// [`split_at_gaps`] with the typical paper at the spaces read on the whole page (`page_space`,
+/// pixels of a cut): on a line where the model read no space, paper as wide as the page's spaces
+/// (and much wider than between the line's letters) is a gap between words too ("¥∑ 123.").
+pub(crate) fn split_at_gaps_on(line: &mut LineRead, page_space: Option<f32>) {
     let width = line.core.len();
     if width == 0 || line.glyphs.len() < 2 {
         return;
@@ -545,9 +569,20 @@ pub(crate) fn split_at_gaps(line: &mut LineRead) {
         // Chinese and Japanese are written without spaces, also next to Latin words.
         None if line.glyphs.iter().any(|g| g.text.chars().any(cjk)) => return,
         None if list => (NO_SPACE_LIST_GAP * HEIGHT as f32, 0.0),
-        None => (NO_SPACE_GAP * HEIGHT as f32, 0.0),
+        None => match page_space {
+            Some(typical) => ((WORD_GAP_SPACE * typical).clamp(min_gap, NO_SPACE_GAP * HEIGHT as f32), WORD_GAP_LETTERS),
+            None => (NO_SPACE_GAP * HEIGHT as f32, 0.0),
+        },
     };
-    let after: Vec<(usize, f32)> = pairs.into_iter().filter(|p| p.1 >= space_min && p.1 >= letters_k * letter).map(|p| (p.0, p.2)).collect();
+    // A middle dot or a bullet between words is narrow: the paper either side of it is a little
+    // less than a space ("Taro) · Имя").
+    let dot = |i: usize| line.glyphs.get(i).is_some_and(|g| matches!(g.text.as_str(), "·" | "•"));
+    let after: Vec<(usize, f32)> = pairs
+        .into_iter()
+        .filter(|p| p.1 >= if dot(p.0) || shown.iter().find(|&&j| j > p.0).is_some_and(|&j| dot(j)) { DOT_SPACE * space_min } else { space_min })
+        .filter(|p| p.1 >= letters_k * letter)
+        .map(|p| (p.0, p.2))
+        .collect();
     // A dash is set off on both sides or on neither ("2013 – 2017", "73–101", "M-004217", "H−1"):
     // a gap on one side only is the dash's own side bearing. A side is open where the model read
     // a space or a space goes in.
@@ -1984,6 +2019,23 @@ mod tests {
         let mut empty = LineRead::default();
         split_at_gaps(&mut empty);
         assert_eq!(empty, LineRead::default());
+    }
+
+    #[test]
+    fn the_pages_spaces_measure_a_line_read_without_any_and_dots_take_a_little_less() {
+        // "¥∑ 123" read as one word: 14 pixels of paper after "∑", as wide as the page's spaces.
+        let sum = || inked(&[("¥", 0), ("∑", 14), ("1", 40), ("2", 54), ("3", 68)]);
+        let mut alone = sum();
+        split_at_gaps_on(&mut alone, None);
+        assert_eq!(text(&alone), "¥∑123");
+        let mut paged = sum();
+        split_at_gaps_on(&mut paged, Some(15.0));
+        assert_eq!(text(&paged), "¥∑ 123");
+        // "word x·T": spaces of 16 pixels, 10 either side of the middle dot.
+        let mut dots = inked(&[("w", 0), ("o", 14), ("r", 28), ("d", 42), (" ", 60), ("x", 70), ("·", 92), ("T", 114)]);
+        assert_eq!(read_spaces(&dots), [16]);
+        split_at_gaps_on(&mut dots, None);
+        assert_eq!(text(&dots), "word x · T");
     }
 
     #[test]

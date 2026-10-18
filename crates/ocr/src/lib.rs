@@ -731,8 +731,11 @@ impl Ocr {
         self.list_letters(img, &crops, &mut reads, &main)?;
         // Spaces blur, compression or low resolution closed up, where the paper between the
         // words is still there.
+        let mut page_spaces: Vec<usize> = reads.iter().flat_map(rec::read_spaces).collect();
+        page_spaces.sort_unstable();
+        let page_space = page_spaces.get(page_spaces.len() / 2).map(|&s| s as f32);
         for r in &mut reads {
-            rec::split_at_gaps(r);
+            rec::split_at_gaps_on(r, page_space);
             rec::add_full_stops(r);
             rec::join_vowel_signs(r);
             rec::check_boxes(r);
