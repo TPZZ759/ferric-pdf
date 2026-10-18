@@ -554,9 +554,13 @@ pub(crate) fn merge_span(
     let tol = if line.ink.is_empty() { 0.0 } else { 0.3 * crate::rec::HEIGHT as f32 / line.ink.len() as f32 };
     // Words of one reading never overlap (however close: the Hebrew pack reads word by word);
     // another reading's word overlaps them within that tolerance.
+    // (Within that tolerance, by more than a tenth of the shorter: words side by side, of which a
+    // model placed one a little wider, are no rivals: "250" and "руб.".)
     let overlaps = |x: &Reading, y: &Reading| {
         let t = if x.model == y.model && x.first == y.first { 0.0 } else { tol };
-        x.lo < y.hi + t && y.lo < x.hi + t
+        let shared = x.hi.min(y.hi) + t - x.lo.max(y.lo);
+        let shorter = (x.hi - x.lo).min(y.hi - y.lo);
+        x.lo < y.hi + t && y.lo < x.hi + t && (t == 0.0 || shared > 0.1 * shorter)
     };
     // The script most of the sure letters around the part are in (of Latin, Greek and Cyrillic).
     let major = major_writing(&outside);
@@ -1105,6 +1109,36 @@ mod tests {
         // Set off by a gap between words, or where the page has Thai, it is a word.
         assert!(merge_span(Script::Tamil, &line(&[(235, 245), (265, 450)]), (0.2, 0.265), &cands, &installed, &page).is_some());
         assert!(merge_span(Script::Tamil, &line(&[(235, 450)]), (0.2, 0.265), &cands, &installed, &[Writing::Tamil, Writing::Thai]).is_some());
+    }
+
+    #[test]
+    fn a_word_placed_a_little_wide_beside_a_number_is_no_rival_of_it() {
+        let installed = [Script::Main, Script::EastSlavic];
+        // "столица 250 руб." read by the main model with "py6." for "руб."; the Russian pack reads
+        // "руб." starting a little to the left, within the tolerance of the end of "250".
+        let word = |t: &str, x: f32, p: f32| -> Vec<Glyph> {
+            t.chars()
+                .enumerate()
+                .map(|(i, c)| Glyph { text: c.to_string(), fu0: x + i as f32 * 0.025, fu1: x + i as f32 * 0.025 + 0.02, prob: p })
+                .collect()
+        };
+        let mut glyphs = word("столица", 0.0, 0.99);
+        glyphs.push(g(" ", 0.6, 1.0));
+        glyphs.extend(word("250", 0.78, 0.89));
+        glyphs.push(g(" ", 0.87, 1.0));
+        glyphs.extend(word("py6.", 0.897, 0.99));
+        let line = LineRead { ink: vec![1.0; 500], ..read(glyphs) };
+        // In the part's own fractions (0.76-1.0): "руб." from 0.875 of the line.
+        let span = (0.76, 1.0);
+        let at = |x: f32| (x - span.0) / (span.1 - span.0);
+        let rub: Vec<Glyph> = "руб."
+            .chars()
+            .enumerate()
+            .map(|(i, c)| Glyph { text: c.to_string(), fu0: at(0.875 + i as f32 * 0.028), fu1: at(0.875 + i as f32 * 0.028 + 0.02), prob: 0.96 })
+            .collect();
+        let cands = [Candidate { model: Script::EastSlavic, read: read(rub) }];
+        let (merged, _) = merge_span(Script::Main, &line, span, &cands, &installed, &[Writing::Latin, Writing::Cyrillic]).unwrap();
+        assert!(text(&merged).ends_with("250 руб."), "{}", text(&merged));
     }
 
     #[test]
