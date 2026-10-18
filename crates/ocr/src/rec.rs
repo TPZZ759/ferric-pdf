@@ -22,6 +22,8 @@ const BATCH: usize = 8;
 const MIN_CONFIDENCE: f32 = 0.5;
 /// A box this much taller than wide is vertical text, read turned a quarter turn.
 const VERTICAL: f32 = 1.5;
+/// How far past its ends a cut may be taken ([`Crop::beyond`]), in lengths of the cut.
+const BEYOND: f32 = 50.0;
 
 /// The character list of a recognition model, from its `inference.yml`
 /// (`PostProcess` ▸ `character_dict`: one character per item, plain or single-quoted).
@@ -129,6 +131,30 @@ impl Crop {
         let lu = (self.lu * (b - a)).max(1.0);
         let width = ((HEIGHT as f32 * lu / self.lv.max(1.0)).round() as usize).clamp(8, MAX_WIDTH);
         Crop { center: Vec2::from_xy(cx, cy), u: self.u, v: self.v, lu, lv: self.lv, width }
+    }
+
+    /// The cut from `fu0` to `fu1` (fractions along it, which may reach past either end, at most
+    /// [`BEYOND`] lengths), as a cut of its own.
+    pub fn beyond(&self, fu0: f32, fu1: f32) -> Crop {
+        let frac = |f: f32| if f.is_finite() { f.clamp(-BEYOND, BEYOND) } else { 0.0 };
+        let (a, b) = (frac(fu0), frac(fu1).max(frac(fu0)));
+        let (cx, cy) = self.point((a + b) / 2.0, 0.5);
+        let lu = (self.lu * (b - a)).max(1.0);
+        let width = ((HEIGHT as f32 * lu / self.lv.max(1.0)).round() as usize).clamp(8, MAX_WIDTH);
+        Crop { center: Vec2::from_xy(cx, cy), u: self.u, v: self.v, lu, lv: self.lv, width }
+    }
+
+    /// How long the cut is along the text and across it (pixels of the image).
+    pub fn lengths(&self) -> (f32, f32) {
+        (self.lu, self.lv)
+    }
+
+    /// Where the image point `(x, y)` is in fractions of the box along and across the text.
+    pub fn project(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let d = Vec2::from_xy(x - self.center.x, y - self.center.y);
+        let along = (d.x * self.u.x + d.y * self.u.y) / self.lu.max(1.0);
+        let across = (d.x * self.v.x + d.y * self.v.y) / self.lv.max(1.0);
+        (along + 0.5, across + 0.5)
     }
 
     /// The image point at fractions (`fu`, `fv`) of the box along and across the text.
@@ -360,6 +386,22 @@ pub(crate) fn words_dir(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> (Vec<Word>,
 #[cfg(test)]
 pub(crate) fn words(glyphs: &[Glyph], crop: &Crop, rtl: bool) -> Vec<Word> {
     words_dir(glyphs, crop, rtl).0
+}
+
+/// The luma of each pixel of `crop` cut out of `img` at the recognition models' scale
+/// ([`HEIGHT`] rows, `crop.width` columns), column by column (`x * HEIGHT + y`).
+pub(crate) fn lumas(img: &Rgb, crop: &Crop) -> Vec<u8> {
+    let mut out = vec![255u8; crop.width * HEIGHT];
+    for x in 0..crop.width {
+        for y in 0..HEIGHT {
+            let (px, py) = crop.point((x as f32 + 0.5) / crop.width as f32, (y as f32 + 0.5) / HEIGHT as f32);
+            let [r, g, b] = img.sample(px, py);
+            if let Some(l) = out.get_mut(x * HEIGHT + y) {
+                *l = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
 }
 
 /// What one model read in one line.

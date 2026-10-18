@@ -15,6 +15,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod det;
+mod fill;
 mod image;
 mod lists;
 mod mixed;
@@ -537,6 +538,15 @@ const MIX_SAMPLE: usize = 4;
 /// A page with at least this many words read in scripts its model doesn't own is a page of
 /// mixed scripts: its unsure words are read again too, as on a page whose language is detected.
 const MIXED_PAGE: usize = 2;
+/// How far past the end of a line blanks typed as underscores are looked for ([`Ocr::fill_ins`]),
+/// in line heights, how much room there must be (line heights), how surely a mark between them must
+/// be read, and the most underscores in one run.
+const FILL_REACH: f32 = 30.0;
+/// The side bearing of a letter, roughly (ems), for the width of a word's ink ([`line_em`]).
+const SIDE_BEARING: f32 = 0.05;
+const MIN_FILL: f32 = 1.0;
+const FILL_MARK_MIN: f32 = 0.6;
+const MAX_UNDERSCORES: usize = 200;
 /// How much paper (a fraction of the line height) a letter read alone gets the second time
 /// ([`Ocr::read_alone`]).
 const ALONE_PAD: f32 = 0.1;
@@ -747,6 +757,7 @@ impl Ocr {
             rec::tamil_digits(r);
             rec::spaced_dashes(r);
         }
+        self.fill_ins(img, &crops, &mut reads, &main)?;
         let (mut rtl_lines, mut ltr_lines) = (0usize, 0usize);
         let lines: Vec<Line> = reads
             .iter()
@@ -968,6 +979,114 @@ impl Ocr {
         for (i, span, words) in settled {
             if let Some(line) = lines.get_mut(i) {
                 *line = mixed::rebuild(line, span, &words);
+            }
+        }
+        Ok(())
+    }
+
+    /// Blanks typed as underscores after a line ([`fill`]), added to its reading: each run of
+    /// underscores as many as fit its length at the line's font size (an underscore is as wide as
+    /// in Helvetica, the em measured from the line's own text), the marks between runs as the main
+    /// model reads them, set off by spaces where the paper between is as wide as a gap between
+    /// words.
+    fn fill_ins(&self, img: &image::Rgb, crops: &[rec::Crop], lines: &mut [rec::LineRead], main: &Arc<rec::Recognizer>) -> Result<(), OcrError> {
+        let h = rec::HEIGHT as f32;
+        let mut marks: Vec<rec::Crop> = Vec::new();
+        // Each line's pieces: the strip, where it starts and ends along the line, the pieces.
+        let mut found: Vec<(usize, rec::Crop, f32, f32, Vec<fill::Piece>)> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let Some(crop) = crops.get(i) else { continue };
+            let (lu, lv) = crop.lengths();
+            if !crop.along_text() || !l.glyphs.iter().any(|g| g.text.chars().any(char::is_alphanumeric)) || lu <= 0.0 {
+                continue;
+            }
+            // Up to the next line box along the same baseline, at most FILL_REACH line heights.
+            let mut end = 1.0 + FILL_REACH * lv / lu;
+            for (j, other) in crops.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let (a, b) = crop.project(other.point(0.0, 0.5));
+                if (0.0..=1.0).contains(&b) && a > 1.0 {
+                    end = end.min(a);
+                }
+            }
+            // From just after the last character read (the line's box may reach over the start
+            // of the blank).
+            let Some(last) = l.glyphs.iter().rev().find(|g| !g.text.trim().is_empty()) else { continue };
+            let start = (last.fu1 + 0.15 * lv / lu).min(1.0);
+            if (end - start) * lu < MIN_FILL * lv {
+                continue;
+            }
+            let strip = crop.beyond(start, end);
+            let mut bottoms: Vec<u8> = l.rows.iter().filter(|r| r.0 <= r.1).map(|r| r.1).collect();
+            bottoms.sort_unstable();
+            let Some(&base) = bottoms.get(bottoms.len() / 2) else { continue };
+            let pieces = fill::pieces(&rec::lumas(img, &strip), strip.width, usize::from(base));
+            if pieces.is_empty() {
+                continue;
+            }
+            for p in &pieces {
+                if let fill::Piece::Mark { from, to } = *p {
+                    let w = strip.width as f32;
+                    let pad = 0.15 * h;
+                    marks.push(strip.sub((from as f32 - pad) / w, (to as f32 + pad) / w));
+                }
+            }
+            found.push((i, strip, start, end, pieces));
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        // Marks between blanks are punctuation (a slash, a hyphen), not letters or digits.
+        let mask = main.mask(|s| s.chars().count() == 1 && s.chars().all(|c| !c.is_alphanumeric() && !c.is_whitespace()));
+        let mut read = main.read_allowed(img, &marks, &mask).map_err(OcrError::Recognize)?.into_iter();
+        let underscore = helvetica_width("_", 1.0) as f32;
+        // Lines with few words take the page's em, measured on lines with more.
+        let mut page_ems: Vec<f32> = lines.iter().filter_map(line_em).filter(|e| e.1 >= 3).map(|e| e.0).collect();
+        page_ems.sort_by(f32::total_cmp);
+        let page_em = page_ems.get(page_ems.len() / 2).copied();
+        for (i, strip, start, end, pieces) in found {
+            let Some(line) = lines.get_mut(i) else { continue };
+            let em = match (line_em(line), page_em) {
+                (Some((e, n)), _) if n >= 3 => e,
+                (_, Some(p)) => p,
+                (Some((e, _)), None) => e,
+                (None, None) => continue,
+            };
+            // Where the ink of the last character read ends.
+            let Some(glyph) = line.glyphs.iter().rev().find(|g| !g.text.trim().is_empty()) else { continue };
+            let from_x = (((glyph.fu0 + glyph.fu1) / 2.0) * line.ink.len() as f32).max(0.0) as usize;
+            let last = (from_x..line.ink.len()).find(|&x| line.ink.get(x).is_none_or(|d| *d < 0.5)).unwrap_or(line.ink.len());
+            // The strip's start, in pixels of the cut.
+            let offset = start * line.ink.len() as f32;
+            let w = strip.width as f32;
+            let at = |x: usize| start + (end - start) * x as f32 / w;
+            let space = |x: f32| rec::Glyph { text: " ".into(), fu0: x, fu1: x, prob: 1.0 };
+            // Paper from the line's last ink to the strip's start, in pixels of the cut.
+            let mut prev = last as f32 - offset;
+            for p in pieces {
+                let (from, to, text, prob) = match p {
+                    fill::Piece::Rule { from, to } => {
+                        let n = ((to - from) as f32 / (underscore * em)).round().max(1.0) as usize;
+                        (from, to, "_".repeat(n.min(MAX_UNDERSCORES)), 0.9)
+                    }
+                    fill::Piece::Mark { from, to } => {
+                        let Some(r) = read.next() else { continue };
+                        let t: String = r.glyphs.iter().filter(|g| !g.text.trim().is_empty()).map(|g| g.text.as_str()).collect();
+                        if t.is_empty() || r.confidence < FILL_MARK_MIN {
+                            prev = to as f32;
+                            continue;
+                        }
+                        (from, to, t, r.confidence)
+                    }
+                };
+                // Half a space or more of paper: a space (none in "£____").
+                if from as f32 - prev >= 0.5 * helvetica_width(" ", 1.0) as f32 * em {
+                    line.glyphs.push(space(at(from)));
+                }
+                line.glyphs.push(rec::Glyph { text, fu0: at(from), fu1: at(to), prob });
+                prev = to as f32;
             }
         }
         Ok(())
@@ -1393,6 +1512,33 @@ impl Ocr {
         let script = votes.iter().fold((Script::Main, 0usize), |best, &(s, v)| if v > best.1 { (s, v) } else { best }).0;
         Ok((script, look_alikes && script == Script::Main))
     }
+}
+
+/// The em of a line's font in pixels of its cut: for each word of three letters or more, the width
+/// of its ink (out to the paper either side) over its width in Helvetica; the median, and how many
+/// words it is of.
+fn line_em(line: &rec::LineRead) -> Option<(f32, usize)> {
+    let mut ems: Vec<f32> = Vec::new();
+    let w = line.ink.len() as f32;
+    for (a, b) in rec::word_ranges(&line.glyphs) {
+        let glyphs = line.glyphs.get(a..b).unwrap_or(&[]);
+        let text: String = glyphs.iter().map(|g| g.text.as_str()).collect();
+        let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else { continue };
+        if text.chars().filter(|c| c.is_alphanumeric()).count() < 3 {
+            continue;
+        }
+        let (x0, x1) = rec::snap_to_gaps(line, (first.fu0, last.fu1));
+        let ink: Vec<usize> = ((x0 * w) as usize..(x1 * w) as usize).filter(|&x| line.ink.get(x).is_some_and(|d| *d >= 0.5)).collect();
+        let (Some(&i0), Some(&i1)) = (ink.first(), ink.last()) else { continue };
+        // (The ink lacks the side bearings of the first and last letters, about a twentieth of an
+        // em each.)
+        let units = helvetica_width(&text, 1.0) as f32 - 2.0 * SIDE_BEARING;
+        if units > 0.0 {
+            ems.push((i1 - i0 + 1) as f32 / units);
+        }
+    }
+    ems.sort_by(f32::total_cmp);
+    ems.get(ems.len() / 2).copied().filter(|e| e.is_finite() && *e > 0.0).map(|e| (e, ems.len()))
 }
 
 /// `parts` of `lines` widened to the gaps between words ([`rec::snap_to_gaps`]), but never over a
@@ -2043,6 +2189,38 @@ mod tests {
         assert!(parts[0].1.0 * w < 100.0, "{parts:?}");
         let parts = snap_parts(&[digit(30)], vec![(0, (170.0 / w, 300.0 / w))], Script::Tamil, &installed);
         assert!(parts[0].1.0 * w > 118.0, "{parts:?}");
+    }
+
+    #[test]
+    fn a_lines_em_is_measured_on_its_words() {
+        // "abcd ef abcd": the long words' ink 103 pixels wide (2.168 ems in Helvetica, less the
+        // bearings).
+        let w = 600.0f32;
+        let mut core = vec![0.0f32; 600];
+        for (a, b) in [(10usize, 113usize), (140, 180), (220, 323)] {
+            core[a..b].iter_mut().for_each(|d| *d = 1.0);
+        }
+        let g = |t: &str, x: f32| rec::Glyph { text: t.into(), fu0: x / w, fu1: (x + 8.0) / w, prob: 0.9 };
+        let space = |x: f32| rec::Glyph { text: " ".into(), fu0: x / w, fu1: x / w, prob: 1.0 };
+        let glyphs = vec![
+            g("a", 15.0),
+            g("b", 40.0),
+            g("c", 65.0),
+            g("d", 95.0),
+            space(125.0),
+            g("e", 145.0),
+            g("f", 165.0),
+            space(200.0),
+            g("a", 225.0),
+            g("b", 250.0),
+            g("c", 275.0),
+            g("d", 305.0),
+        ];
+        let line = rec::LineRead { confidence: 0.9, glyphs, ink: core.clone(), core, ..Default::default() };
+        let (em, words) = line_em(&line).unwrap();
+        let want = 103.0 / (helvetica_width("abcd", 1.0) as f32 - 2.0 * SIDE_BEARING);
+        assert!(words == 2 && (em - want).abs() < 0.5, "{em} {want} {words}");
+        assert_eq!(line_em(&rec::LineRead::default()), None);
     }
 
     #[test]
