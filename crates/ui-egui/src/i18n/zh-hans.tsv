@@ -2376,3 +2376,6 @@ animation effects	Off	关
 	Replaced {n}	已替换 {n} 处
 	Replaced {n}, could not replace {failed}	已替换 {n} 处，{failed} 处无法替换
 	Could not replace {n}:	有 {n} 处无法替换：
+	Alt-click selects artwork that covers the whole page.	按住 Alt 单击可选择覆盖整页的图稿。
+	Shown in {font}: the document's font doesn't have these characters.	以 {font} 显示：文档的字体中没有这些字符。
+	Approximate preview: this text can't be set in the document's fonts.	近似预览：无法用文档的字体排出此文本。

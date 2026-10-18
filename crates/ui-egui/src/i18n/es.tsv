@@ -2544,3 +2544,6 @@ animation effects	Off	Desactivados
 	Replaced {n}	Reemplazadas: {n}
 	Replaced {n}, could not replace {failed}	Reemplazadas: {n}; no se pudieron reemplazar: {failed}
 	Could not replace {n}:	No se pudieron reemplazar {n}:
+	Alt-click selects artwork that covers the whole page.	Alt+clic selecciona las ilustraciones que cubren toda la página.
+	Shown in {font}: the document's font doesn't have these characters.	Se muestra en {font}: la fuente del documento no tiene estos caracteres.
+	Approximate preview: this text can't be set in the document's fonts.	Vista previa aproximada: este texto no se puede componer con las fuentes del documento.

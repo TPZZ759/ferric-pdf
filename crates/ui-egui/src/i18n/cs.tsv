@@ -2486,3 +2486,6 @@ animation effects	Off	Vypnuto
 	Replaced {n}	Nahrazeno: {n}
 	Replaced {n}, could not replace {failed}	Nahrazeno: {n}; nepodařilo se nahradit: {failed}
 	Could not replace {n}:	Nepodařilo se nahradit ({n}):
+	Alt-click selects artwork that covers the whole page.	Kliknutím s klávesou Alt vyberete grafiku, která pokrývá celou stránku.
+	Shown in {font}: the document's font doesn't have these characters.	Zobrazeno písmem {font}: písmo dokumentu tyto znaky nemá.
+	Approximate preview: this text can't be set in the document's fonts.	Přibližný náhled: tento text nelze vysázet písmy dokumentu.

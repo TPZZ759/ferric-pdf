@@ -2392,3 +2392,6 @@ animation effects	Off	Wyłączone
 	Replaced {n}	Zamieniono: {n}
 	Replaced {n}, could not replace {failed}	Zamieniono: {n}; nie udało się zamienić: {failed}
 	Could not replace {n}:	Nie udało się zamienić ({n}):
+	Alt-click selects artwork that covers the whole page.	Kliknięcie z klawiszem Alt zaznacza grafikę pokrywającą całą stronę.
+	Shown in {font}: the document's font doesn't have these characters.	Wyświetlono czcionką {font}: czcionka dokumentu nie ma tych znaków.
+	Approximate preview: this text can't be set in the document's fonts.	Przybliżony podgląd: tego tekstu nie można złożyć czcionkami dokumentu.

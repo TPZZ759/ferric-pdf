@@ -2325,3 +2325,6 @@ animation effects	Off	Выкл
 	Replaced {n}	Заменено: {n}
 	Replaced {n}, could not replace {failed}	Заменено: {n}; не удалось заменить: {failed}
 	Could not replace {n}:	Не удалось заменить ({n}):
+	Alt-click selects artwork that covers the whole page.	Щелчок с Alt выделяет графику, покрывающую всю страницу.
+	Shown in {font}: the document's font doesn't have these characters.	Показано шрифтом {font}: в шрифте документа нет этих символов.
+	Approximate preview: this text can't be set in the document's fonts.	Приблизительный просмотр: этот текст нельзя набрать шрифтами документа.

@@ -2413,3 +2413,6 @@ animation effects	Off	Aus
 	Replaced {n}	{n} ersetzt
 	Replaced {n}, could not replace {failed}	{n} ersetzt, {failed} konnten nicht ersetzt werden
 	Could not replace {n}:	{n} konnten nicht ersetzt werden:
+	Alt-click selects artwork that covers the whole page.	Alt-Klick wählt Grafiken aus, die die ganze Seite bedecken.
+	Shown in {font}: the document's font doesn't have these characters.	Angezeigt in {font}: Die Schrift des Dokuments enthält diese Zeichen nicht.
+	Approximate preview: this text can't be set in the document's fonts.	Ungefähre Vorschau: Dieser Text lässt sich nicht in den Schriften des Dokuments setzen.

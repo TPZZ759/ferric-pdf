@@ -428,10 +428,17 @@ fn finish(cv: &mut ContentView, d: TextDraft, added: &[Added]) -> Option<Edit> {
 /// Format text (shown in the Edit panel while a text item is selected, or for new text).
 /// Returns the changed style; for a selected item the caller turns it into an update.
 pub(crate) fn format_panel(ui: &mut egui::Ui, t: &Tokens, style: &AddedText) -> Option<AddedText> {
+    format_panel_with(ui, t, style, None)
+}
+
+/// [`format_panel`] for existing text: `face` names the font the text is actually set in, shown
+/// until another family is picked (the family list only has the standard faces to change to).
+pub(crate) fn format_panel_with(ui: &mut egui::Ui, t: &Tokens, style: &AddedText, face: Option<&str>) -> Option<AddedText> {
     let mut s = style.clone();
     widgets::section_title(ui, tl!("Format text"));
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("font-family").selected_text(s.family.label()).width(110.0).show_ui(ui, |ui| {
+        let shown = face.map_or_else(|| s.family.label().to_string(), str::to_owned);
+        egui::ComboBox::from_id_salt("font-family").selected_text(shown).width(110.0).show_ui(ui, |ui| {
             for f in [FontFamily::Helvetica, FontFamily::Times, FontFamily::Courier] {
                 ui.selectable_value(&mut s.family, f, f.label());
             }

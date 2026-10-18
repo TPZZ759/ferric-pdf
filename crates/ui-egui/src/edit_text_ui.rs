@@ -25,29 +25,44 @@ pub(crate) struct TextBackground {
     texture: Option<egui::TextureHandle>,
     tag: Option<u64>,
     received: Option<u64>,
-    draft_key: Option<(String, pdfcraft_engine::BlockStyle)>,
-    draft_rect: Option<[f64; 4]>,
+    textless_tried: bool,
+    /// The paragraph as Apply/Save will write it, drawn by the page renderer.
+    pub(crate) drafts: crate::edit_text_draft::Drafts,
 }
 
 impl TextBackground {
     pub fn pending(&self) -> bool {
-        self.renderer.is_some() && self.received != self.tag
+        self.renderer.is_some() && self.received != self.tag || self.drafts.pending()
+    }
+
+    /// The draft's bounds (user space) once the engine has laid it out.
+    pub(crate) fn draft_rect(&self) -> Option<[f64; 4]> {
+        self.drafts.shown.as_ref().and_then(|d| d.draft_rect)
+    }
+
+    /// Whether `ed` is shown through the engine's drafts (else through egui's own lettering over
+    /// the textless page: a scan's word or line, or a draft the engine couldn't make).
+    pub(crate) fn drafting(&self, ed: &LineEditor) -> bool {
+        draft_mode(ed) && !self.drafts.failed_for(&(ed.text.clone(), ed.style()))
     }
 
     pub fn prepare(&mut self, ctx: &egui::Context, doc: &pdfcraft_engine::Document, editor: Option<&LineEditor>, scale: f32) {
         let key = editor.map(|ed| (doc.edit_generation(), ed.page, ed.block));
         if self.key != key {
             *self = Self { key, ..Default::default() };
-            if let Some((_, page, block)) = key {
-                self.renderer = doc.text_edit_preview(page, block).ok().map(|p| p.renderer());
-            }
         }
-        if let Some(ed) = editor {
-            let draft_key = (ed.text.clone(), ed.style());
-            if self.draft_key.as_ref() != Some(&draft_key) {
-                self.draft_rect = doc.text_edit_layout(ed.page, ed.block, &ed.text, &draft_key.1).ok().and_then(|layout| layout.draft_rect);
-                self.draft_key = Some(draft_key);
-            }
+        if let Some(ed) = editor.filter(|ed| draft_mode(ed)) {
+            let measure = ed.source.as_ref().is_some_and(|(b, _)| !b.rtl && !b.vertical);
+            self.drafts.update(ctx, doc, ed.page, ed.block, (ed.text.clone(), ed.style()), scale, measure);
+        }
+        // The page without the paragraph's glyphs, under egui's own lettering: needed only when
+        // the engine's drafts can't show the text (made once per paragraph).
+        if let (Some((_, page, block)), Some(ed)) = (key, editor)
+            && !self.textless_tried
+            && !self.drafting(ed)
+        {
+            self.textless_tried = true;
+            self.renderer = doc.text_edit_preview(page, block).ok().map(|p| p.renderer());
         }
         let (Some((_, page, _)), Some(renderer)) = (self.key, self.renderer.as_ref()) else { return };
         let Some(p) = doc.info.pages.get(page) else { return };
@@ -83,6 +98,12 @@ impl TextBackground {
     }
 
     pub fn paint(&self, painter: &egui::Painter, xf: &PageXform, page: usize, editor: Option<&LineEditor>) {
+        // The engine's draft: the page around the paragraph as it will be saved.
+        if let Some(ed) = editor.filter(|ed| ed.page == page && self.drafting(ed)) {
+            let _ = ed;
+            self.drafts.paint(painter, xf);
+            return;
+        }
         let Some(_) = editor.filter(|ed| ed.page == page && self.ready(page, ed.block)) else { return };
         let Some(tex) = &self.texture else { return };
         // Font metrics can underestimate the actual glyph ink. Paint the complete textless
@@ -92,11 +113,46 @@ impl TextBackground {
     }
 }
 
+/// What the inline editor shows of the engine's drafts (for tests and the control channel).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditorDraftStatus {
+    /// The page shows the engine's rewrite of the paragraph (or the paragraph itself), not egui's lettering.
+    pub drafting: bool,
+    /// A rewrite of the current text is on screen.
+    pub current: bool,
+    /// The characters' places come from the drawn glyphs.
+    pub mapped: bool,
+    pub pending: bool,
+    /// Fallback fonts the rewrite drew characters in (the document's font lacked them).
+    pub substitutes: Vec<String>,
+    /// Why the engine couldn't set the current text, when it couldn't.
+    pub failed: Option<String>,
+}
+
+impl TextBackground {
+    pub(crate) fn status(&self, ed: &LineEditor) -> EditorDraftStatus {
+        let shown = self.drafts.shown.as_ref();
+        EditorDraftStatus {
+            drafting: self.drafting(ed),
+            current: self.drafts.shown_text() == Some(ed.text.as_str()),
+            mapped: shown.is_some_and(|d| d.map.is_some()),
+            pending: self.drafts.pending(),
+            substitutes: shown.map(|d| d.substitutes.clone()).unwrap_or_default(),
+            failed: self.drafts.failed.as_ref().filter(|(k, _)| k.0 == ed.text).map(|(_, e)| e.clone()),
+        }
+    }
+}
+
 /// How many faint Edit-text outlines are drawn per page per frame. CAD plots can draw
 /// ~1000 tiny images on one page; stroking all of them every frame (plus a hover query
 /// per box) stalls the UI. Past this, only the selected and hovered boxes are outlined:
 /// hit-testing still covers every image, so nothing becomes unselectable.
 const MAX_OUTLINES: usize = 250;
+
+/// Whether `ed` is a paragraph of real text, previewed through the engine's drafts.
+fn draft_mode(ed: &LineEditor) -> bool {
+    ed.target == EditTarget::Paragraph && !ed.scanned && ed.source.is_some()
+}
 
 /// A paragraph being edited.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +190,10 @@ pub struct LineEditor {
     quad: Option<UserQuad>,
     /// Recognised text over a scan: the scan shows under the editor, so it is covered.
     pub scanned: bool,
+    /// Where the click that opened the paragraph landed (user space): the caret goes there.
+    pub caret_at: Option<[f64; 2]>,
+    /// That click was a double click: the word there is selected (typing replaces it).
+    pub select_word: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,6 +245,19 @@ impl LineEditor {
     /// Extra width permitted by the editor. Source containers now remain fixed.
     pub fn growth(&self) -> Option<f32> {
         (self.max_width > self.rect.width()).then_some(self.max_width)
+    }
+
+    /// The font the paragraph is set in (its `/BaseFont` without a subset tag), while its family,
+    /// weight and slant are unchanged.
+    pub(crate) fn source_face(&self) -> Option<String> {
+        let unchanged = self.look.family == self.look0.family && self.look.bold == self.look0.bold && self.look.italic == self.look0.italic;
+        let (block, _) = self.source.as_ref().filter(|_| unchanged)?;
+        let name = block.base_font.as_str();
+        let name = match name.split_once('+') {
+            Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
+            _ => name,
+        };
+        (!name.is_empty()).then(|| name.to_owned())
     }
 
     /// Whether the edited text differs from the original (unsaved changes).
@@ -368,8 +441,8 @@ pub struct BlockDrag {
 const EDGE_REACH: f32 = 6.0;
 
 /// The topmost box under `p` and what it grabs there.
-fn grab_at(boxes: &[Quad], p: Pos2) -> Option<(usize, Grip)> {
-    boxes.iter().enumerate().rev().find_map(|(i, b)| match b.edge_at(p, EDGE_REACH) {
+fn grab_at(boxes: &[Quad], editable: &[bool], p: Pos2) -> Option<(usize, Grip)> {
+    boxes.iter().enumerate().rev().filter(|(i, _)| editable.get(*i).copied().unwrap_or(true)).find_map(|(i, b)| match b.edge_at(p, EDGE_REACH) {
         Some(e) => Some((i, Grip::Edge(e))),
         None => b.contains(p).then_some((i, Grip::Move)),
     })
@@ -452,6 +525,29 @@ pub(crate) enum ImageAction {
     Save(usize, usize),
 }
 
+/// Whether a picture or grouped artwork on screen at `b` is the page's background: it covers
+/// nearly the whole page (a scanned form, a letterhead drawn as one Form XObject). On a page
+/// with editable text a plain click or drag never takes it — the text and smaller objects on it
+/// do — so a click between two words can't pick up and move the whole page's artwork; Alt-click
+/// selects it on purpose. (On a page that is only a picture, a click still selects it.)
+pub(crate) fn is_background(xf: &PageXform, b: Rect) -> bool {
+    let page = xf.rect.area();
+    page > 0.0 && b.intersect(xf.rect).area() >= 0.85 * page
+}
+
+/// Alt (Option) is held with the primary button's press or release this frame, or held now.
+pub(crate) fn alt_press(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .find_map(|e| match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, modifiers, .. } => Some(modifiers.alt),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers.alt)
+    })
+}
+
 fn user_box(xf: &PageXform, info: &DocInfo, page: usize, r: Rect) -> [f64; 4] {
     let p = &info.pages[page];
     let (a, b) = (xf.screen_to_view(r.min), xf.screen_to_view(r.max));
@@ -471,6 +567,7 @@ pub(crate) fn image_input(
     view: &mut DocView,
     action: &mut Option<ImageAction>,
     allow_interaction: bool,
+    has_text: bool,
 ) -> bool {
     let boxes: Vec<Rect> = images.iter().map(|im| im.visible_rect.map_or(Rect::NOTHING, |r| xf.user_rect(info, page, r.map(|v| v as f32)))).collect();
     let painter = ui.painter();
@@ -483,16 +580,20 @@ pub(crate) fn image_input(
     };
     let selected = view.image_selection.as_ref().filter(|s| s.page == page).map(|s| s.index).filter(|i| *i < boxes.len());
     let dragging = view.image_selection.as_ref().is_some_and(|s| s.drag.is_some());
+    // The page's background artwork is only outlined and picked with Alt (or once selected).
+    let alt = alt_press(ui);
+    let pickable = |i: usize| Some(i) == selected || alt || !has_text || boxes.get(i).is_some_and(|b| !is_background(xf, *b));
     // Few images: faint outlines for all of them, as before. Many: only the selected and
     // hovered boxes, so a ~1000-image CAD page stays interactive in Edit text & images.
     // Fully clipped placements (empty visible frames) get no outline.
     let faint_all = boxes.len() <= MAX_OUTLINES;
     if faint_all {
-        for b in boxes.iter().filter(|b| b.is_positive()) {
+        for b in boxes.iter().filter(|b| b.is_positive() && !(has_text && is_background(xf, **b))) {
             painter.rect_stroke(*b, CornerRadius::ZERO, Stroke::new(0.75, ACCENT.gamma_multiply(0.35)), egui::StrokeKind::Outside);
         }
     }
-    let hovered_box = hover_pos.and_then(|p| boxes.iter().enumerate().rposition(|(i, b)| b.is_positive() && b.contains(p) && image_contains(i, p)));
+    let hovered_box =
+        hover_pos.and_then(|p| boxes.iter().enumerate().rposition(|(i, b)| b.is_positive() && b.contains(p) && pickable(i) && image_contains(i, p)));
     if !faint_all {
         for i in selected.into_iter().chain(hovered_box.filter(|h| Some(*h) != selected)) {
             if let Some(b) = boxes.get(i).filter(|b| b.is_positive()) {
@@ -610,7 +711,7 @@ pub(crate) fn image_input(
         return false;
     }
     let Some(p) = hover_pos.filter(|p| xf.rect.contains(*p)) else { return false };
-    let Some(hit) = boxes.iter().enumerate().rposition(|(i, b)| b.contains(p) && image_contains(i, p)) else { return false };
+    let Some(hit) = boxes.iter().enumerate().rposition(|(i, b)| b.contains(p) && pickable(i) && image_contains(i, p)) else { return false };
     if selected != Some(hit) {
         painter.rect_stroke(boxes[hit], CornerRadius::ZERO, Stroke::new(1.5, ACCENT.gamma_multiply(0.7)), egui::StrokeKind::Outside);
     }
@@ -683,10 +784,13 @@ pub(crate) fn page_input(
     }
     let user_quads: Vec<UserQuad> = blocks.iter().map(|b| block_quad(b, lines)).collect();
     let boxes: Vec<Quad> = user_quads.iter().map(|q| Quad::from_user(xf, info, page, q).expand(2.0)).collect();
+    // Text painted over by a later filled shape (white-out) can't be edited: no box, no hit.
+    let editable: Vec<bool> =
+        blocks.iter().map(|b| b.scanned || !b.lines.iter().all(|i| lines.get(*i).is_some_and(|l| l.hidden() && !l.scanned))).collect();
     let painter = ui.painter();
     let active = view.line_editor.as_ref().filter(|e| e.page == page).map(|e| e.block);
     for (i, (b, block)) in boxes.iter().zip(blocks).enumerate() {
-        if active != Some(i) {
+        if active != Some(i) && editable.get(i).copied().unwrap_or(true) {
             let alpha = if block.scanned { 0.6 } else { 0.35 };
             outline(painter, b, Stroke::new(0.75, ACCENT.gamma_multiply(alpha)), block.scanned);
         }
@@ -796,7 +900,7 @@ pub(crate) fn page_input(
     if resp.drag_started()
         && active.is_none()
         && let Some(o) = ui.input(|i| i.pointer.press_origin())
-        && let Some((block, grip)) = grab_at(&boxes, o)
+        && let Some((block, grip)) = grab_at(&boxes, &editable, o)
     {
         let grip = match (grip, blocks.get(block)) {
             (Grip::Move, Some(b)) if b.scanned => match line_at(xf, info, page, b, lines, o) {
@@ -810,7 +914,7 @@ pub(crate) fn page_input(
         return true;
     }
     let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| xf.rect.contains(*p)) else { return false };
-    let Some((hit, grip)) = grab_at(&boxes, p) else {
+    let Some((hit, grip)) = grab_at(&boxes, &editable, p) else {
         // A page that is only pictures: offer to recognize its text.
         if blocks.is_empty() && has_images && resp.clicked() && active.is_none() {
             view.edit_text.scan_prompt = Some(ScanPrompt { page, at: xf.screen_to_user(info, page, p), running: false });
@@ -849,6 +953,17 @@ pub(crate) fn page_input(
         // Its words can't be told apart: the double click edits the line.
         view.image_selection = None;
         open_part(page, hit, source, EditTarget::Line(line), source.text.clone(), line_quad(source), view);
+    } else if resp.double_clicked() && !block.scanned {
+        // A double click selects the word under the pointer (the paragraph opens first if the
+        // first click didn't already open it).
+        view.image_selection = None;
+        if active != Some(hit) {
+            open_paragraph(ui, xf, page, doc, blocks, lines, &user_quads, hit, view);
+        }
+        if let Some(ed) = view.line_editor.as_mut() {
+            ed.caret_at = Some(xf.screen_to_user(info, page, p));
+            ed.select_word = true;
+        }
     } else if resp.clicked() {
         view.image_selection = None;
         if block.scanned {
@@ -948,6 +1063,8 @@ fn open_paragraph(
         target: EditTarget::Paragraph,
         quad: Some(*uq),
         scanned: l.scanned,
+        select_word: false,
+        caret_at: ui.input(|i| i.pointer.interact_pos()).filter(|p| quad.expand(4.0).contains(*p)).map(|p| xf.screen_to_user(info, page, p)),
     });
 }
 
@@ -984,6 +1101,8 @@ fn open_part(page: usize, block: usize, line: &pdfcraft_engine::TextLine, target
         target,
         quad: Some(quad),
         scanned: line.scanned,
+        caret_at: None,
+        select_word: false,
     });
 }
 
@@ -1208,6 +1327,11 @@ impl TextBackground {
         let Some(uq) = ed.quad else { return };
         let quad = Quad::from_user(xf, info, page, &uq);
         let painter = painter.with_clip_rect(painter.clip_rect().intersect(xf.rect));
+        // The engine's draft (or the paragraph itself) is the page: only the frame is drawn.
+        if self.drafting(ed) {
+            quad.expand(2.0).stroke(&painter, Stroke::new(1.5, ACCENT));
+            return;
+        }
         let scale = quad_scale(&quad, &uq);
         let color = color32(ed.look.color);
         // The source glyphs stay visible until the textless page arrives, and a scan's pixels
@@ -1241,7 +1365,15 @@ pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) -
     let xf = view.page_xform(page)?;
     let hold = view.objects.hold_editor;
     let background_ready = view.line_editor.as_ref().is_some_and(|ed| view.text_background.ready(ed.page, ed.block));
-    let draft_rect = view.text_background.draft_rect.map(|r| xf.user_rect(info, page, r.map(|v| v as f32)));
+    // The engine's bounds of the draft on screen, once it is the current text's (until then the
+    // frame follows the editor's own estimate).
+    let draft_rect = view
+        .line_editor
+        .as_ref()
+        .filter(|ed| view.text_background.drafts.shown_text() == Some(ed.text.as_str()))
+        .and_then(|_| view.text_background.draft_rect())
+        .map(|r| xf.user_rect(info, page, r.map(|v| v as f32)));
+    let show = view.line_editor.as_ref().map(|ed| DraftShow::of(&view.text_background, ed)).unwrap_or_default();
     let ed = view.line_editor.as_mut()?;
     if hold {
         ed.focus = true;
@@ -1254,7 +1386,7 @@ pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) -
     }
     let keys = Keys { outside, hold };
     let done = if inline_mode(ed, &xf, info) {
-        inline_editor(ctx, ed, &xf, info, background_ready, draft_rect, keys)
+        inline_editor(ctx, ed, &xf, info, background_ready, draft_rect, &show, keys)
     } else {
         floating_editor(ctx, ed, &xf, info, viewport, keys)
     };
@@ -1295,6 +1427,12 @@ fn after_text_box(ui: &egui::Ui, ed: &mut LineEditor, output: egui::text_edit::T
         ed.selection = (!selected.is_empty()).then(|| byte(selected.start.into())..byte(selected.end.into()));
     }
     let r = output.response;
+    // A press inside the paragraph (the first frames after it opened, before the editor takes
+    // the pointer, or the second click of a double click) never ends the edit.
+    let inside = ui.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos())).is_some_and(|p| ed.rect.union(r.rect).expand(2.0).contains(p));
+    if r.lost_focus() && inside && !keys.outside {
+        ed.focus = true;
+    }
     if r.changed() {
         // The next pass measures the updated draft with the Apply/Save rewrite.
         ui.ctx().request_repaint();
@@ -1307,14 +1445,102 @@ fn after_text_box(ui: &egui::Ui, ed: &mut LineEditor, output: egui::text_edit::T
     let apply = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
     if esc {
         Some(false)
-    } else if apply || (r.lost_focus() && !keys.outside && !keys.hold) {
+    } else if apply || (r.lost_focus() && !inside && !keys.outside && !keys.hold) {
         Some(true)
     } else {
         None
     }
 }
 
+/// What the inline editor knows of the engine's drafts this frame.
+#[derive(Clone, Default)]
+struct DraftShow {
+    /// The page shows the engine's draft (or the paragraph itself): egui's glyphs stay hidden.
+    drafting: bool,
+    /// Where the shown draft's characters stand.
+    map: Option<crate::edit_text_draft::CharMap>,
+    /// A draft has been shown (or measured) since the paragraph opened.
+    arrived: bool,
+    substitutes: Vec<String>,
+    /// The engine couldn't set the current text in the document's fonts.
+    failed: bool,
+}
+
+impl DraftShow {
+    fn of(bg: &TextBackground, ed: &LineEditor) -> Self {
+        let shown = bg.drafts.shown.as_ref();
+        let drafting = bg.drafting(ed);
+        DraftShow {
+            drafting,
+            map: shown.and_then(|d| d.map.clone()),
+            arrived: shown.is_some(),
+            substitutes: shown.map(|d| d.substitutes.clone()).unwrap_or_default(),
+            failed: draft_mode(ed) && !drafting,
+        }
+    }
+}
+
+/// The galley the inline editor types into: each character where the engine's draft drew it
+/// (estimated for characters typed since that draft), nothing painted; else egui's own layout of
+/// the source runs, painted only when no draft can show the text.
+fn inline_galley(ui: &egui::Ui, ed: &LineEditor, xf: &PageXform, text: &str, scale: f32, width: f32, show: &DraftShow) -> Arc<egui::Galley> {
+    let approximate = editor_galley(ui, ed, text, scale, width);
+    if !show.drafting {
+        return approximate;
+    }
+    let origin = ed.rect.min;
+    let (pw, ph) = (xf.pw.max(1e-3), xf.ph.max(1e-3));
+    let to_screen = |x: f32, y: f32| xf.norm_to_screen(x / pw, y / ph) - origin.to_vec2();
+    let mapped = show.map.as_ref().and_then(|map| {
+        // Typed characters take their width in the editor's own layout (screen → points).
+        let k = (xf.rect.width() / pw).max(1e-3);
+        let widths: std::collections::HashMap<char, f32> =
+            approximate.rows.iter().flat_map(|r| r.row.glyphs.iter().map(|g| (g.chr, g.advance_width / k))).collect();
+        map.patched(text, |c| widths.get(&c).copied().unwrap_or(ed.look.size as f32 * 0.5))
+    });
+    match mapped {
+        Some(map) => {
+            // The source runs' sections (fonts, colours) stay in the job; only their places move.
+            let job = editor_job(ui.ctx(), ed, text, scale, f32::INFINITY, false);
+            let template = ui.fonts_mut(|f| f.layout_job(job));
+            crate::edit_text_draft::mapped_galley(template, &map, to_screen)
+        }
+        None => crate::edit_text_draft::hide_glyphs(approximate),
+    }
+}
+
+/// The word (letters, digits and joiners within it) around character `at` of `text`, as a
+/// character range; the character itself when it isn't part of a word.
+fn word_range(text: &str, at: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let in_word = |c: &char| c.is_alphanumeric() || matches!(c, '\'' | '\u{2019}' | '_' | '-' | '.' | ',' | '$' | '%' | '/' | '@');
+    // A click just past a word's end still picks that word.
+    let at = if chars.get(at).is_none_or(|c| !in_word(c)) && at > 0 && chars.get(at - 1).is_some_and(in_word) { at - 1 } else { at };
+    if chars.get(at).is_none_or(|c| !in_word(c)) {
+        return (at.min(chars.len()), (at + 1).min(chars.len()));
+    }
+    let start = chars.get(..at).map_or(at, |before| before.iter().rposition(|c| !in_word(c)).map_or(0, |i| i + 1));
+    let mut end = chars.get(at..).map_or(at, |after| after.iter().position(|c| !in_word(c)).map_or(chars.len(), |i| at + i));
+    // Punctuation that ends a sentence or a list item isn't part of the word.
+    while end > start + 1 && end > at + 1 && chars.get(end - 1).is_some_and(|c| matches!(c, '.' | ',' | '-' | '/')) {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// A small note under the editor's frame.
+fn editor_note(ui: &egui::Ui, at: Pos2, text: &str) {
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("edit-text-note")));
+    let ink = Color32::from_gray(0x30);
+    let galley = painter.layout(text.to_owned(), FontId::proportional(11.0), ink, 420.0);
+    let rect = Rect::from_min_size(at, galley.size()).expand(3.0);
+    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgba_unmultiplied(0xFF, 0xF8, 0xE1, 0xF0));
+    painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(0.5, Color32::from_gray(0xB0)), egui::StrokeKind::Inside);
+    painter.galley(at, galley, ink);
+}
+
 /// The editor in the page, over the text it replaces (upright text on an unturned page).
+#[allow(clippy::too_many_arguments)]
 fn inline_editor(
     ctx: &egui::Context,
     ed: &mut LineEditor,
@@ -1322,6 +1548,7 @@ fn inline_editor(
     info: &DocInfo,
     background_ready: bool,
     draft_rect: Option<Rect>,
+    show: &DraftShow,
     keys: Keys,
 ) -> Option<bool> {
     // Reproject the source box every frame. The page may have been zoomed, scrolled or rotated
@@ -1354,16 +1581,27 @@ fn inline_editor(
                 ed.rect.width().max(1.0)
             };
             ui.set_width(width);
-            let measured = editor_galley(ui, ed, &ed.text, scale, width);
+            let measured = inline_galley(ui, ed, xf, &ed.text, scale, width, show);
             ed.overflow = ed.has_changes() && (measured.rect.width() > ed.rect.width() + 1.5 || measured.rect.height() > ed.rect.height() + 1.5);
-            let visible = Rect::from_min_size(ed.rect.min, measured.rect.size().max(egui::vec2(1.0, 1.0)));
+            let visible = Rect::from_min_size(ed.rect.min + measured.rect.min.to_vec2(), measured.rect.size().max(egui::vec2(1.0, 1.0)));
             // Unsupported source programs use an interface fallback whose glyph advances
             // can differ from the PDF's. Keep every visible row inside the growing frame.
             let live = if part { visible.union(ed.rect) } else { draft_rect.map_or(visible, |bounds| bounds.union(visible)) };
             ui.painter().rect_stroke(live.expand(2.0), CornerRadius::ZERO, Stroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
+            if show.drafting && !show.substitutes.is_empty() {
+                let fonts = show.substitutes.join(", ");
+                let note = crate::i18n::fmt(tl!("Shown in {font}: the document's font doesn't have these characters."), &[("font", &fonts)]);
+                editor_note(ui, live.left_bottom() + egui::vec2(0.0, 6.0), &note);
+            } else if show.failed {
+                editor_note(
+                    ui,
+                    live.left_bottom() + egui::vec2(0.0, 6.0),
+                    tl!("Approximate preview: this text can't be set in the document's fonts."),
+                );
+            }
             // A scan's pixels show through a transparent editor: cover them, as the source glyphs
-            // are until the textless page arrives.
-            let opaque = !background_ready || ed.scanned;
+            // are until the textless page arrives. The engine's draft needs no cover: it is the page.
+            let opaque = !show.drafting && (!background_ready || ed.scanned);
             // White, unless the text is too pale to read on white (white text from a coloured
             // banner, #913): then a dark box, with a caret that shows on it.
             let fill = if opaque { editor_fill(text_color) } else { Color32::TRANSPARENT };
@@ -1382,11 +1620,45 @@ fn inline_editor(
                 } else {
                     Color32::WHITE
                 };
+                if show.drafting {
+                    // The selection is drawn over the document's own glyphs: keep them readable.
+                    ui.visuals_mut().selection.bg_fill = ACCENT.gamma_multiply(0.28);
+                    ui.visuals_mut().text_cursor.preview = false;
+                }
+                let id = egui::Id::new("edit-text-line-input");
+                // The click that opened the paragraph puts the caret where it landed, once the
+                // characters' places are known (a moment after opening) — unless the keyboard has
+                // moved it or typed by then.
+                let typed = ui.input(|i| {
+                    i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) | egui::Event::Paste(_)))
+                });
+                if typed && ed.caret_at.is_some() && show.drafting && show.map.is_none() && !show.arrived {
+                    ed.caret_at = None;
+                    ed.select_word = false;
+                }
+                if let Some(at) = ed.caret_at
+                    && (show.map.is_some() || show.arrived || !show.drafting)
+                {
+                    ed.caret_at = None;
+                    let p = xf.user_point(info, ed.page, [at[0] as f32, at[1] as f32]);
+                    let cursor = measured.cursor_from_pos(p - ed.rect.min);
+                    let range = if std::mem::take(&mut ed.select_word) {
+                        let (a, b) = word_range(&ed.text, cursor.index.0);
+                        egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))
+                    } else {
+                        egui::text::CCursorRange::one(cursor)
+                    };
+                    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(range));
+                    state.store(ui.ctx(), id);
+                }
                 let snapshot = ed.clone();
-                let mut layouter =
-                    |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| editor_galley(ui, &snapshot, text.as_str(), scale, wrap_width);
+                let show = show.clone();
+                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                    inline_galley(ui, &snapshot, xf, text.as_str(), scale, wrap_width, &show)
+                };
                 let output = egui::TextEdit::multiline(&mut ed.text)
-                    .id(egui::Id::new("edit-text-line-input"))
+                    .id(id)
                     .font(font.clone())
                     .margin(egui::Margin::ZERO)
                     .layouter(&mut layouter)
@@ -1558,6 +1830,8 @@ mod tests {
             target: EditTarget::Paragraph,
             quad: None,
             scanned: false,
+            caret_at: None,
+            select_word: false,
         };
         let ctx = egui::Context::default();
         let mut background = TextBackground::default();

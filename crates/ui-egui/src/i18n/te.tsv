@@ -2325,3 +2325,6 @@ animation effects	Off	ఆఫ్
 	Replaced {n}	{n} భర్తీ చేయబడ్డాయి
 	Replaced {n}, could not replace {failed}	{n} భర్తీ చేయబడ్డాయి, {failed} భర్తీ చేయలేకపోయింది
 	Could not replace {n}:	{n} భర్తీ చేయలేకపోయింది:
+	Alt-click selects artwork that covers the whole page.	మొత్తం పేజీని కప్పే చిత్రాన్ని ఎంచుకోవడానికి Alt నొక్కి క్లిక్ చేయండి.
+	Shown in {font}: the document's font doesn't have these characters.	{font}లో చూపబడింది: పత్రం యొక్క ఫాంట్‌లో ఈ అక్షరాలు లేవు.
+	Approximate preview: this text can't be set in the document's fonts.	సుమారు ప్రివ్యూ: ఈ వచనాన్ని పత్రం యొక్క ఫాంట్‌లలో అమర్చలేము.

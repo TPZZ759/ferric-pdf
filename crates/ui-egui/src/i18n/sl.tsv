@@ -2417,3 +2417,6 @@ animation effects	Off	Izklopljeni
 	Replaced {n}	Zamenjano: {n}
 	Replaced {n}, could not replace {failed}	Zamenjano: {n}; ni bilo mogoče zamenjati: {failed}
 	Could not replace {n}:	Ni bilo mogoče zamenjati ({n}):
+	Alt-click selects artwork that covers the whole page.	Klik s tipko Alt izbere grafiko, ki pokriva celo stran.
+	Shown in {font}: the document's font doesn't have these characters.	Prikazano v pisavi {font}: pisava dokumenta nima teh znakov.
+	Approximate preview: this text can't be set in the document's fonts.	Približen predogled: tega besedila ni mogoče postaviti s pisavami dokumenta.

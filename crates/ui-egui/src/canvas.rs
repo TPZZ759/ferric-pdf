@@ -798,6 +798,11 @@ impl DocView {
         !self.last_queue.is_empty() || self.text_background.pending()
     }
 
+    /// What the open text editor shows of the engine's drafts, when one is open.
+    pub fn editor_draft(&self) -> Option<crate::edit_text_ui::EditorDraftStatus> {
+        self.line_editor.as_ref().map(|ed| self.text_background.status(ed))
+    }
+
     /// Re-render every page and text layer (the document's appearance changed, e.g. a layer
     /// was toggled). Out-of-date rasters stay on screen until their replacements arrive, so the
     /// view never flashes blank.
@@ -1939,7 +1944,7 @@ impl PageXform {
     /// This transform resized to a raster of `px` device pixels (width, height before the view
     /// rotation), so each of its texels covers one screen pixel. The rectangle's corner must
     /// already be on a whole pixel ([`snap_to_pixels`]).
-    fn texel_aligned(&self, px: [usize; 2], ppp: f32) -> PageXform {
+    pub(crate) fn texel_aligned(&self, px: [usize; 2], ppp: f32) -> PageXform {
         let (w, h) = (px[0] as f32 / ppp, px[1] as f32 / ppp);
         let size = if self.rot % 180 == 90 { vec2(h, w) } else { vec2(w, h) };
         PageXform { rect: Rect::from_min_size(self.rect.min, size), ..*self }
@@ -2753,8 +2758,18 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                 let text_lines = view.edit_text.lines(doc, i);
                 let text_used =
                     crate::edit_text_ui::page_input(ui, &resp, &xf, i, doc, &lines, &text_lines, !images.is_empty(), view, !image_owns_pointer);
-                let image_used =
-                    crate::edit_text_ui::image_input(ui, &resp, &xf, i, info, &images, view, &mut image_action, image_owns_pointer || !text_used);
+                let image_used = crate::edit_text_ui::image_input(
+                    ui,
+                    &resp,
+                    &xf,
+                    i,
+                    info,
+                    &images,
+                    view,
+                    &mut image_action,
+                    image_owns_pointer || !text_used,
+                    !lines.is_empty(),
+                );
                 text_used || image_used
             };
             let on_link = tool == QuickTool::Link && can_modify && crate::link_ui::page_input(ui, &resp, &xf, i, info, &doc_links, view);

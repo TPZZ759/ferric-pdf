@@ -2375,3 +2375,6 @@ animation effects	Off	Изключени
 	Replaced {n}	Заменени: {n}
 	Replaced {n}, could not replace {failed}	Заменени: {n}; не можаха да се заменят: {failed}
 	Could not replace {n}:	Не можаха да се заменят ({n}):
+	Alt-click selects artwork that covers the whole page.	Щракнете с Alt, за да изберете графика, която покрива цялата страница.
+	Shown in {font}: the document's font doesn't have these characters.	Показано с {font}: шрифтът на документа няма тези знаци.
+	Approximate preview: this text can't be set in the document's fonts.	Приблизителен преглед: този текст не може да бъде изписан с шрифтовете на документа.

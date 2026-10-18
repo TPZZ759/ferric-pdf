@@ -74,6 +74,7 @@ mod autoscroll;
 mod bidi;
 pub mod bulk_fields;
 mod dialogs;
+mod edit_text_draft;
 mod edit_text_geom;
 mod edit_text_ui;
 mod editing;
