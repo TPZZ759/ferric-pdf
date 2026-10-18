@@ -859,6 +859,17 @@ fn styled_rewrite(
             None => size,
         }
     };
+    // The width of a space in each font resource ([`source_space`] looks through the page's other
+    // fonts when a font has no space code, which is too much to repeat for every character).
+    let space_memo: std::cell::RefCell<HashMap<String, f64>> = std::cell::RefCell::default();
+    fn space_of(memo: &std::cell::RefCell<HashMap<String, f64>>, doc: &Document, fonts: &Dict, name: &str, m: &Metrics) -> f64 {
+        if let Some(width) = memo.borrow().get(name) {
+            return *width;
+        }
+        let width = source_space(doc, fonts, m);
+        memo.borrow_mut().insert(name.to_owned(), width);
+        width
+    }
     // A source run may carry TJ kerning/justification that is absent from its text state.
     // Keep its measured advance when rebuilding the run instead of making it wrap on entry.
     let mut calibration = HashMap::new();
@@ -868,7 +879,7 @@ fn styled_rewrite(
                 m,
                 &source.text,
                 source.origin.state.font.as_ref().map_or(1.0, |(_, s)| *s),
-                source_space(doc, &fonts, m),
+                space_of(&space_memo, doc, &fonts, &source.font, m),
                 source.origin.state.char_spacing,
                 source.origin.state.word_spacing,
             ) * source.origin.state.scale
@@ -891,7 +902,7 @@ fn styled_rewrite(
             m,
             &item.0.to_string(),
             sized(source, item.1, &item.2),
-            source_space(doc, &fonts, m),
+            space_of(&space_memo, doc, &fonts, &item.2, m),
             overrides
                 .get(&item.1)
                 .and_then(|r| r.char_spacing)
@@ -1077,6 +1088,8 @@ fn styled_rewrite(
         };
         glyph_resources.insert(*key, resource);
     }
+    // Fonts embedded above may be siblings that change a font's space width.
+    space_memo.borrow_mut().clear();
     let n = pdfcraft_content::num;
     let centre = (block_box[0] + block_box[2]) / 2.0;
     let lefts: Vec<_> = block.rows.iter().filter_map(|r| row_box(r).map(|r| r[0])).collect();
@@ -1221,8 +1234,14 @@ fn styled_rewrite(
                 list.push(Chunk::Marked(Op::new("EMC", vec![])));
                 segment_width = (shaped.advance * size + extra) * state.scale * source.origin.k;
             } else {
-                let show =
-                    source_show(m, &string, sized(source, item.1, &item.2), source_space(doc, &fonts, m), state.char_spacing, state.word_spacing)?;
+                let show = source_show(
+                    m,
+                    &string,
+                    sized(source, item.1, &item.2),
+                    space_of(&space_memo, doc, &fonts, &item.2, m),
+                    state.char_spacing,
+                    state.word_spacing,
+                )?;
                 list.push(Chunk::Text(state.ops(), tm, show));
             }
             if underlines.get(&item.1).copied().or(style.underline) == Some(true) {

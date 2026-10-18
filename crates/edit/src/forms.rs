@@ -66,7 +66,7 @@ struct Step {
 /// A form a page draws that shows text: the forms on the way to it, outermost first (the last
 /// is the form itself), and the annotation whose appearance the first is, if any.
 #[derive(Clone, Debug)]
-struct Site {
+pub(crate) struct Site {
     annot: Option<ObjRef>,
     chain: Vec<Step>,
 }
@@ -122,6 +122,10 @@ fn page_ops(doc: &Document, p: &pdfcraft_model::Page) -> (Streams, Pieces, Vec<O
 /// The forms with text page `page` draws, in drawing order, then its FreeText annotations'
 /// appearances.
 fn sites(doc: &Document, page: usize) -> Result<Vec<Site>, EditError> {
+    crate::memo::kept(&crate::memo::SITES, doc, page, || read_sites(doc, page))
+}
+
+fn read_sites(doc: &Document, page: usize) -> Result<Vec<Site>, EditError> {
     struct Walk<'a> {
         doc: &'a Document,
         out: Vec<Site>,
@@ -286,6 +290,10 @@ fn paint_at(doc: &Document, page: usize, sites: &[Virtual]) -> Vec<(usize, usize
 /// The lines of text on a page (0-based): the page's own ([`text::text_lines`]), then the lines
 /// of each form it draws and each FreeText annotation's appearance, in drawing order.
 pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditError> {
+    crate::memo::kept(&crate::memo::PAGE_LINES, doc, page, || read_text_lines(doc, page))
+}
+
+fn read_text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditError> {
     let mut lines = text::text_lines(doc, page)?;
     let sites = sites(doc, page)?;
     if sites.is_empty() {
@@ -304,6 +312,10 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
 /// The paragraphs on a page (0-based): the page's own ([`text::text_blocks`]), then each form's
 /// (see [`text_lines`]). Line indexes refer to [`text_lines`].
 pub fn text_blocks(doc: &Document, page: usize) -> Result<Vec<TextBlock>, EditError> {
+    crate::memo::kept(&crate::memo::PAGE_BLOCKS, doc, page, || read_text_blocks(doc, page))
+}
+
+fn read_text_blocks(doc: &Document, page: usize) -> Result<Vec<TextBlock>, EditError> {
     let mut blocks = text::text_blocks(doc, page)?;
     let sites = sites(doc, page)?;
     if sites.is_empty() {

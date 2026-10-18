@@ -4434,6 +4434,8 @@ impl Session {
 
     pub fn close(&mut self, id: DocId) {
         self.docs.retain(|d| d.id != id);
+        // What was kept of its pages and fonts holds the file the document was read from.
+        pdfcraft_edit::release_caches();
     }
 
     pub fn get(&self, id: DocId) -> Option<&Document> {

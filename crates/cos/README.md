@@ -45,6 +45,13 @@ Useful alongside: `doc.repair_log()` (what was reconstructed), `doc.revisions()`
 shared, so a clone is a snapshot. Undo/redo and background jobs hold clones while the UI edits
 another. Edits never touch the original bytes.
 
+**Keeping answers worked out from a document.** `track(&doc, || ...)` runs a computation and
+returns the objects it read (`Deps`, held weakly: they keep neither objects nor the file alive);
+`deps.holds(&doc)` says whether a document still has exactly those objects. An edit replaces the
+objects it changes, so an answer kept with its `Deps` (a `DepCache` holds a few, per thread) is
+given again until something it was worked out from changes, and not after. `pdfcraft-edit` keeps
+a page's lines this way and `pdfcraft-fonts` a font's metrics.
+
 ## Reading
 
 - **Every cross-reference form:** classic tables with their quirky subsections, cross-reference

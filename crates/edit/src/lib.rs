@@ -733,6 +733,8 @@ pub mod layout;
 pub mod text;
 pub use text::{BlockStyle, LineEdit, RangeStyle, TextBlock, TextLine, reading_blocks};
 mod forms;
+mod memo;
+pub use memo::release as release_caches;
 // Edit text over the page's own content and the forms it draws (`forms` numbers the page's own
 // lines first, exactly as `text` does).
 pub use forms::{clear_block, replace_block, replace_line, replace_word, rewrite_block, text_blocks, text_edit_layout, text_lines};

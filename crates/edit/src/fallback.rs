@@ -54,7 +54,7 @@ const PREFIX: &str = "PCEdGlyphs";
 /// and `italic` from the name. `None` when some character has no face anywhere.
 pub(crate) fn face_for(base_font: &str, original: Option<&Metrics>, bold: bool, italic: bool, text: &str) -> Option<Face> {
     match original {
-        Some(m) => faces::face_for_runs_stroked(base_font, m.weight, m.italic_angle, m.flags, m.stroke, text),
+        Some(m) => faces::face_for_runs_stroked(base_font, m.weight, m.italic_angle, m.flags, m.stroke(), text),
         None => faces::face_for_runs(base_font, if bold { 700.0 } else { 400.0 }, if italic { -12.0 } else { 0.0 }, 0, text),
     }
 }

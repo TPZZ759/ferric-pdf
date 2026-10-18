@@ -758,9 +758,9 @@ fn interpret(
                 if let Some(name) = op.name(n.saturating_sub(2)) {
                     let (m, face) = cache.entry(name.to_vec()).or_insert_with(|| {
                         let dict = fonts_res.get(name).and_then(|f| doc.resolve(f).as_dict().cloned());
-                        let metrics = dict.as_ref().map_or_else(Metrics::fallback, |d| Metrics::from_dict(doc, d));
+                        let metrics = dict.as_ref().map_or_else(|| Rc::new(Metrics::fallback()), |d| Metrics::shared(doc, d));
                         let face = dict.filter(is_type3_fallback).map(|_| metrics.base_font.clone());
-                        (Rc::new(metrics), face)
+                        (metrics, face)
                     });
                     ts.font = Some((name.to_vec(), m.clone()));
                     ts.face = face.clone();
@@ -772,7 +772,7 @@ fn interpret(
                     let name = [GS_FONT, state].concat();
                     if let Some(dict) = fonts_res.get(&name).and_then(|f| doc.resolve(f).as_dict().cloned()) {
                         ts.size = dict.get(b"PCgsSize").and_then(Object::as_f64).unwrap_or(ts.size);
-                        let (m, face) = cache.entry(name.clone()).or_insert_with(|| (Rc::new(Metrics::from_dict(doc, &dict)), None));
+                        let (m, face) = cache.entry(name.clone()).or_insert_with(|| (Metrics::shared(doc, &dict), None));
                         ts.font = Some((name, m.clone()));
                         ts.face = face.clone();
                     }
@@ -945,7 +945,15 @@ fn interpret(
 }
 
 /// The lines of text on a page (0-based), in content order.
+///
+/// Kept (on this thread, [`crate::memo`]) while the objects the page's lines were read from are
+/// unchanged: asking again for the lines of a page that wasn't edited costs a copy, not a reading
+/// of its content.
 pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditError> {
+    crate::memo::kept(&crate::memo::LINES, doc, page, || read_text_lines(doc, page))
+}
+
+fn read_text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditError> {
     let p = page_dict(doc, page)?;
     let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     let fonts_res = font_resources(doc, &res);
@@ -2015,7 +2023,7 @@ fn source_space(doc: &Document, fonts: &Dict, metrics: &Metrics) -> f64 {
     let family = metrics.base_font.rsplit('+').next().unwrap_or(&metrics.base_font);
     for (_, font) in fonts.iter() {
         if let Some(dict) = doc.resolve(font).as_dict() {
-            let m = Metrics::from_dict(doc, dict);
+            let m = Metrics::shared(doc, dict);
             if m.base_font.rsplit('+').next() == Some(family)
                 && let Some(w) = width(&m)
             {
@@ -2306,7 +2314,7 @@ fn patched_runs(
             let key = pdfcraft_fonts::embedding::face_key(&m.base_font);
             for (name, f) in fonts_res.iter().take(256) {
                 let Some(dict) = doc.resolve(f).as_dict().cloned().filter(|_| name.as_slice() != s.font.as_slice()) else { continue };
-                let other = Metrics::from_dict(doc, &dict);
+                let other = Metrics::shared(doc, &dict);
                 if pdfcraft_fonts::embedding::face_key(&other.base_font) != key || other.vertical != m.vertical {
                     continue;
                 }
@@ -2666,7 +2674,7 @@ pub(super) fn page_kerning(doc: &Document, fonts: &Dict, names: impl IntoIterato
             continue;
         }
         let Some(dict) = fonts.get(&name).and_then(|f| doc.resolve(f).as_dict().cloned()) else { continue };
-        let m = Rc::new(Metrics::from_dict(doc, &dict));
+        let m = Metrics::shared(doc, &dict);
         if let Some(k) = pdfcraft_fonts::kerning::CodeKerning::of(doc, &dict, &m) {
             out.insert(name, Box::new(move |a, b| k.pair(&m, a, b)));
             continue;
@@ -3053,8 +3061,7 @@ fn line_copies(lines: &[TextLine], index: usize) -> Vec<usize> {
 
 /// The paragraphs on a page (0-based).
 pub fn text_blocks(doc: &Document, page: usize) -> Result<Vec<TextBlock>, EditError> {
-    let lines = text_lines(doc, page)?;
-    Ok(group_blocks(&lines))
+    crate::memo::kept(&crate::memo::BLOCKS, doc, page, || Ok(group_blocks(&text_lines(doc, page)?)))
 }
 
 /// Remove a paragraph's glyphs for a temporary editor background. Numeric TJ adjustments

@@ -7,8 +7,10 @@
 
 use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
-use pdfcraft_cos::{Dict, Document, Object};
+use pdfcraft_cos::{DepCache, Dict, Document, ObjRef, Object};
 
 /// How the bytes of a string map to codes.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,10 +68,9 @@ pub struct Metrics {
     pub italic_angle: f64,
     /// The descriptor's `/StemV` (0 without one).
     stem_v: f64,
-    /// The thickness of the embedded program's strokes in em ([`crate::weight::program_stroke`]),
-    /// when the font embeds one: a look-alike standing in for it takes the weight with strokes as
-    /// thick.
-    pub stroke: Option<f64>,
+    /// The font's embedded program, whose strokes' thickness ([`Metrics::stroke`]) is measured
+    /// when a look-alike standing in for the font needs it, not when the font is read.
+    program: Option<ProgramRef>,
     /// Bytes per code for writing new text (1 for simple fonts, else the codespace length).
     code_len: usize,
     /// Valid single-character explicit mappings, preindexed once for large full CJK fonts.
@@ -86,6 +87,44 @@ pub struct Metrics {
     /// program (a subset's `/Widths` often lists every code; its program has only the glyphs the
     /// page used, and new text in the others drew nothing).
     program_codes: Option<[u64; 4]>,
+}
+
+/// Fonts whose metrics [`Metrics::shared`] keeps.
+const SHARED_CAPACITY: usize = 256;
+
+thread_local! {
+    static SHARED: std::cell::RefCell<DepCache<(u64, Dict), Rc<Metrics>>> = const { std::cell::RefCell::new(DepCache::new(SHARED_CAPACITY)) };
+}
+
+thread_local! {
+    static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A hash of a dictionary's entries (names, and values to a few levels), to tell fonts apart
+/// before comparing them.
+fn dict_hash(d: &Dict) -> u64 {
+    fn mix(h: u64, bytes: &[u8]) -> u64 {
+        bytes.iter().fold(h, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+    }
+    fn object(h: u64, o: &Object, depth: u8) -> u64 {
+        match o {
+            Object::Null => mix(h, b"n"),
+            Object::Bool(b) => mix(h, &[b'b', u8::from(*b)]),
+            Object::Int(i) => mix(mix(h, b"i"), &i.to_le_bytes()),
+            Object::Real(r) => mix(mix(h, b"r"), &r.to_bits().to_le_bytes()),
+            Object::String(s) => mix(mix(h, b"s"), &s.bytes),
+            Object::Name(n) => mix(mix(h, b"/"), n),
+            Object::Ref(r) => mix(mix(h, b"R"), &[r.num.to_le_bytes().as_slice(), &r.generation.to_le_bytes()].concat()),
+            Object::Array(a) if depth > 0 => a.iter().fold(mix(h, b"["), |h, x| object(h, x, depth - 1)),
+            Object::Dict(d) if depth > 0 => dict(h, d, depth - 1),
+            Object::Stream(s) if depth > 0 => dict(h, &s.dict, depth - 1),
+            _ => mix(h, b"~"),
+        }
+    }
+    fn dict(h: u64, d: &Dict, depth: u8) -> u64 {
+        d.iter().fold(h, |h, (k, v)| object(mix(h, k), v, depth))
+    }
+    dict(0xcbf2_9ce4_8422_2325, d, 3)
 }
 
 fn nums(doc: &Document, o: Option<&Object>) -> Vec<f64> {
@@ -147,33 +186,85 @@ pub fn embedded_sfnt(doc: &Document, font: &Dict) -> Option<Vec<u8>> {
 /// The weight the font's embedded program states ([`crate::weight::program_weight`]): its
 /// `/FontFile`, `/FontFile2` or `/FontFile3`, when it decodes to at most 4 MiB.
 fn program_weight(doc: &Document, font: &Dict) -> Option<f64> {
+    // Read once per program: what a program states of its weight doesn't change.
+    type Cache = Vec<((u32, u16, usize, u64), Option<f64>)>;
+    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(Vec::new());
     let descendant = dict(doc, font.get(b"DescendantFonts").and_then(|o| doc.resolve(o).as_array().and_then(|a| a.first()).cloned()).as_ref());
     let descriptor = dict(doc, descendant.as_ref().unwrap_or(font).get(b"FontDescriptor"))?;
     for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice(), b"FontFile".as_slice()] {
         let Some(object) = descriptor.get(key) else { continue };
         let object = doc.resolve(object);
         let Object::Stream(stream) = object.as_ref() else { continue };
-        let Ok(bytes) = stream.decoded_within(4 << 20) else { continue };
-        if let Some(w) = crate::weight::program_weight(&bytes) {
-            return Some(w);
+        // A program given directly (not by reference) has no object number: it is read each time.
+        let cache_key = descriptor.get(key).and_then(Object::as_ref).map(|r| program_key(r, stream));
+        let kept = cache_key.and_then(|k| CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(c, _)| *c == k).map(|(_, v)| *v));
+        let weight = match kept {
+            Some(w) => w,
+            None => {
+                let w = stream.decoded_within(4 << 20).ok().and_then(|bytes| crate::weight::program_weight(&bytes));
+                if let Some(k) = cache_key {
+                    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.len() >= 512 {
+                        cache.remove(0);
+                    }
+                    cache.push((k, w));
+                }
+                w
+            }
+        };
+        if weight.is_some() {
+            return weight;
         }
     }
     None
 }
 
-/// The stroke thickness of the font's embedded program ([`crate::weight::program_stroke`]),
-/// measured once per program (a few hundred kept, by the program stream's object and bytes).
-fn program_stroke(doc: &Document, font: &Dict) -> Option<f64> {
-    type Cache = Vec<((u32, u16, usize, u64), Option<f64>)>;
-    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(Vec::new());
+/// A font program stream as the document holds it: what [`Metrics::stroke`] measures.
+#[derive(Clone)]
+struct ProgramRef {
+    reference: ObjRef,
+    object: Arc<Object>,
+}
+
+impl PartialEq for ProgramRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.reference == other.reference && Arc::ptr_eq(&self.object, &other.object)
+    }
+}
+
+impl std::fmt::Debug for ProgramRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ProgramRef({})", self.reference)
+    }
+}
+
+/// Identifies a program stream by its object, length and the bytes at its ends: what the caches
+/// of facts about programs are keyed by (a rewritten program differs in length or in its ends).
+fn program_key(reference: ObjRef, stream: &pdfcraft_cos::Stream) -> (u32, u16, usize, u64) {
+    let raw: &[u8] = &stream.raw;
+    let mix = |bytes: &[u8], h: u64| bytes.iter().fold(h, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    let head = raw.get(..raw.len().min(512)).unwrap_or_default();
+    let tail = raw.get(raw.len().saturating_sub(512)..).unwrap_or_default();
+    (reference.num, reference.generation, raw.len(), mix(tail, mix(head, 0xcbf2_9ce4_8422_2325_u64)))
+}
+
+/// The program stream of a font (`/FontFile2`, `/FontFile3`, then `/FontFile`), as the first of
+/// them the descriptor has.
+fn program_ref(doc: &Document, font: &Dict) -> Option<ProgramRef> {
     let descendant = dict(doc, font.get(b"DescendantFonts").and_then(|o| doc.resolve(o).as_array().and_then(|a| a.first()).cloned()).as_ref());
     let descriptor = dict(doc, descendant.as_ref().unwrap_or(font).get(b"FontDescriptor"))?;
     let reference = [b"FontFile2".as_slice(), b"FontFile3".as_slice(), b"FontFile".as_slice()].iter().find_map(|k| descriptor.get(k)?.as_ref())?;
     let object = doc.get(reference);
-    let Object::Stream(stream) = object.as_ref() else { return None };
-    let head = stream.raw.get(..stream.raw.len().min(512)).unwrap_or_default();
-    let fnv = head.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
-    let key = (reference.num, reference.generation, stream.raw.len(), fnv);
+    matches!(object.as_ref(), Object::Stream(_)).then_some(ProgramRef { reference, object })
+}
+
+/// The stroke thickness of an embedded program ([`crate::weight::program_stroke`]), measured once
+/// per program (a few hundred kept, by the program stream's object and bytes).
+fn program_stroke(program: &ProgramRef) -> Option<f64> {
+    type Cache = Vec<((u32, u16, usize, u64), Option<f64>)>;
+    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(Vec::new());
+    let Object::Stream(stream) = program.object.as_ref() else { return None };
+    let key = program_key(program.reference, stream);
     if let Some((_, v)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
         return *v;
     }
@@ -777,7 +868,7 @@ impl Metrics {
             weight: 400.0,
             italic_angle: 0.0,
             stem_v: 0.0,
-            stroke: None,
+            program: None,
             code_len: 1,
             explicit_reverse: (32..127u8).map(|c| (char::from(c), u32::from(c))).collect(),
             vertical: false,
@@ -788,7 +879,56 @@ impl Metrics {
         }
     }
 
+    /// The metrics of the font dictionary `font` of `doc`.
     pub fn from_dict(doc: &Document, font: &Dict) -> Self {
+        Self::shared(doc, font).as_ref().clone()
+    }
+
+    /// [`Metrics::from_dict`], shared: reading a font (its widths, its code to Unicode map, which
+    /// codes its program has) is the same work every time a page's text is looked at, so the
+    /// metrics are kept (on this thread) with the objects they were read from, and given again
+    /// while the document still has those objects. Editing the font, or what it refers to, reads
+    /// it afresh.
+    pub fn shared(doc: &Document, font: &Dict) -> Rc<Metrics> {
+        let hash = dict_hash(font);
+        let kept = SHARED.with(|k| k.try_borrow_mut().ok().and_then(|mut k| k.lookup_with(doc, |(h, d)| *h == hash && d == font)));
+        if let Some(m) = kept {
+            return m;
+        }
+        let (m, deps) = pdfcraft_cos::track(doc, || Rc::new(Self::read(doc, font)));
+        SHARED.with(|k| {
+            if let Ok(mut k) = k.try_borrow_mut() {
+                k.insert((hash, font.clone()), deps, m.clone());
+            }
+        });
+        m
+    }
+
+    /// Lets go of the metrics kept on this thread by [`Metrics::shared`] (which hold the font
+    /// programs they were read from, and so the files those are views of).
+    pub fn release_shared() {
+        SHARED.with(|k| {
+            if let Ok(mut k) = k.try_borrow_mut() {
+                *k = DepCache::new(SHARED_CAPACITY);
+            }
+        });
+    }
+
+    /// The thickness of the embedded program's strokes in em ([`crate::weight::program_stroke`]),
+    /// when the font embeds a program that shows it: a look-alike standing in for the font takes
+    /// the weight with strokes as thick. Measured on first asking (once per program).
+    pub fn stroke(&self) -> Option<f64> {
+        self.program.as_ref().and_then(program_stroke)
+    }
+
+    /// How many fonts this thread has read from their dictionaries (not found already read by
+    /// [`Metrics::shared`]): for tests and measurements.
+    pub fn reads_on_this_thread() -> u64 {
+        READS.with(std::cell::Cell::get)
+    }
+
+    fn read(doc: &Document, font: &Dict) -> Self {
+        READS.with(|r| r.set(r.get().wrapping_add(1)));
         let mut m = Self::read_metrics(doc, font);
         let base = font
             .name(b"BaseFont")
@@ -807,7 +947,7 @@ impl Metrics {
         m.weight = crate::weight::resolve(&base, m.weight, m.stem_v, m.flags, || program_weight(doc, font));
         m.bold = m.weight >= 600.0;
         m.italic |= named.italic;
-        m.stroke = program_stroke(doc, font);
+        m.program = program_ref(doc, font);
         if m.italic && m.italic_angle.abs() <= 0.1 {
             m.italic_angle = -12.0;
         }
@@ -1550,6 +1690,116 @@ mod tests {
         }
         let _ = doc;
         d
+    }
+
+    fn tiny_font(doc: &mut Document, to_unicode: &[u8], widths: [i64; 3]) -> (Dict, pdfcraft_cos::ObjRef, pdfcraft_cos::ObjRef) {
+        let map = doc.add(Object::Stream(Stream::flate(Dict::new(), to_unicode)));
+        let w = doc.add(Object::Array(widths.iter().map(|w| Object::Int(*w)).collect()));
+        let f = font(
+            doc,
+            vec![
+                ("Subtype", Object::name("Type1")),
+                ("BaseFont", Object::name("Helvetica")),
+                ("FirstChar", Object::Int(65)),
+                ("LastChar", Object::Int(67)),
+                ("Widths", Object::Ref(w)),
+                ("ToUnicode", Object::Ref(map)),
+            ],
+        );
+        (f, map, w)
+    }
+
+    /// A font is read once however often it is asked for, and read again when the font, or an
+    /// object it was read from, changes. Objects it never read change without cost.
+    #[test]
+    fn shared_metrics_are_read_once_and_again_when_what_they_read_changes() {
+        Metrics::release_shared();
+        let mut doc = Document::new_empty();
+        let (f, map, widths) = tiny_font(&mut doc, b"1 beginbfchar <41> <0058> endbfchar", [500, 600, 700]);
+        let before = Metrics::reads_on_this_thread();
+        let a = Metrics::shared(&doc, &f);
+        let b = Metrics::shared(&doc, &f);
+        assert!(Rc::ptr_eq(&a, &b));
+        assert_eq!(Metrics::reads_on_this_thread() - before, 1);
+        assert_eq!(a.text_of(65).as_deref(), Some("X"));
+        assert_eq!(*a, Metrics::from_dict(&doc, &f), "shared metrics are what a reading gives");
+        assert_eq!(Metrics::reads_on_this_thread() - before, 1, "from_dict takes the kept reading");
+        // An object the font never read changes (and a new one is added): the same reading.
+        doc.add(Object::Int(7));
+        let other = doc.add(Object::Int(8));
+        doc.set(other, Object::Int(9));
+        assert!(Rc::ptr_eq(&a, &Metrics::shared(&doc, &f)));
+        // The code to Unicode map changes: read again, and the new map is the one used.
+        doc.set(map, Object::Stream(Stream::flate(Dict::new(), b"1 beginbfchar <41> <0059> endbfchar")));
+        let c = Metrics::shared(&doc, &f);
+        assert!(!Rc::ptr_eq(&a, &c));
+        assert_eq!(c.text_of(65).as_deref(), Some("Y"));
+        // The widths change.
+        assert!((c.width(66) - 0.6).abs() < 1e-9);
+        doc.set(widths, Object::Array(vec![Object::Int(500), Object::Int(650), Object::Int(700)]));
+        let d = Metrics::shared(&doc, &f);
+        assert!((d.width(66) - 0.65).abs() < 1e-9);
+        // A different dictionary is a different font; a clone of the document shares the readings.
+        let mut other_font = f.clone();
+        other_font.set(b"BaseFont".to_vec(), Object::name("Courier"));
+        assert_eq!(Metrics::shared(&doc, &other_font).base_font, "Courier");
+        assert_eq!(Metrics::shared(&doc, &f).base_font, "Helvetica");
+        let reads = Metrics::reads_on_this_thread();
+        assert!(Rc::ptr_eq(&d, &Metrics::shared(&doc.clone(), &f)));
+        assert_eq!(Metrics::reads_on_this_thread(), reads);
+        // Letting go forgets them.
+        Metrics::release_shared();
+        assert!(!Rc::ptr_eq(&d, &Metrics::shared(&doc, &f)));
+    }
+
+    /// A font's strokes are measured on asking, not when the font is read, and are the program's.
+    #[test]
+    fn a_fonts_stroke_is_the_programs_and_comes_when_asked_for() {
+        let bytes = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+        let mut doc = Document::new_empty();
+        let program = doc.add(Object::Stream(Stream::flate(Dict::new(), bytes)));
+        let mut descriptor = Dict::new();
+        descriptor.set(b"FontFile2".to_vec(), Object::Ref(program));
+        let f = font(
+            &mut doc,
+            vec![("Subtype", Object::name("TrueType")), ("BaseFont", Object::name("ABCDEF+Inter")), ("FontDescriptor", Object::Dict(descriptor))],
+        );
+        let expected = crate::weight::program_stroke(bytes);
+        assert!(expected.is_some_and(|s| s > 0.04 && s < 0.2), "{expected:?}");
+        assert_eq!(Metrics::from_dict(&doc, &f).stroke(), expected);
+        // No program, no stroke.
+        assert_eq!(Metrics::fallback().stroke(), None);
+        let plain = font(&mut doc, vec![("Subtype", Object::name("Type1")), ("BaseFont", Object::name("Helvetica"))]);
+        assert_eq!(Metrics::from_dict(&doc, &plain).stroke(), None);
+    }
+
+    /// What a program says of its weight is read once per program, and another program (even at
+    /// the same object number, even in the same document) says its own.
+    #[test]
+    fn a_programs_weight_follows_the_program_not_the_object_number() {
+        let regular = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+        let semibold = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+        let with = |bytes: &[u8]| {
+            let mut doc = Document::new_empty();
+            let program = doc.add(Object::Stream(Stream::flate(Dict::new(), bytes)));
+            let mut descriptor = Dict::new();
+            descriptor.set(b"FontFile2".to_vec(), Object::Ref(program));
+            // A name that says nothing about the weight: the program decides.
+            let f = font(
+                &mut doc,
+                vec![("Subtype", Object::name("TrueType")), ("BaseFont", Object::name("F1")), ("FontDescriptor", Object::Dict(descriptor))],
+            );
+            (doc, program, f)
+        };
+        let (a, program_a, font_a) = with(regular);
+        let (mut b, program_b, font_b) = with(semibold);
+        assert_eq!(program_a, program_b, "the same object number");
+        let (wa, wb) = (Metrics::from_dict(&a, &font_a).weight, Metrics::from_dict(&b, &font_b).weight);
+        assert_eq!((wa, wb), (400.0, 600.0));
+        assert!(!Metrics::from_dict(&a, &font_a).bold && Metrics::from_dict(&b, &font_b).bold);
+        // The program of a font in one document is replaced by another.
+        b.set(program_b, Object::Stream(Stream::flate(Dict::new(), regular)));
+        assert_eq!(Metrics::from_dict(&b, &font_b).weight, 400.0);
     }
 
     #[test]
