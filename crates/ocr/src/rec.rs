@@ -814,6 +814,154 @@ pub(crate) fn tamil_digits(line: &mut LineRead) {
     line.confidence = confidence(&line.glyphs);
 }
 
+/// Katakana and their half-width forms (U+FF66 to U+FF9D, in this order).
+const KATAKANA: &str = "ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン";
+
+/// Whether `c` is a character of the scripts written in square cells: Chinese characters, kana,
+/// Hangul.
+fn square(c: char) -> bool {
+    matches!(crate::mixed::writing(c), Some(crate::mixed::Writing::Cjk | crate::mixed::Writing::Hangul))
+}
+
+/// The width of a square cell on a page (pixels of a cut): the typical distance between
+/// neighbouring Chinese, Japanese or Korean characters read with no space between them; `None`
+/// with fewer than [`CELL_SAMPLE`] such pairs.
+pub(crate) fn cell_width(lines: &[LineRead]) -> Option<f32> {
+    let mut pitches: Vec<f32> = Vec::new();
+    for l in lines {
+        let w = l.ink.len() as f32;
+        for pair in l.glyphs.windows(2) {
+            if let [a, b] = pair
+                && a.text.chars().all(square)
+                && b.text.chars().all(square)
+                && !a.text.is_empty()
+                && !b.text.is_empty()
+            {
+                pitches.push((b.centre() - a.centre()) * w);
+            }
+        }
+    }
+    if pitches.len() < CELL_SAMPLE {
+        return None;
+    }
+    pitches.sort_by(f32::total_cmp);
+    pitches.get(pitches.len() / 2).copied()
+}
+
+/// Neighbouring pairs of square characters a page needs before its cell width is measured.
+const CELL_SAMPLE: usize = 8;
+
+/// Latin letters and digits set in full-width cells ("全角ＡＢＣ１２３", a cell apart), read as their
+/// usual forms, are the full-width forms (U+FF01 to U+FF5E), without spaces between them; and
+/// katakana set in half-width cells ("ｱｲｳｴｵ", half a cell apart), read as full-width katakana, are
+/// the half-width forms, also where a look-alike was read among them ("7" for "ｱ", "I" for "ｴ").
+/// `cell` is the page's cell width ([`cell_width`]); runs of at least three characters, next to a
+/// square character for the full-width ones.
+pub(crate) fn cell_widths(line: &mut LineRead, cell: f32) {
+    let w = line.ink.len() as f32;
+    if w <= 0.0 || cell <= 0.0 || !line.glyphs.iter().any(|g| g.text.chars().any(square)) {
+        return;
+    }
+    let shown: Vec<usize> = (0..line.glyphs.len()).filter(|&i| line.glyphs.get(i).is_some_and(|g| !g.is_space())).collect();
+    let text = |i: usize| line.glyphs.get(i).map_or("", |g| g.text.as_str());
+    let at = |i: usize| line.glyphs.get(i).map_or(0.0, |g| g.centre() * w);
+    let one = |i: usize| -> Option<char> {
+        let mut c = text(i).chars();
+        match (c.next(), c.next()) {
+            (Some(x), None) => Some(x),
+            _ => None,
+        }
+    };
+    let ascii = |i: usize| one(i).is_some_and(|c| c.is_ascii_alphanumeric());
+    let kana = |i: usize| one(i).is_some_and(|c| KATAKANA.contains(c));
+    let kana_like = |i: usize| kana(i) || matches!(one(i), Some('7' | 'I' | 'l' | '1'));
+    // Runs of neighbours (in `shown`) that `member` accepts, a cell apart (`full`) or half a cell.
+    let runs = |member: &dyn Fn(usize) -> bool, full: bool| -> Vec<Vec<usize>> {
+        let (lo, hi) = if full { (0.8, 1.3) } else { (0.3, 0.7) };
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        let mut run: Vec<usize> = Vec::new();
+        for k in 0..shown.len() {
+            let Some(&i) = shown.get(k) else { continue };
+            if !member(i) {
+                if run.len() >= 3 {
+                    out.push(std::mem::take(&mut run));
+                }
+                run.clear();
+                continue;
+            }
+            match run.last() {
+                Some(&p) if (lo..=hi).contains(&((at(i) - at(p)) / cell)) => run.push(i),
+                _ => {
+                    if run.len() >= 3 {
+                        out.push(std::mem::take(&mut run));
+                    }
+                    run = vec![i];
+                }
+            }
+        }
+        if run.len() >= 3 {
+            out.push(run);
+        }
+        out
+    };
+    let mut new_text: Vec<(usize, String)> = Vec::new();
+    let mut drop: Vec<usize> = Vec::new();
+    // A letter with another half a cell or less after it is a half-width one ("１２３ ABC123").
+    let next_close = |i: usize| {
+        let after = shown.iter().position(|&x| x == i).and_then(|p| shown.get(p + 1)).copied();
+        after.is_some_and(|j| ascii(j) && (at(j) - at(i)) / cell < 0.7)
+    };
+    for mut run in runs(&ascii, true) {
+        while run.last().is_some_and(|&i| next_close(i)) {
+            run.pop();
+        }
+        if run.len() < 3 {
+            continue;
+        }
+        let (Some(&first), Some(&last)) = (run.first(), run.last()) else { continue };
+        // Next to a square character, a cell away.
+        let near = |k: usize, step: isize| {
+            let pos = shown.iter().position(|&x| x == k).and_then(|p| p.checked_add_signed(step)).and_then(|p| shown.get(p)).copied();
+            pos.is_some_and(|j| text(j).chars().all(square) && !text(j).is_empty() && (at(j) - at(k)).abs() <= 1.3 * cell)
+        };
+        if !near(first, -1) && !near(last, 1) {
+            continue;
+        }
+        for &i in &run {
+            if let Some(c) = one(i).and_then(|c| char::from_u32(c as u32 + 0xFEE0)) {
+                new_text.push((i, c.to_string()));
+            }
+        }
+        drop.extend((first..last).filter(|&i| line.glyphs.get(i).is_some_and(Glyph::is_space)));
+    }
+    for run in runs(&kana_like, false) {
+        if run.iter().filter(|&&i| kana(i)).count() < 2 {
+            continue;
+        }
+        for &i in &run {
+            let half = match one(i) {
+                Some('7') => Some('ｱ'),
+                Some('I' | 'l' | '1') => Some('ｴ'),
+                Some(c) => KATAKANA.chars().position(|k| k == c).and_then(|p| char::from_u32(0xFF66 + p as u32)),
+                None => None,
+            };
+            if let Some(h) = half {
+                new_text.push((i, h.to_string()));
+            }
+        }
+    }
+    if new_text.is_empty() {
+        return;
+    }
+    for (i, t) in new_text {
+        if let Some(g) = line.glyphs.get_mut(i) {
+            g.text = t;
+        }
+    }
+    let old = std::mem::take(&mut line.glyphs);
+    line.glyphs = old.into_iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, g)| g).collect();
+}
+
 /// Check boxes in front of their labels ("☐ Family", "☐ Other:"): a square read on its own before
 /// a word is a ballot box (U+2610), not the white square of mathematics (U+25A1, "lemma. □"); and a
 /// lone final-form Hebrew letter on a line with no other Hebrew ("ם Newspaper": the Hebrew pack
@@ -2100,6 +2248,62 @@ mod tests {
             thai_digits(&mut l);
             assert_eq!(text(&l), want);
         }
+    }
+
+    #[test]
+    fn letters_set_in_full_or_half_cells_are_the_full_and_half_width_forms() {
+        // Characters at pixel positions over a 1000-pixel cut; a cell is 40 pixels.
+        let line = |chars: &[(&str, f32)]| {
+            let glyphs: Vec<Glyph> =
+                chars.iter().map(|&(t, x)| Glyph { text: t.into(), fu0: (x - 2.0) / 1000.0, fu1: (x + 2.0) / 1000.0, prob: 0.9 }).collect();
+            LineRead { confidence: 0.9, glyphs, ink: vec![0.0; 1000], ..Default::default() }
+        };
+        // "全角ＡＢＣ１２３ ABC123" read "全角 A B C 1 2 3 ABC123", and "ｱｲｳｴｵ" read "7イウIオ".
+        let mut l = line(&[
+            ("7", 20.0),
+            ("イ", 40.0),
+            ("ウ", 60.0),
+            ("I", 80.0),
+            ("オ", 100.0),
+            (" ", 115.0),
+            ("全", 140.0),
+            ("角", 180.0),
+            (" ", 200.0),
+            ("A", 220.0),
+            (" ", 240.0),
+            ("B", 260.0),
+            (" ", 280.0),
+            ("C", 300.0),
+            ("1", 340.0),
+            ("2", 380.0),
+            ("3", 420.0),
+            (" ", 445.0),
+            ("A", 470.0),
+            ("B", 490.0),
+            ("C", 510.0),
+            ("1", 530.0),
+        ]);
+        let cells = [l.clone()];
+        assert_eq!(cell_width(&cells), None, "too few pairs");
+        cell_widths(&mut l, 40.0);
+        assert_eq!(text(&l), "ｱｲｳｴｵ 全角 ＡＢＣ１２３ ABC1");
+        // Without square characters on the line, nothing changes.
+        let mut latin = line(&[("A", 20.0), ("B", 60.0), ("C", 100.0), ("D", 140.0)]);
+        cell_widths(&mut latin, 40.0);
+        assert_eq!(text(&latin), "ABCD");
+        // The cell: the distance between neighbouring square characters.
+        let row = line(&[
+            ("春", 40.0),
+            ("天", 80.0),
+            ("来", 120.0),
+            ("了", 160.0),
+            ("花", 200.0),
+            ("儿", 240.0),
+            ("开", 280.0),
+            ("了", 320.0),
+            ("小", 360.0),
+        ]);
+        assert!(cell_width(&[row]).is_some_and(|c| (c - 40.0).abs() < 0.01));
     }
 
     #[test]
