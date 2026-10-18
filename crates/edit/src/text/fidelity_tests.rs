@@ -972,3 +972,23 @@ fn new_words_are_spaced_with_actual_text_spans_where_the_page_spaces_its_words_s
     assert_eq!(names, ["Tj", "BDC", "Tj", "EMC", "Tj"], "{shown:?}");
     assert_eq!(shown[2].operands[0].as_string().unwrap().bytes, vec![3]);
 }
+
+#[test]
+fn a_word_retyped_longer_moves_the_runs_after_it_on_its_row_along() {
+    // Word writes a sentence as runs placed one after another, each in its own text object.
+    // "PARIS" retyped "EXAMPLE" grows its run past where "- SIRET 852" starts: that run moves along
+    // (drawn as it was) instead of being overdrawn.
+    let mut doc = helvetica_page("BT 0.04 Tc /F1 10 Tf 50 700 Td (de PARIS ) Tj ET BT 0 Tc /F1 10 Tf 97.05 700 Td (- SIRET 852) Tj ET");
+    let lines = text_lines(&doc, 0).unwrap();
+    let at = lines.iter().position(|l| l.text.contains("PARIS")).unwrap();
+    replace_word(&mut doc, 0, at, 1, "EXAMPLE").unwrap();
+    let doc = reopen(&doc);
+    let after = text_lines(&doc, 0).unwrap();
+    let text: String = after.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("|");
+    assert!(text.replace('|', "").contains("de EXAMPLE - SIRET 852"), "{text}: {}", content(&doc));
+    let word = after.iter().find(|l| l.text.contains("EXAMPLE")).unwrap();
+    let next = after.iter().find(|l| l.text.starts_with("- SIRET") || l.text.starts_with("-")).unwrap_or_else(|| panic!("{text}"));
+    if !std::ptr::eq(word, next) {
+        assert!(next.rect[0] >= word.rect[2] - 0.2, "{:?} overlaps {:?}: {}", word.rect, next.rect, content(&doc));
+    }
+}

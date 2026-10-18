@@ -2188,7 +2188,22 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
         return crate::scan::edit(doc, page, &lines, crate::scan::Target::Line(line), &text, &BlockStyle::default());
     }
     // Words that stay keep their glyphs, kerning and run styles; only what changed is rewritten.
-    if let Some(edit) = patched_line(doc, page, &lines, line, &text, None)? {
+    // A line with other runs after it on its row (the rest of a sentence drawn by operators placed
+    // one after another) may grow only to where the next one starts; past that, the runs after it
+    // move along, each drawn as it was.
+    let blocks = group_blocks(&lines);
+    let row_after = blocks.iter().find(|b| b.rows.iter().any(|r| r.last() != Some(&line) && r.contains(&line)));
+    if let Some(b) = row_after {
+        let crop = page_dict(doc, page)?.crop(doc);
+        if let Some(limit) = line_limit(&lines, b, line, crop) {
+            if let Some(edit) = patched_line(doc, page, &lines, line, &text, Some(limit))? {
+                return Ok(edit);
+            }
+            if let Some(edit) = swapped_runs(doc, page, &lines, b, &[(line, text.clone(), limit)], crop)? {
+                return Ok(edit);
+            }
+        }
+    } else if let Some(edit) = patched_line(doc, page, &lines, line, &text, None)? {
         return Ok(edit);
     }
     if has_emoji(&text) {
@@ -3118,11 +3133,26 @@ pub fn replace_word(doc: &mut Document, page: usize, line: usize, word: usize, t
     if target.scanned {
         return crate::scan::edit_scanned(doc, page, line, Some(word), text, &BlockStyle::default());
     }
-    let mut words: Vec<&str> = target.text.split_whitespace().collect();
-    let count = words.len();
-    let slot = words.get_mut(word).ok_or_else(|| EditError::Invalid(format!("line {} has {count} words, not {}", line + 1, word + 1)))?;
-    *slot = text;
-    let new = words.join(" ");
+    // The word is replaced where it stands: the spaces around it and the line's leading and
+    // trailing spaces (a run ending in a space before the next run on its row) stay.
+    let spans: Vec<(usize, usize)> = {
+        let mut out = Vec::new();
+        let mut start = None;
+        for (i, c) in target.text.char_indices().chain(std::iter::once((target.text.len(), ' '))) {
+            match (c.is_whitespace(), start) {
+                (false, None) => start = Some(i),
+                (true, Some(s)) => {
+                    out.push((s, i));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+    let count = spans.len();
+    let &(from, to) = spans.get(word).ok_or_else(|| EditError::Invalid(format!("line {} has {count} words, not {}", line + 1, word + 1)))?;
+    let new = format!("{}{text}{}", target.text.get(..from).unwrap_or_default(), target.text.get(to..).unwrap_or_default());
     replace_line(doc, page, line, &new)
 }
 
