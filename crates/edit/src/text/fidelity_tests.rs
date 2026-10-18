@@ -1019,3 +1019,19 @@ fn a_forced_justified_row_takes_a_longer_last_word_in_its_gaps_and_keeps_its_rig
     assert!((end(&doc) - old_end).abs() < 0.6, "{old_end} -> {}: {}", end(&doc), content(&doc));
     assert!(content(&doc).contains("390 700 Td (Fully) Tj"), "{}", content(&doc));
 }
+
+#[test]
+fn runs_touching_the_end_of_a_row_stay_put_when_the_row_doesnt_grow_into_them() {
+    // ". Next" touches "ab cde" but is grouped apart. The paragraph's words swapped make its row
+    // a fraction of a point longer (the runs space their letters differently), far less than the
+    // slack a row may grow by: ". Next" is not moved (nor written again).
+    let mut doc = helvetica_page(
+        "BT 0.3 Tc /F1 10 Tf 50 700 Td (ab) Tj ET BT 0 Tc /F1 10 Tf 64 700 Td (cde) Tj ET BT 0.01 Tc /F1 10 Tf 80.12 700 Td (. Next) Tj ET",
+    );
+    let blocks = text_blocks(&doc, 0).unwrap();
+    let at = blocks.iter().position(|b| b.text == "ab cde").unwrap_or_else(|| panic!("{blocks:?}"));
+    replace_block(&mut doc, 0, at, "cde ab").unwrap();
+    let doc = reopen(&doc);
+    assert!(text_blocks(&doc, 0).unwrap().iter().any(|b| b.text == "cde ab"), "{}", content(&doc));
+    assert!(content(&doc).contains("80.12 700 Td (. Next) Tj ET"), "{}", content(&doc));
+}

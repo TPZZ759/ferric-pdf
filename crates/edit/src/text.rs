@@ -2792,8 +2792,18 @@ fn row_shifts(
         // The row's runs with text: index, where each now starts and ends, and its size.
         let mut placed: Vec<(usize, f64, f64, f64)> = Vec::new();
         let mut old_end = f64::MIN;
+        let mut last = *row.first()?;
         for &li in row {
             let l = lines.get(li)?;
+            // Runs that go on from the row without being the paragraph's (pieces of a word grouped
+            // apart, see `swapped_runs`) move only when the row would otherwise run over them.
+            if !b.lines.contains(&li)
+                && let Some((old, new)) = prev
+                && new - old <= l.size.max(1.0) * 0.15
+            {
+                break;
+            }
+            last = li;
             let at = f0.coords(l.origin.frame.origin).0;
             let (os, oe) = (at + l.origin.frame.u[0], at + l.origin.frame.u[1]);
             let text = changed.iter().find(|c| c.0 == li).map_or(l.text.as_str(), |c| c.1);
@@ -2814,7 +2824,7 @@ fn row_shifts(
             old_end = old_end.max(oe);
         }
         // The row ends no further than its last run could reach.
-        let (&last, (_, end)) = (row.last()?, prev?);
+        let (_, end) = prev?;
         let l = lines.get(last)?;
         let reach = f0.coords(l.origin.frame.origin).0 + line_limit(lines, b, last, crop)?;
         if end > reach + 0.5 {
