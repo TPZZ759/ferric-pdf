@@ -710,3 +710,30 @@ fn a_patch_that_would_split_its_paragraph_lays_it_out_again() {
     assert_eq!(text_blocks(&doc, 0).unwrap().iter().map(|b| b.text.clone()).collect::<Vec<_>>(), ["m l n o"]);
     assert!(text_lines(&doc, 0).unwrap().iter().all(|l| l.font == "F1"));
 }
+
+#[test]
+fn a_euro_typed_into_a_mac_roman_standard_font_is_not_drawn_as_its_currency_sign() {
+    // MacRomanEncoding (ISO 32000-2 Annex D) has `currency` (¤) at 0xDB, where Mac OS Roman put
+    // the euro later: the euro has no code in it, so it goes to a font that has one, and the line
+    // reads back (and draws) "€", not "¤".
+    let mut doc = page_with(
+        r"BT /F1 20 Tf 10 20 Td (Bug\312878026) Tj ET",
+        "<< /Font << /F1 5 0 R >> >>",
+        &["<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /MacRomanEncoding >>".into()],
+    );
+    replace_line(&mut doc, 0, 0, "Bug \u{20AC} 878026").unwrap();
+    let doc = reopen(&doc);
+    let lines = text_lines(&doc, 0).unwrap();
+    let text: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(text.contains('\u{20AC}') && !text.contains('\u{A4}'), "{text:?}: {}", content(&doc));
+    // Nothing is shown in /F1 with the code of its currency sign.
+    let mut font = Vec::new();
+    for op in pdfcraft_content::parse(content(&doc).as_bytes()).ops {
+        if op.is("Tf") {
+            font = op.operands.first().and_then(Object::as_name).map(<[u8]>::to_vec).unwrap_or_default();
+        } else if op.is("Tj") && font == b"F1" {
+            let shown = op.operands.first().and_then(Object::as_string).map(|s| s.bytes.clone()).unwrap_or_default();
+            assert!(!shown.contains(&0xDB), "{}", content(&doc));
+        }
+    }
+}
