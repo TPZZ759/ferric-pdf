@@ -793,6 +793,62 @@ pub(crate) fn thai_digits(line: &mut LineRead) {
     }
 }
 
+/// Full-width commas and full stops between Chinese or Japanese characters read as middle dots
+/// ("春天來了·花兒開了" for "春天來了，花兒開了"; Traditional Chinese sets them in the middle of the
+/// cell, where the middle dot of foreign names is): a mark much taller than wide is a comma, one
+/// bigger than a dot both ways is a full stop, a small round one stays a middle dot.
+pub(crate) fn cjk_stops(line: &mut LineRead) {
+    let width = line.ink.len();
+    if width == 0 || line.rows.len() != width {
+        return;
+    }
+    let shown: Vec<usize> = (0..line.glyphs.len()).filter(|&i| line.glyphs.get(i).is_some_and(|g| !g.is_space())).collect();
+    let h = HEIGHT as f32;
+    let mut set: Vec<(usize, &str)> = Vec::new();
+    for (k, &i) in shown.iter().enumerate() {
+        let Some(g) = line.glyphs.get(i) else { continue };
+        let neighbour = |j: Option<&usize>| j.and_then(|&j| line.glyphs.get(j)).is_some_and(|n| !n.text.is_empty() && n.text.chars().all(square));
+        if g.text != "·" || !neighbour(k.checked_sub(1).and_then(|p| shown.get(p))) || !neighbour(shown.get(k + 1)) {
+            continue;
+        }
+        let dark = |x: usize| line.ink.get(x).is_some_and(|d| *d >= 0.5);
+        let centre = ((g.centre() * width as f32).max(0.0) as usize).min(width - 1);
+        let Some(seed) = (centre.saturating_sub(6)..(centre + 7).min(width)).find(|&x| dark(x)) else { continue };
+        let (mut lo, mut hi) = (seed, seed);
+        while lo > 0 && dark(lo - 1) {
+            lo -= 1;
+        }
+        while hi + 1 < width && dark(hi + 1) {
+            hi += 1;
+        }
+        if (hi + 1 - lo) as f32 > 0.4 * h {
+            continue;
+        }
+        let cols: Vec<&(u8, u8)> = line.rows.get(lo..=hi).unwrap_or(&[]).iter().filter(|r| r.0 <= r.1).collect();
+        let (Some(top), Some(bottom)) = (cols.iter().map(|r| r.0).min(), cols.iter().map(|r| r.1).max()) else { continue };
+        let (wide, tall) = ((hi + 1 - lo) as f32, f32::from(bottom - top) + 1.0);
+        let stop = if wide >= CJK_STOP * h && tall >= CJK_STOP * h {
+            "。"
+        } else if tall >= CJK_COMMA * wide {
+            "，"
+        } else {
+            continue;
+        };
+        set.push((i, stop));
+    }
+    for (i, t) in set {
+        if let Some(g) = line.glyphs.get_mut(i) {
+            g.text = t.into();
+        }
+    }
+}
+
+/// A mark at least this wide and tall (a fraction of the line height) is a full stop, a ring
+/// bigger than a dot; one this many times as tall as it is wide is a comma, with its tail
+/// ([`cjk_stops`]).
+const CJK_STOP: f32 = 0.15;
+const CJK_COMMA: f32 = 1.4;
+
 /// Tamil digits and the letters (with their vowel signs) that print like them.
 const TAMIL_DIGITS: [(&str, &str); 9] =
     [("க", "௧"), ("உ", "௨"), ("ங", "௩"), ("ச", "௪"), ("ரு", "௫"), ("சு", "௬"), ("எ", "௭"), ("அ", "௮"), ("கூ", "௯")];
@@ -1007,7 +1063,8 @@ pub(crate) fn cell_widths(line: &mut LineRead, cell: f32) {
 /// Check boxes in front of their labels ("☐ Family", "☐ Other:"): a square read on its own before
 /// a word is a ballot box (U+2610), not the white square of mathematics (U+25A1, "lemma. □"); and a
 /// lone final-form Hebrew letter on a line with no other Hebrew ("ם Newspaper": the Hebrew pack
-/// reading a box nobody else read) is one too (a final form never stands alone).
+/// reading a box nobody else read) is one too (a final form never stands alone); a tick read alone
+/// before a label on a line with other boxes is a ticked box (U+2611, "☑ Friend").
 pub(crate) fn check_boxes(line: &mut LineRead) {
     use crate::mixed::{Writing, writing};
     let words = word_ranges(&line.glyphs);
@@ -1018,19 +1075,28 @@ pub(crate) fn check_boxes(line: &mut LineRead) {
         let t = text(w);
         !final_form(&t) && t.chars().any(|c| writing(c) == Some(Writing::Hebrew))
     });
-    let mut boxes: Vec<usize> = Vec::new();
+    let mut boxes: Vec<(usize, &str)> = Vec::new();
     for (k, &w) in words.iter().enumerate() {
         let t = text(w);
         let lone_final = !hebrew && final_form(&t);
         // Before a word with letters.
         let label = words.get(k + 1).is_some_and(|&n| text(n).chars().any(char::is_alphabetic));
         if (t == "□" || lone_final) && label {
-            boxes.push(w.0);
+            boxes.push((w.0, "☐"));
         }
     }
-    for i in boxes {
+    // A tick read alone before a label, on a line with other boxes, is a ticked box ("V Individual
+    // ☐ Family": the model reads the tick and not the square around it).
+    let other_boxes = !boxes.is_empty() || words.iter().any(|&w| matches!(text(w).as_str(), "☐" | "☑" | "☒"));
+    for (k, &w) in words.iter().enumerate() {
+        let label = words.get(k + 1).is_some_and(|&n| text(n).chars().any(char::is_alphabetic));
+        if other_boxes && label && matches!(text(w).as_str(), "V" | "v" | "✓" | "✔" | "√") && w.1 == w.0 + 1 {
+            boxes.push((w.0, "☑"));
+        }
+    }
+    for (i, b) in boxes {
         if let Some(g) = line.glyphs.get_mut(i) {
-            g.text = "☐".into();
+            g.text = b.into();
         }
     }
 }
@@ -2349,6 +2415,31 @@ mod tests {
     }
 
     #[test]
+    fn middle_dots_between_chinese_characters_shaped_like_commas_or_full_stops_are_those() {
+        // "了·花" over a 200-pixel cut: the characters' ink at 20-60 and 140-180, the mark at 98-…
+        let line = |mark_wide: usize, top: u8, bottom: u8| {
+            let mut ink = vec![0.0f32; 200];
+            let mut rows = vec![(u8::MAX, 0u8); 200];
+            for x in (20..60).chain(140..180) {
+                ink[x] = 1.0;
+                rows[x] = (4, 44);
+            }
+            for x in 98..98 + mark_wide {
+                ink[x] = 1.0;
+                rows[x] = (top, bottom);
+            }
+            let g = |t: &str, x: f32| Glyph { text: t.into(), fu0: x / 200.0, fu1: (x + 4.0) / 200.0, prob: 0.9 };
+            let glyphs = vec![g("了", 38.0), g("·", 98.0), g("花", 158.0)];
+            LineRead { confidence: 0.9, glyphs, ink, rows, holes: vec![false; 200], ..Default::default() }
+        };
+        for (wide, top, bottom, want) in [(4, 25, 31, "了，花"), (8, 21, 29, "了。花"), (3, 26, 28, "了·花")] {
+            let mut l = line(wide, top, bottom);
+            cjk_stops(&mut l);
+            assert_eq!(text(&l), want);
+        }
+    }
+
+    #[test]
     fn tamil_letters_that_cannot_be_a_word_are_the_digits_that_print_like_them() {
         let line = |t: &str| {
             let glyphs: Vec<Glyph> = t.chars().map(|c| Glyph { text: c.into(), fu0: 0.0, fu1: 0.0, prob: 0.9 }).collect();
@@ -2377,6 +2468,8 @@ mod tests {
             LineRead { confidence: 0.9, glyphs, ..Default::default() }
         };
         for (read, want) in [
+            ("V Individual □ Family", "☑ Individual ☐ Family"),
+            ("V Individual", "V Individual"),
             ("□ Family □ Student", "☐ Family ☐ Student"),
             ("ם Newspaper ☑ Friend ם Internet", "☐ Newspaper ☑ Friend ☐ Internet"),
             // The end of a proof, and Hebrew words, stay as they are.

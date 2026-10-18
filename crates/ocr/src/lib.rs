@@ -753,6 +753,7 @@ impl Ocr {
             rec::add_full_stops(r);
             rec::join_vowel_signs(r);
             rec::check_boxes(r);
+            rec::cjk_stops(r);
             rec::thai_digits(r);
             rec::tamil_digits(r);
             rec::spaced_dashes(r);
