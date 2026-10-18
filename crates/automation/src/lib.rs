@@ -2240,8 +2240,14 @@ fn summary(d: &Document) -> Value {
         "path": d.path,
         "pages": d.info.pages.len(),
         "dirty": d.dirty,
-        "editable": d.read_only_reason.is_none(),
-        "read_only_reason": d.read_only_reason,
+        // Content may be changed: not read-only, and the security settings (if any) allow it.
+        "editable": d.allows_modification(),
+        "read_only_reason": d.modification_refusal(),
+        // What the security settings allow (everything without them, or with the owner password).
+        "allows": {
+            "modify": d.allows_modification(), "fill_forms": d.allows_form_filling(), "annotate": d.allows_annotation(),
+            "assemble": d.allows_assembly(), "print": d.allows_printing(), "copy": d.allows_copying(),
+        },
         "encrypted": d.info.encrypted,
         "undo": d.can_undo(),
         "redo": d.can_redo(),

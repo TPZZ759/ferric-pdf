@@ -646,6 +646,37 @@ impl Document {
         self.editable() && self.permissions().is_none_or(|p| p.modify())
     }
 
+    /// Why the document's content can't be changed: [`Self::read_only_reason`] when it can't be
+    /// edited at all, else its security settings when they forbid changing the content (Table
+    /// 22, bit 4, without the owner password), saying what they still allow. `None` when content
+    /// edits are allowed.
+    pub fn modification_refusal(&self) -> Option<String> {
+        if let Some(why) = &self.read_only_reason {
+            return Some(why.clone());
+        }
+        let p = self.permissions().filter(|p| !p.modify())?;
+        let mut allowed = Vec::new();
+        if p.fill_forms() {
+            allowed.push("filling in form fields");
+        }
+        if p.annotate() {
+            allowed.push("adding and changing comments");
+        }
+        if p.assemble() {
+            allowed.push("page changes (insert, rotate, delete and move pages; bookmarks)");
+        }
+        if p.print() {
+            allowed.push(if p.print_high_quality() { "printing" } else { "printing (low resolution)" });
+        }
+        if p.copy() {
+            allowed.push("copying text and images");
+        }
+        let still = if allowed.is_empty() { "They allow only viewing it.".to_string() } else { format!("They still allow {}.", allowed.join(", ")) };
+        Some(format!(
+            "The document's security settings don't allow changes to its content (editing text, images and pages' content, adding content); open it with the owner password to edit it. {still}"
+        ))
+    }
+
     /// Filling in form fields is allowed (Table 22, bits 6 and 9).
     pub fn allows_form_filling(&self) -> bool {
         self.editable() && self.permissions().is_none_or(|p| p.fill_forms())

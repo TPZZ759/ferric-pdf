@@ -1378,7 +1378,14 @@ fn protecting_through_tools() {
     // Another session: the open password is required, and the restrictions hold.
     let mut b = auto(&dir);
     assert!(matches!(b.call("doc_open", &json!({ "path": "locked.pdf" })), Err(ToolError::Failed(_))));
-    let re = ok(&mut b, "doc_open", json!({ "path": "locked.pdf", "password": "open" }))["doc"].as_u64().unwrap();
+    let opened = ok(&mut b, "doc_open", json!({ "path": "locked.pdf", "password": "open" }));
+    let re = opened["doc"].as_u64().unwrap();
+    // Not editable, and why: the security settings, with what they still allow.
+    assert_eq!(opened["editable"], false, "{opened}");
+    let why = opened["read_only_reason"].as_str().unwrap_or_default();
+    assert!(why.contains("don't allow changes to its content") && why.contains("filling in form fields, adding and changing comments"), "{why}");
+    assert_eq!(opened["allows"], json!({ "modify": false, "fill_forms": true, "annotate": true, "assemble": false, "print": true, "copy": false }));
+    assert_eq!(ok(&mut b, "doc_info", json!({ "doc": re }))["document"]["editable"], false);
     assert!(matches!(b.call("page_delete", &json!({ "doc": re, "pages": [1] })), Err(ToolError::Failed(_))));
     assert!(matches!(b.call("doc_unprotect", &json!({ "doc": re })), Err(ToolError::Failed(_))));
     ok(&mut b, "comment_add", json!({ "doc": re, "page": 1, "type": "note", "at": [10, 10], "contents": "allowed" }));
@@ -1399,7 +1406,9 @@ fn protecting_through_tools() {
     assert!(!dir.join("out.txt").exists() && !dir.join("pages").exists() && !dir.join("out.docx").exists());
     assert_eq!(ok(&mut b, "text_find", json!({ "doc": re, "query": "Page" }))["count"], 3);
     // With the permissions password everything is possible, including removing security.
-    let owner = ok(&mut b, "doc_open", json!({ "path": "locked.pdf", "password": "boss" }))["doc"].as_u64().unwrap();
+    let opened = ok(&mut b, "doc_open", json!({ "path": "locked.pdf", "password": "boss" }));
+    assert_eq!((opened["editable"].as_bool(), opened["read_only_reason"].is_null()), (Some(true), true), "{opened}");
+    let owner = opened["doc"].as_u64().unwrap();
     assert!(ok(&mut b, "text_extract", json!({ "doc": owner }))["pages"][0]["text"].as_str().is_some_and(|t| t.contains("Page")));
     assert_eq!(ok(&mut b, "doc_unprotect", json!({ "doc": owner }))["security"]["protected"], false);
     ok(&mut b, "doc_save", json!({ "doc": owner, "path": "open.pdf" }));
