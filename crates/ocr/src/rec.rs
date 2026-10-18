@@ -918,6 +918,16 @@ pub(crate) fn tamil_digits(line: &mut LineRead) {
 /// Katakana and their half-width forms (U+FF66 to U+FF9D, in this order).
 const KATAKANA: &str = "ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン";
 
+/// The half-width form of a katakana (`None` for anything else).
+pub(crate) fn half_width_kana(c: char) -> Option<char> {
+    KATAKANA.chars().position(|k| k == c).and_then(|p| char::from_u32(0xFF66 + p as u32))
+}
+
+/// Whether `c` is a katakana with a half-width form.
+pub(crate) fn katakana(c: char) -> bool {
+    KATAKANA.contains(c)
+}
+
 /// Whether `c` is a character of the scripts written in square cells: Chinese characters, kana,
 /// Hangul.
 fn square(c: char) -> bool {
@@ -1043,7 +1053,7 @@ pub(crate) fn cell_widths(line: &mut LineRead, cell: f32) {
             let half = match one(i) {
                 Some('7') => Some('ｱ'),
                 Some('I' | 'l' | '1') => Some('ｴ'),
-                Some(c) => KATAKANA.chars().position(|k| k == c).and_then(|p| char::from_u32(0xFF66 + p as u32)),
+                Some(c) => half_width_kana(c),
                 None => None,
             };
             if let Some(h) = half {
@@ -2400,6 +2410,8 @@ mod tests {
         ]);
         let cells = [l.clone()];
         assert_eq!(cell_width(&cells), None, "too few pairs");
+        assert_eq!((half_width_kana('ア'), half_width_kana('ン'), half_width_kana('a')), (Some('ｱ'), Some('ﾝ'), None));
+        assert!(katakana('ヲ') && !katakana('ガ') && !katakana('ｱ'));
         cell_widths(&mut l, 40.0);
         assert_eq!(text(&l), "ｱｲｳｴｵ 全角 ＡＢＣ１２３ ABC1");
         // Without square characters on the line, nothing changes.

@@ -529,6 +529,8 @@ type ListJob = (usize, Vec<(f32, f32)>, mixed::Writing);
 /// A stretch of a line with runs of one letter ([`Ocr::accent_runs`]): its line, its span and the
 /// letters of each run in it.
 type RunJob = (usize, (f32, f32), Vec<Vec<(f32, f32)>>);
+/// A word of katakana cut into half-cell slots ([`Ocr::half_kana`]): its line, its ink, the slots.
+type SlotJob = (usize, (f32, f32), Vec<(f32, f32)>);
 /// Words, each its glyphs.
 type Words = Vec<Vec<rec::Glyph>>;
 
@@ -542,6 +544,10 @@ const MIXED_PAGE: usize = 2;
 /// in line heights, how much room there must be (line heights), how surely a mark between them must
 /// be read, and the most underscores in one run.
 const FILL_REACH: f32 = 30.0;
+/// Half-width katakana slots a word may be cut into ([`Ocr::half_kana`]), and how surely each must
+/// read.
+const HALF_KANA_MAX: usize = 16;
+const HALF_KANA_MIN: f32 = 0.6;
 /// The side bearing of a letter, roughly (ems), for the width of a word's ink ([`line_em`]).
 const SIDE_BEARING: f32 = 0.05;
 const MIN_FILL: f32 = 1.0;
@@ -741,10 +747,13 @@ impl Ocr {
         self.list_letters(img, &crops, &mut reads, &main)?;
         // Spaces blur, compression or low resolution closed up, where the paper between the
         // words is still there.
+        let cell = rec::cell_width(&reads);
+        if let Some(cell) = cell {
+            self.half_kana(img, &crops, &mut reads, &main, cell)?;
+        }
         let mut page_spaces: Vec<usize> = reads.iter().flat_map(rec::read_spaces).collect();
         page_spaces.sort_unstable();
         let page_space = page_spaces.get(page_spaces.len() / 2).map(|&s| s as f32);
-        let cell = rec::cell_width(&reads);
         for r in &mut reads {
             if let Some(cell) = cell {
                 rec::cell_widths(r, cell);
@@ -1088,6 +1097,85 @@ impl Ocr {
                 }
                 line.glyphs.push(rec::Glyph { text, fu0: at(from), fu1: at(to), prob });
                 prev = to as f32;
+            }
+        }
+        Ok(())
+    }
+
+    /// Half-width katakana a line model read fewer of, as full-width ones ("アウ" over the ink of
+    /// "ｱｲｳｴｵ"): where a word of katakana has more ink than its characters fill at full width, the
+    /// ink (with the unread ink next to it) is cut into half-cell slots ([`rec::cell_width`]) and
+    /// each read alone by the main model in katakana; when every slot reads surely, the word is
+    /// those katakana in their half-width forms.
+    fn half_kana(
+        &self,
+        img: &image::Rgb,
+        crops: &[rec::Crop],
+        lines: &mut [rec::LineRead],
+        main: &Arc<rec::Recognizer>,
+        cell: f32,
+    ) -> Result<(), OcrError> {
+        let half = cell / 2.0;
+        let mut jobs: Vec<SlotJob> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let w = l.ink.len() as f32;
+            if w <= 0.0 {
+                continue;
+            }
+            let unread = rec::unread_ink(l);
+            let words = rec::word_ranges(&l.glyphs);
+            for (k, &(a, b)) in words.iter().enumerate() {
+                let glyphs = l.glyphs.get(a..b).unwrap_or(&[]);
+                let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else { continue };
+                if !glyphs.iter().all(|g| g.text.chars().count() == 1 && g.text.chars().all(rec::katakana)) {
+                    continue;
+                }
+                let left = k.checked_sub(1).and_then(|p| words.get(p)).and_then(|&(_, e)| l.glyphs.get(e.checked_sub(1)?)).map_or(0.0, |g| g.fu1);
+                let right = words.get(k + 1).and_then(|&(s, _)| l.glyphs.get(s)).map_or(1.0, |g| g.fu0);
+                let mut r = ((first.fu0 - half / w).max(left), (last.fu1 + half / w).min(right));
+                for u in &unread {
+                    if u.0 <= r.1 && u.1 >= r.0 {
+                        r = (r.0.min(u.0).max(left), r.1.max(u.1).min(right));
+                    }
+                }
+                let dark: Vec<usize> = ((r.0 * w) as usize..(r.1 * w) as usize).filter(|&x| l.ink.get(x).is_some_and(|d| *d >= 0.5)).collect();
+                let (Some(&x0), Some(&x1)) = (dark.first(), dark.last()) else { continue };
+                let extent = (x1 + 1 - x0) as f32;
+                let slots = (extent / half).round() as usize;
+                // More ink than the characters read fill at full width.
+                if slots <= glyphs.len() * 2 || slots > HALF_KANA_MAX {
+                    continue;
+                }
+                let step = extent / slots as f32;
+                let spans: Vec<(f32, f32)> =
+                    (0..slots).map(|s| ((x0 as f32 + s as f32 * step) / w, (x0 as f32 + (s + 1) as f32 * step) / w)).collect();
+                jobs.push((i, (x0 as f32 / w, (x1 + 1) as f32 / w), spans));
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let mask = main.mask(|s| s.chars().count() == 1 && s.chars().all(rec::katakana));
+        let parts: Vec<Part> = jobs.iter().flat_map(|(i, _, spans)| spans.iter().map(move |s| (*i, *s))).collect();
+        let mut reads = Self::read_alone(main, img, crops, lines, &parts, &mask)?.into_iter();
+        for (i, span, spans) in jobs {
+            let alone: Vec<Option<(String, f32)>> = spans.iter().map(|_| reads.next().flatten()).collect();
+            let Some(line) = lines.get_mut(i) else { continue };
+            let sure = alone.iter().all(|a| a.as_ref().is_some_and(|(_, p)| *p >= HALF_KANA_MIN));
+            if !sure {
+                continue;
+            }
+            let word: Vec<rec::Glyph> = spans
+                .iter()
+                .zip(&alone)
+                .filter_map(|(&(a, b), r)| {
+                    let (t, p) = r.as_ref()?;
+                    let c = t.chars().next().and_then(rec::half_width_kana)?;
+                    Some(rec::Glyph { text: c.to_string(), fu0: (a + b) / 2.0 - 1e-3, fu1: (a + b) / 2.0 + 1e-3, prob: *p })
+                })
+                .collect();
+            if word.len() == spans.len() {
+                *line = mixed::rebuild(line, span, &[word]);
             }
         }
         Ok(())
