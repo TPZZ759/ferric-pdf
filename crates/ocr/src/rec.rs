@@ -585,9 +585,12 @@ pub(crate) fn split_at_gaps_on(line: &mut LineRead, page_space: Option<f32>) {
         if both(&cjk) || both(&thai) || both(&|c: char| c.is_numeric()) {
             continue;
         }
-        // Never before closing punctuation, after opening punctuation or a currency sign.
+        // Never before closing punctuation, after opening punctuation, nor after a currency sign
+        // before its number (two signs side by side are two words: "€ £").
+        let currency = |t: &str| t.ends_with(['$', '£', '€', '¥', '₹', '₩', '₽', '฿', '#']);
         if b.text.starts_with([',', '.', ';', ':', '!', '?', ')', ']', '}', '%', '\'', '’', '»', '、', '。', '，'])
-            || a.text.ends_with(['(', '[', '{', '«', '‘', '$', '£', '€', '¥', '₹', '₩', '₽', '฿', '#', '@'])
+            || a.text.ends_with(['(', '[', '{', '«', '‘', '@'])
+            || (currency(&a.text) && !b.text.starts_with(['$', '£', '€', '¥', '₹', '₩', '₽', '฿']))
         {
             continue;
         }
@@ -2292,6 +2295,10 @@ mod tests {
         assert_eq!(read_spaces(&dots), [16]);
         split_at_gaps_on(&mut dots, None);
         assert_eq!(text(&dots), "word x · T");
+        // Two currency signs side by side are two words; a sign before its number is not.
+        let mut signs = inked(&[("©", 0), (" ", 16), ("€", 30), ("£", 60), (" ", 76), ("$", 90), ("4", 104), ("5", 118)]);
+        split_at_gaps_on(&mut signs, None);
+        assert_eq!(text(&signs), "© € £ $45");
     }
 
     #[test]
