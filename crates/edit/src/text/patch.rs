@@ -1183,6 +1183,70 @@ type Fitted = (f64, Vec<(usize, f64)>);
 /// on from the one before move with it; runs placed where they are (Td, Tm, …) stay; runs left
 /// empty take no room. `Err((op, by))` when the run of operator `op` grew into text placed after it,
 /// by `by` (user space).
+/// A `TJ` adjustment of at least this many thousandths of an em between two strings is a word
+/// space (a justified line's), not kerning.
+const WORD_GAP: f64 = 200.0;
+/// The most of its width a word space gives up so that a patched line still fits its column.
+const GAP_SHARE: f64 = 0.4;
+
+/// Narrow the word spaces of a line spaced out to its column's edge (justified with `TJ`
+/// adjustments between words, as TeX sets it) by `excess` together (user-space length along the
+/// line), each in proportion to its width and none by more than [`GAP_SHARE`] of it: in the
+/// line's operators as patched (`edits`), else as the page draws them (`ops`). `false`, nothing
+/// changed, when the line has no such spaces or they can't take that much.
+pub(super) fn tighten_gaps(edits: &mut HashMap<usize, Vec<Op>>, line: &TextLine, ops: &[Op], by_op: &HashMap<usize, &Shown>, excess: f64) -> bool {
+    if !(excess.is_finite() && excess > 0.0) || line.vertical {
+        return false;
+    }
+    // Each space: its operator, the index of the `TJ` in the operator's patched list, its index
+    // in the array, its number, and the user-space length of a thousandth there.
+    let mut gaps: Vec<(usize, usize, usize, f64, f64)> = Vec::new();
+    let mut drawn: HashMap<usize, Vec<Op>> = HashMap::new();
+    for &oi in &line.ops {
+        let Some(s) = by_op.get(&oi) else { continue };
+        let Some(list) = edits.get(&oi).cloned().or_else(|| ops.get(oi).filter(|o| o.is("TJ")).map(|o| vec![o.clone()])) else { continue };
+        let unit = s.state.size * s.state.scale * s.frame.kx / 1000.0;
+        if s.vertical || !(unit.is_finite() && unit > 0.0) {
+            continue;
+        }
+        for (k, op) in list.iter().enumerate() {
+            // After a font or scaling change inside the patched operator the run's unit no
+            // longer holds.
+            if op.is("Tf") || op.is("Tz") {
+                break;
+            }
+            let Some(items) = op.operands.first().and_then(Object::as_array).filter(|_| op.is("TJ")) else { continue };
+            for (j, item) in items.iter().enumerate() {
+                let string_at = |i: Option<usize>| i.and_then(|i| items.get(i)).is_some_and(|x| x.as_string().is_some());
+                if let Some(n) = item.as_f64().filter(|n| *n <= -WORD_GAP && string_at(j.checked_sub(1)) && string_at(j.checked_add(1))) {
+                    gaps.push((oi, k, j, n, unit));
+                }
+            }
+        }
+        drawn.insert(oi, list);
+    }
+    let room: f64 = gaps.iter().map(|g| -g.3 * GAP_SHARE * g.4).sum();
+    if gaps.is_empty() || !room.is_finite() || room < excess {
+        return false;
+    }
+    let share = GAP_SHARE * excess / room;
+    let mut changed = std::collections::BTreeSet::new();
+    for (oi, k, j, n, _) in gaps {
+        if let Some(Object::Array(items)) = drawn.get_mut(&oi).and_then(|v| v.get_mut(k)).and_then(|op| op.operands.first_mut())
+            && let Some(slot) = items.get_mut(j)
+        {
+            *slot = Object::Real(n * (1.0 - share));
+            changed.insert(oi);
+        }
+    }
+    for oi in changed {
+        if let Some(list) = drawn.remove(&oi) {
+            edits.insert(oi, list);
+        }
+    }
+    true
+}
+
 fn fits(
     line: &TextLine,
     ops: &[Op],

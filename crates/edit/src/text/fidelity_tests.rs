@@ -124,6 +124,29 @@ fn dump_edit_from_env() {
         };
         println!("patch_line: {why}");
     }
+    let in_place = in_place_changes(&lines, b, &text, p.crop(&doc), &ops);
+    println!(
+        "in_place_changes: {:?}",
+        in_place.as_ref().map(|c| c.iter().map(|(l, t, limit)| (*l, t.chars().take(60).collect::<String>(), *limit)).collect::<Vec<_>>())
+    );
+    if let Some(changes) = &in_place {
+        for (li, t, limit) in changes {
+            let why = match patch::patch_line(&lines[*li], t, &ops, &shown, &cx, &mut |_, _| None) {
+                Ok(patch::Patch::Same) => "same".to_string(),
+                Ok(patch::Patch::Ops { right, edits }) => format!("ops {} right {right:?} limit {limit}", edits.len()),
+                Err(e) => e.to_string(),
+            };
+            println!("patch_line {li}: {why}");
+        }
+        let mut d = doc.clone();
+        let swapped = swapped_runs(&mut d, page, &lines, b, changes, p.crop(&doc)).map(|e| e.is_some());
+        let regrouped = group_blocks(&text_lines(&d, page).unwrap()).iter().any(|a| a.text == text);
+        println!("swapped_runs: {swapped:?}, keeps the paragraph: {regrouped}");
+        let mut d = doc.clone();
+        let patched = patched_lines(&mut d, page, &lines, changes).map(|e| e.is_some());
+        let regrouped = group_blocks(&text_lines(&d, page).unwrap()).iter().any(|a| a.text == text);
+        println!("patched_lines: {patched:?}, keeps the paragraph: {regrouped}");
+    }
     println!("result: {:?}", replace_block(&mut doc, page, para, &text));
     dump(&doc, "after");
 }
@@ -736,4 +759,27 @@ fn a_euro_typed_into_a_mac_roman_standard_font_is_not_drawn_as_its_currency_sign
             assert!(!shown.contains(&0xDB), "{}", content(&doc));
         }
     }
+}
+
+#[test]
+fn a_word_hyphenated_across_justified_rows_is_retyped_in_place_and_its_rows_keep_their_edges() {
+    // TeX sets justified rows with word spaces as TJ adjustments. "ac-" + "tual" reversed gives
+    // the first row "la-" and the second "utca", wider than "tual": the second row takes that in
+    // its own word spaces and still ends where it did; no row is laid out again.
+    let mut doc = helvetica_page(
+        "BT /F1 10 Tf 72 700 Td [(generates) -374 (machine) -375 (code) -374 (on) -374 (the) -375 (ac-)] TJ 0 -12 Td \
+         [(tual) -331 (dynamic) -331 (types) -331 (occurring) -331 (on) -331 (each)] TJ 0 -12 Td [(path.)] TJ ET",
+    );
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    let before = text_lines(&doc, 0).unwrap();
+    let new = blocks[0].text.replace("actual", "lautca");
+    replace_block(&mut doc, 0, 0, &new).unwrap();
+    let doc = reopen(&doc);
+    let after = text_lines(&doc, 0).unwrap();
+    let texts: Vec<&str> = after.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, ["generates machine code on the la-", "utca dynamic types occurring on each", "path."], "{}", content(&doc));
+    assert!(after[1].rect[2] <= before[1].rect[2] + 0.05, "{:?} -> {:?}", before[1].rect, after[1].rect);
+    assert_eq!(text_blocks(&doc, 0).unwrap()[0].text, new);
+    assert!(content(&doc).contains("[(path.)] TJ"), "{}", content(&doc));
 }

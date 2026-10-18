@@ -2368,23 +2368,38 @@ fn patched_runs(
     let mut edits: HashMap<usize, Vec<Op>> = HashMap::new();
     // Where each changed line now ends (along its baseline from its start), by its first operator.
     let mut ends: HashMap<usize, f64> = HashMap::new();
+    let by_op: HashMap<usize, &Shown> = shown.iter().map(|s| (s.op, s)).collect();
     for (target, limit, line, result) in outcome {
-        let (line_edits, right) = match result {
+        let (mut line_edits, mut right) = match result {
             Err(_) => return refuse(doc),
             Ok(patch::Patch::Same) => continue,
             Ok(patch::Patch::Ops { edits, right }) => (edits, right),
         };
+        // A copy may grow as far past its own end as the line may past its end.
+        let limit = limit.map(|l| l - target.origin.frame.u[1] + line.origin.frame.u[1]);
+        // A line spaced out to its column's edge (justified with word spaces of its own) takes
+        // growth in those spaces, as a typesetter would, and still ends where it did (else at
+        // least where it may reach); a line that can't is laid out again.
+        let own_end = line.origin.frame.u[1];
+        if let Some(r) = right
+            && r > own_end + 0.01
+            && patch::tighten_gaps(&mut line_edits, line, &ops, &by_op, r - own_end)
+        {
+            right = Some(own_end);
+        }
+        if let (Some(limit), Some(r)) = (limit, right)
+            && r > limit
+        {
+            let excess = r - limit + 0.01;
+            if !patch::tighten_gaps(&mut line_edits, line, &ops, &by_op, excess) {
+                return refuse(doc);
+            }
+            right = Some(r - excess);
+        }
         if std::ptr::eq(target, line)
             && let (Some(r), Some(first)) = (right, line.ops.first())
         {
             ends.insert(*first, r);
-        }
-        // A copy may grow as far past its own end as the line may past its end.
-        let limit = limit.map(|l| l - target.origin.frame.u[1] + line.origin.frame.u[1]);
-        if let (Some(limit), Some(right)) = (limit, right)
-            && right > limit
-        {
-            return refuse(doc);
         }
         for (op, v) in line_edits {
             if edits.insert(op, v).is_some() {
@@ -2397,7 +2412,6 @@ fn patched_runs(
         return Ok(Some(LineEdit { substituted: None }));
     }
     if let Some((b, crop)) = respace {
-        let by_op: HashMap<usize, &Shown> = shown.iter().map(|s| (s.op, s)).collect();
         let changed: Vec<(usize, &str)> = changes.iter().map(|c| (c.0, c.1)).collect();
         let Some(shifts) = row_shifts(lines, b, crop, &changed, &ends, &ops) else { return refuse(doc) };
         for (li, dx) in shifts {
@@ -2893,11 +2907,10 @@ fn block_tokens(lines: &[TextLine], b: &TextBlock) -> Option<(Vec<BlockChar>, Ve
         let row_chars = row_chars.get(first..last.max(first)).unwrap_or_default();
         if r > 0 {
             if text.last().is_some_and(|c| c.0 == '-') {
+                // The word joined across the rows belongs to neither (its characters come from
+                // both runs), but each character keeps its place: retyped in place, each row
+                // takes its share of the new word and keeps its hyphen.
                 text.pop();
-                // The word joined across the rows belongs to neither.
-                for c in text.iter_mut().rev().take_while(|c| !c.0.is_whitespace()) {
-                    c.1 = None;
-                }
             } else {
                 text.push((' ', None));
             }
