@@ -1514,3 +1514,54 @@ fn initial_zoom_option_is_applied_before_the_first_viewport_layout() {
         assert_eq!(h.state().views[0].zoom, percent as f32 / 100.0);
     }
 }
+
+#[test]
+fn control_double_click_selects_a_word_and_held_modifiers_reach_shortcuts() {
+    // Frames of 1/20 s, as a running app's are short: two clicks fit in the double-click time.
+    let slot: Arc<Mutex<Option<ControlClient>>> = Arc::default();
+    let s = slot.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(0.05).build_eframe(move |cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        *s.lock().unwrap() = Some(app.attach_control(&cc.egui_ctx));
+        app.open_bytes("doc.pdf", None, fixture(1)).unwrap();
+        app
+    });
+    h.run_steps(4);
+    let c = slot.lock().unwrap().take().unwrap();
+    ok(&mut h, &c, "ui.command", json!({ "id": "edit.edit_text" }));
+    for _ in 0..20 {
+        h.step();
+    }
+    let state = ok(&mut h, &c, "ui.state", json!({}));
+    let page = state["active"]["pages_on_screen"][0]["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    let k = (page[2] - page[0]) / 200.0;
+    let line = h.state().session.get(h.state().views[0].id).unwrap().text_lines(0)[0].clone();
+    // "Page" is the first two-thirds of "Page 1"; user space has y up.
+    let (x, y) = (page[0] + (line.rect[0] + (line.rect[2] - line.rect[0]) * 0.3) * k, page[1] + (300.0 - (line.rect[1] + line.rect[3]) / 2.0) * k);
+    let clicked = ok(&mut h, &c, "ui.click", json!({ "x": x, "y": y, "count": 2 }));
+    assert_eq!(clicked["count"], 2);
+    // The editor places the selection once the engine has measured the paragraph.
+    for _ in 0..300 {
+        h.step();
+        if !h.state().render_pending() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for _ in 0..4 {
+        h.step();
+    }
+    let editor = ok(&mut h, &c, "ui.state", json!({}))["active"]["text_editor"].clone();
+    assert_eq!(editor["selection"], "Page", "{editor}");
+    ok(&mut h, &c, "ui.type", json!({ "text": "Leaf" }));
+    // Ctrl/Cmd+Enter applies: the modifier is held while the key is pressed.
+    ok(&mut h, &c, "ui.key", json!({ "key": "Enter", "modifiers": ["command"] }));
+    for _ in 0..10 {
+        h.step();
+    }
+    assert!(h.state().views[0].line_editor.is_none(), "applied");
+    let lines = h.state().session.get(h.state().views[0].id).unwrap().text_lines(0);
+    assert_eq!(lines[0].text, "Leaf 1");
+    assert!(call(&mut h, &c, "ui.click", json!({ "x": x, "y": y, "count": 4 })).is_err(), "count is 1 to 3");
+}
