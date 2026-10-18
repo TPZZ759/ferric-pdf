@@ -2,7 +2,8 @@
 //!
 //! [`build`] draws a normal appearance (`/AP /N`) from the annotation dictionary alone, so the
 //! same code serves new comments and restyled ones. Drawings are in page space with
-//! `/BBox = /Rect` (identity matrix), except note icons, which are drawn in a 20 × 20 box.
+//! `/BBox = /Rect` (identity matrix), except note icons, which are drawn in a 20 × 20 box, and
+//! geometry that `/Rect` misses, which is drawn in the box it covers ([`fallback_rect`]).
 //! It returns `None` for anything it cannot draw faithfully (cloudy borders, unknown line
 //! endings, indirect geometry), so callers never replace an appearance with a worse one.
 //!
@@ -155,6 +156,54 @@ fn nums(d: &Dict, key: &[u8]) -> Option<Vec<f64>> {
     d.get(key)?.as_array()?.iter().map(|o| o.as_f64()).collect()
 }
 
+/// The box an annotation's drawing covers, from its geometry (`/L`, `/Vertices`, `/InkList` or
+/// `/QuadPoints`) and padded for its stroke and line endings; `None` for other subtypes and
+/// unusable geometry.
+fn geometry_box(d: &Dict) -> Option<[f64; 4]> {
+    let w = border_width(d);
+    let ends = d.get(b"LE").is_some_and(|le| le.as_array().is_some_and(|a| a.iter().any(|e| e.as_name().is_some_and(|e| e != b"None"))));
+    let pad = w + if ends { arrow_size(w) } else { 0.0 };
+    let (pts, pad) = match d.name(b"Subtype")? {
+        b"Line" => (nums(d, b"L").filter(|l| l.len() == 4)?, pad),
+        b"PolyLine" => (nums(d, b"Vertices")?, pad),
+        b"Polygon" => (nums(d, b"Vertices")?, pad + 2.0 * cloud_radius(w)),
+        b"Ink" => {
+            let mut pts = Vec::new();
+            for stroke in d.get(b"InkList")?.as_array()? {
+                let s: Vec<f64> = stroke.as_array()?.iter().map(Object::as_f64).collect::<Option<_>>()?;
+                pts.extend(s.as_chunks::<2>().0.iter().flatten());
+            }
+            (pts, w)
+        }
+        b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly" => (nums(d, b"QuadPoints")?, 2.0),
+        _ => return None,
+    };
+    if pts.len() < 2 || !pts.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for p in pts.as_chunks::<2>().0 {
+        b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+    }
+    Some([b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad])
+}
+
+/// The rectangle to draw an annotation in when its `/Rect` misses what it draws: the box its
+/// geometry covers ([`geometry_box`]) when `/Rect` is missing, unusable or doesn't overlap it at
+/// all. A drawing is clipped to its `/BBox`, so such an annotation would otherwise not show,
+/// while other viewers draw it where its geometry is (pdf.js falls back to the same box, as
+/// Acrobat does; `issue13447.pdf` has Lines, Ink and text markup whose `/Rect` is transposed).
+/// `None` when `/Rect` overlaps the geometry, or the subtype draws from `/Rect` alone.
+pub fn fallback_rect(d: &Dict) -> Option<[f64; 4]> {
+    let g = geometry_box(d)?;
+    let rect = nums(d, b"Rect").filter(|r| r.len() == 4 && r.iter().all(|x| x.is_finite()));
+    let overlaps = rect.is_some_and(|r| {
+        let r = [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])];
+        r[0] < g[2] && g[0] < r[2] && r[1] < g[3] && g[1] < r[3]
+    });
+    (!overlaps).then_some(g)
+}
+
 /// `/C`-style colour arrays: none (transparent), gray, RGB or CMYK.
 fn color(d: &Dict, key: &[u8]) -> Option<Option<Rgb>> {
     let c = match d.get(key) {
@@ -292,8 +341,14 @@ pub fn build(d: &Dict) -> Option<Stream> {
         return None;
     }
     let subtype = d.name(b"Subtype")?.to_vec();
-    let rect = nums(d, b"Rect").filter(|r| r.len() == 4)?;
-    let rect = [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])];
+    let rect = match fallback_rect(d) {
+        // The caller moves `/Rect` there too ([`fallback_rect`]).
+        Some(r) => r,
+        None => {
+            let rect = nums(d, b"Rect").filter(|r| r.len() == 4)?;
+            [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])]
+        }
+    };
     // Cloudy borders (§12.5.4) are drawn for polygons only.
     let cloudy = d.get(b"BE").and_then(|b| b.as_dict()).is_some_and(|b| b.name(b"S") == Some(b"C"));
     if cloudy && subtype != b"Polygon" {

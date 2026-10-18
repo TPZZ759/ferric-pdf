@@ -774,6 +774,19 @@ fn display_bytes(editor: Option<&mut Editor>, bytes: &Arc<Vec<u8>>) -> Arc<Vec<u
     write_incremental(&display, &SaveOptions::default()).map(Arc::new).unwrap_or_else(|_| bytes.clone())
 }
 
+/// The file `bytes` (opened with `password`, user or owner, if given) as a [`Session`] displays
+/// it, for renderers that draw a file without opening it in a session (`pdfcraft-cli render`):
+/// the same appearances, drawn in memory only, for comments that have none, so every path draws
+/// them alike. A file the object layer can't read is returned as it is, as a session shows it.
+pub fn display_file(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Arc<Vec<u8>> {
+    let shown = guard(|| {
+        let cos = pdfcraft_cos::Document::open_with_password(bytes.clone(), password).ok()?;
+        let display = pdfcraft_annot::with_missing_appearances(&cos)?;
+        write_incremental(&display, &SaveOptions::default()).ok().map(Arc::new)
+    });
+    shown.ok().flatten().unwrap_or(bytes)
+}
+
 fn render_threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8) - 1
 }

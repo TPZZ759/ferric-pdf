@@ -1319,6 +1319,9 @@ fn build_appearance(doc: &Document, d: &Dict) -> Option<Stream> {
 fn apply_appearance(doc: &mut Document, r: ObjRef, d: &Dict, stream: Stream) -> Result<(), AnnotError> {
     // Characters the standard fonts can't draw came out as `?`: mark the annotation with the first.
     let missing = appearance::undrawable_text(d).map(|(_, c)| c);
+    // Drawn where its geometry is, as its `/Rect` missed it: the rectangle follows, so the
+    // drawing is placed unscaled and the annotation is found where it shows.
+    let moved = appearance::fallback_rect(d);
     let ap = doc.add(Object::Stream(stream));
     // A copy (a shared /AP is left alone) that keeps unknown entries; the old down and rollover
     // appearances would show the previous look on press or hover, so they go with the old /N.
@@ -1329,6 +1332,9 @@ fn apply_appearance(doc: &mut Document, r: ObjRef, d: &Dict, stream: Stream) -> 
     doc.update_dict(r, |d| {
         d.set(b"AP".to_vec(), Object::Dict(apd));
         d.remove(b"AS");
+        if let Some(r) = moved {
+            d.set(b"Rect".to_vec(), Object::Array(r.iter().map(|x| Object::Real(*x)).collect()));
+        }
         pdfcraft_fonts::set_undrawn_mark(d, missing);
     })?;
     Ok(())

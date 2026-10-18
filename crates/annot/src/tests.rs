@@ -908,6 +908,63 @@ fn comments_without_appearances_get_one_for_display_only() {
     assert!(with_missing_appearances(&complete).is_none());
 }
 
+/// `issue13447.pdf`: markup annotations without `/AP` whose `/Rect` misses their geometry
+/// (transposed) are drawn where the geometry is, in a `/BBox` that covers it, and the display
+/// copy's `/Rect` follows; one whose `/Rect` covers its geometry keeps drawing in it. The
+/// document itself keeps its rectangles.
+#[test]
+fn markup_whose_rect_misses_its_geometry_is_drawn_where_the_geometry_is() {
+    let doc = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] >>",
+        b"<< /Type /Annot /Subtype /Line /Rect [216.94 369 138.38 461.25] /L [141.38 372 213.94 458.25] /C [0 0 1] /BS << /W 6 >> /LE [/None /None] >>",
+        b"<< /Type /Annot /Subtype /Line /Rect [598.31 146.63 537 316.13] /L [176.63 45 177.94 154.5] /C [0 0 1] /BS << /W 6 >> /LE [/None /ClosedArrow] >>",
+        b"<< /Type /Annot /Subtype /PolyLine /Rect [667.5 250.69 567.75 344.44] /Vertices [250.69 44.25 350.44 93.75 285.19 138] /C [0 0 1] /BS << /W 2 >> >>",
+        b"<< /Type /Annot /Subtype /Ink /Rect [237.25 260.56 152 313.56] /InkList [[260.56 374.75 280.69 405.88 304.62 393.38 288.69 452]] /C [0 0 1] /BS << /W 4 >> >>",
+        b"<< /Type /Annot /Subtype /Highlight /Rect [335.1 370.83 324.6 471.78] /QuadPoints [370.83 287.4 471.78 287.4 370.83 276.9 471.78 276.9] /C [1 1 0] >>",
+        b"<< /Type /Annot /Subtype /StrikeOut /QuadPoints [392.79 179.6 468.32 179.6 392.79 169.1 468.32 169.1] /C [1 0 0] >>",
+        b"<< /Type /Annot /Subtype /Square /Rect [598.31 146.63 537 316.13] /C [0 0 1] >>",
+    ]);
+    let bbox = |doc: &Document, d: &Dict| -> Vec<f64> {
+        let n = d.get(b"AP").map(|a| doc.resolve(a)).and_then(|a| a.as_dict().and_then(|a| a.reference(b"N"))).expect("has /AP /N");
+        let obj = doc.get(n);
+        let Object::Stream(s) = &*obj else { panic!("AP is not a stream") };
+        s.dict.get(b"BBox").unwrap().as_array().unwrap().iter().map(|o| o.as_f64().unwrap()).collect()
+    };
+    let covers = |b: &[f64], x: f64, y: f64| b[0] <= x && x <= b[2] && b[1] <= y && y <= b[3];
+    let display = with_missing_appearances(&doc).expect("all of them need an appearance");
+    let (before, shown) = (list(&doc, 0), list(&display, 0));
+    // In its /Rect: drawn there, unchanged.
+    assert!(appearance::fallback_rect(&before[0]).is_none());
+    assert_eq!(bbox(&display, &shown[0]), [138.38, 369.0, 216.94, 461.25]);
+    assert_eq!(rect(&shown[0]), rect(&before[0]));
+    // Outside it: the drawing covers the geometry (and the arrowhead), and /Rect is that box.
+    let geometry: [&[f64]; 5] = [
+        &[176.63, 45.0, 177.94, 154.5],
+        &[250.69, 44.25, 350.44, 93.75, 285.19, 138.0],
+        &[260.56, 374.75, 280.69, 405.88, 304.62, 393.38, 288.69, 452.0],
+        &[370.83, 287.4, 471.78, 287.4, 370.83, 276.9, 471.78, 276.9],
+        &[392.79, 179.6, 468.32, 179.6, 392.79, 169.1, 468.32, 169.1],
+    ];
+    for (i, pts) in geometry.iter().enumerate() {
+        let (d, s) = (&before[i + 1], &shown[i + 1]);
+        let b = bbox(&display, s);
+        assert_eq!(Some(b.clone()), appearance::fallback_rect(d).map(Vec::from), "annotation {i}");
+        assert!(pts.as_chunks::<2>().0.iter().all(|p| covers(&b, p[0], p[1])), "annotation {i}: {b:?} covers {pts:?}");
+        assert_eq!(rect(s), b, "annotation {i}: the display copy's /Rect is where it draws");
+    }
+    let arrow_tip = before[1].get(b"L").unwrap().as_array().unwrap().iter().map(|o| o.as_f64().unwrap()).collect::<Vec<_>>();
+    let b = bbox(&display, &shown[1]);
+    assert!(b[3] >= arrow_tip[3] + appearance::arrow_size(6.0) / 2.0, "room for the arrowhead: {b:?}");
+    // A shape drawn from /Rect alone keeps it, wherever it is.
+    assert!(appearance::fallback_rect(&before[6]).is_none());
+    assert_eq!(rect(&shown[6]), rect(&before[6]));
+    // The document itself is untouched.
+    assert!(before.iter().all(|d| d.get(b"AP").is_none()));
+    assert_eq!(rect(&list(&doc, 0)[1]), [598.31, 146.63, 537.0, 316.13]);
+}
+
 fn line_dict(coords: [f64; 4], ending: &str) -> pdfcraft_cos::Dict {
     let mut d = pdfcraft_cos::Dict::new();
     d.set(b"Subtype".to_vec(), Object::name("Line"));
