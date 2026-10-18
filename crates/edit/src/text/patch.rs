@@ -127,6 +127,13 @@ pub(super) fn positions(op: &Op) -> bool {
     matches!(op.op.as_slice(), b"Td" | b"TD" | b"Tm" | b"T*" | b"'" | b"\"" | b"BT" | b"ET")
 }
 
+/// Whether the next operator after `oi` that shows text (in the same text object) is drawn on
+/// from where `oi` ends: no operator placing text comes between them.
+fn flows_on_after(ops: &[Op], oi: usize) -> bool {
+    let rest = ops.get(oi.saturating_add(1)..).unwrap_or_default();
+    rest.iter().find(|op| positions(op) || op.is("Tj") || op.is("TJ")).is_some_and(|op| op.is("Tj") || op.is("TJ"))
+}
+
 fn marked_content(op: &Op) -> bool {
     matches!(op.op.as_slice(), b"BDC" | b"BMC" | b"EMC")
 }
@@ -420,9 +427,16 @@ pub(super) fn patch_line(
     // Words rearranged (two swapped): the shortest edit script keeps one of them and moves the
     // other into a run it wasn't in, which may not fit there. Set word for word in place instead,
     // each word in the run of the one it replaces.
-    match (first, in_place(&a, &b)) {
+    let result = match (first, in_place(&a, &b)) {
         (Err(e), Some(again)) if again != steps => patch_steps(line, ops, shown, cx, fallback, &by_op, &tokens, &again).map_err(|_| e),
         (result, _) => result,
+    };
+    // A word drawn a glyph per placed operator (kerned by moves) and retyped with as many letters,
+    // whose new letters set together don't fit before what follows: each new letter takes the
+    // place of the old one, and nothing else moves.
+    match result {
+        Err(e) if !bidi => patch_slots(line, new, ops, shown, &by_op).map_err(|_| e),
+        result => result,
     }
 }
 
@@ -821,8 +835,25 @@ fn patch_steps(
             }
             leads.insert(oi, now.iter().take_while(|u| matches!(u.kind, Kind::Number(_))).map(|u| u.adv).sum());
             let before: Vec<&Unit> = units.iter().filter(|u| u.op == oi && !matches!(u.kind, Kind::Join)).collect();
+            let old: f64 = before.iter().map(|u| u.adv).sum();
+            olds.insert(oi, old);
+            // An operator whose glyphs all went to the new word's (a word drawn a glyph per placed
+            // operator, retyped into its first) while the text after it flows on from where it ended:
+            // it keeps its advance as a move, so that text stays where it was.
+            let glyph = |u: &&Unit| matches!(u.kind, Kind::Glyph(_));
+            if !now.iter().any(glyph)
+                && before.iter().any(glyph)
+                && flows_on_after(ops, oi)
+                && ops.get(oi).is_some_and(|op| op.is("Tj") || op.is("TJ"))
+                && let Some(s) = by_op.get(&oi).filter(|s| !s.vertical)
+                && let Some(n) = (Run { shown: s }).number_for(old * s.frame.kx)
+            {
+                advances.insert(oi, Some(old));
+                blank.insert(oi);
+                edits.insert(oi, vec![Op::new("TJ", vec![Object::Array(vec![Object::Real(n)])])]);
+                continue;
+            }
             advances.insert(oi, (!now.is_empty()).then(|| now.iter().map(|u| u.adv).sum()));
-            olds.insert(oi, before.iter().map(|u| u.adv).sum());
             if same_units(&before, &now) {
                 continue;
             }

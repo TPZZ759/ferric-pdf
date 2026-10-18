@@ -146,6 +146,18 @@ fn dump_edit_from_env() {
         let patched = patched_lines(&mut d, page, &lines, changes).map(|e| e.is_some());
         let regrouped = group_blocks(&text_lines(&d, page).unwrap()).iter().any(|a| a.text == text);
         println!("patched_lines: {patched:?}, keeps the paragraph: {regrouped}");
+        if !regrouped {
+            let after = text_lines(&d, page).unwrap();
+            for (i, a) in group_blocks(&after).iter().enumerate().filter(|(_, a)| a.rect[1] < b.rect[3] + 2.0 && a.rect[3] > b.rect[1] - 2.0) {
+                println!("  patched paragraph {}: {:?} rows {:?}", i + 1, a.text, a.rows);
+                for row in &a.rows {
+                    for li in row {
+                        let l = &after[*li];
+                        println!("     {li} {:?} rect {:?} font {}", l.text, l.rect, l.font);
+                    }
+                }
+            }
+        }
     }
     println!("result: {:?}", replace_block(&mut doc, page, para, &text));
     dump(&doc, "after");
@@ -818,4 +830,19 @@ fn a_list_item_whose_bullet_was_moved_to_its_end_stays_an_item_of_its_own() {
     replace_block(&mut doc, 0, 1, "222 \u{2022}").unwrap();
     let doc = reopen(&doc);
     assert_eq!(texts(&doc), ["\u{2022} 111", "222 \u{2022}", "\u{2022} 333"], "{}", content(&doc));
+}
+
+#[test]
+fn a_word_drawn_a_glyph_per_placed_operator_is_retyped_without_moving_what_follows() {
+    // Chrome kerns "text" by placing each glyph with a move; " in Cambria" is drawn on from where
+    // the last glyph ends. Retyped "txet", the text after the word stays exactly where it was.
+    let mut doc = helvetica_page("BT /F1 10 Tf 100 700 Td (t) Tj 2.4 0 Td (e) Tj 5.3 0 Td (x) Tj 5 0 Td (t) Tj ( in Cambria) Tj ET");
+    let before = text_lines(&doc, 0).unwrap();
+    assert_eq!(before.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["text in Cambria"]);
+    replace_block(&mut doc, 0, 0, "txet in Cambria").unwrap();
+    let doc = reopen(&doc);
+    let after = text_lines(&doc, 0).unwrap();
+    assert_eq!(after.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["txet in Cambria"], "{}", content(&doc));
+    assert!((after[0].rect[2] - before[0].rect[2]).abs() < 0.01, "{:?} -> {:?}: {}", before[0].rect, after[0].rect, content(&doc));
+    assert!(content(&doc).contains("( in Cambria) Tj"), "{}", content(&doc));
 }
