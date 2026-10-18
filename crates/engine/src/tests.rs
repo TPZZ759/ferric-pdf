@@ -801,6 +801,37 @@ fn restricted_documents_refuse_changes_unless_opened_by_the_owner() {
     s.apply(oid, Edit::DeletePages { pages: vec![0] }).unwrap();
 }
 
+/// A document whose security settings forbid changes (Table 22, bit 4 clear) opens without a
+/// password but says it can't be edited, why, and what is still allowed, before any edit is
+/// refused (bank statements: printing and copying only).
+#[test]
+fn restricted_documents_say_why_they_can_t_be_edited() {
+    let print_copy = 0b1000_0001_0100; // bits 3, 5 and 12
+    let bytes = protected("", "owner", print_copy);
+    let mut s = Session::new();
+    let id = s.open("r.pdf", None, bytes.clone(), None).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.editable() && !d.allows_modification() && d.read_only_reason.is_none());
+    let why = d.modification_refusal().unwrap();
+    assert!(why.contains("don't allow changes to its content") && why.contains("owner password"), "{why}");
+    assert!(why.contains("They still allow printing, copying text and images."), "{why}");
+    assert!(!why.contains("form fields") && !why.contains("comments") && !why.contains("page changes"), "{why}");
+    assert_eq!(s.apply(id, Edit::EditTextLine { page: 0, line: 0, text: "x".into() }), Err(EditError::NotPermitted("changes to the document")));
+    // Comments and form filling (bits 6 and 9) are listed when allowed; low-resolution printing too.
+    let bytes = protected("", "owner", 0b1_0010_0100); // bits 3, 6 and 9
+    let id = s.open("c.pdf", None, bytes, None).unwrap();
+    let why = s.get(id).unwrap().modification_refusal().unwrap();
+    assert!(why.contains("filling in form fields, adding and changing comments, printing (low resolution)."), "{why}");
+    // Nothing at all.
+    let id = s.open("n.pdf", None, protected("", "owner", 0), None).unwrap();
+    assert!(s.get(id).unwrap().modification_refusal().unwrap().ends_with("They allow only viewing it."));
+    // The owner password lifts it; an unrestricted document has nothing to say.
+    let oid = s.open("r.pdf", None, protected("", "owner", print_copy), Some("owner")).unwrap();
+    assert_eq!(s.get(oid).unwrap().modification_refusal(), None);
+    let id = s.open("u.pdf", None, protected("pw", "owner", -1), Some("pw")).unwrap();
+    assert_eq!(s.get(id).unwrap().modification_refusal(), None);
+}
+
 /// Table 22, bit 5: "Copy or otherwise extract text and graphics" (#568). Snapshots, exports and
 /// Save Image As are refused, other permissions are untouched, and the owner password lifts it.
 #[test]

@@ -23,11 +23,15 @@
 //! Without any face to draw with (no installed font and no look-alikes), the new text is drawn
 //! as visible text in a standard font instead, outside the recognised layer.
 //!
-//! A *scanned line* ([`TextLine::scanned`]) is invisible text (rendering mode 3 or 7) whose box
-//! lies on an image drawn by the page: PdfCraft's own text layer (`/OCR` marked content, fonts
-//! `/PCHelv` and `/PCOcr…`) and the layers other OCR tools write alike.
+//! A *scanned line* ([`TextLine::scanned`]) is invisible text (rendering mode 3 or 7), or text a
+//! later opaque picture paints over ([`covered`]), whose box lies on an image drawn by the page:
+//! PdfCraft's own text layer (`/OCR` marked content, fonts `/PCHelv` and `/PCOcr…`), the layers
+//! other OCR tools write alike (Adobe Scan, iOS: mode 3), and Microsoft Lens's (visible Courier
+//! words drawn first, the photo over them). The rewritten layer stays where the old words were,
+//! in glyphless fonts: under the photo, and invisible whatever the rendering mode.
 
 mod cache;
+mod covered;
 mod family;
 mod fit;
 mod ink;
@@ -47,6 +51,9 @@ use crate::text::{BlockStyle, LineEdit, ShownWord, TextLine};
 use layer::LayerWord;
 use look::{Frame, Measure, Rng};
 use raster::Raster;
+
+pub use covered::{Cover, painted_over};
+pub(crate) use covered::{check_shown, covered_runs};
 
 /// How heavy a scan's strokes are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,16 +145,29 @@ pub struct FamilyScore {
 }
 
 /// Mark the lines that are recognised text over a scan: invisible, with their centre on an
-/// image the page shows (drawn by the page or by a form it draws).
+/// image the page shows (drawn by the page or by a form it draws). Text a later picture paints
+/// over ([`covered`]: Microsoft Lens writes its recognised words visibly, then the photo on top)
+/// is hidden as much as invisible text is, and is a scan's recognised text too; text a later
+/// filled shape paints over (white-out) is hidden but not scanned.
 pub(crate) fn mark_scanned(doc: &Document, page: usize, lines: &mut [TextLine]) {
+    // Painted-over text was read as invisible already ([`covered::covered_runs`]).
     if !lines.iter().any(|l| l.invisible) {
         return;
     }
+    let covers = covered::covers(doc, page, lines);
     let Ok(images) = placed::shown_images(doc, page) else { return };
     let rects: Vec<[f64; 4]> = images.iter().filter(|i| i.width > 1 && i.height > 1).map(|i| i.rect).collect();
-    for l in lines.iter_mut() {
-        let c = centre(l.rect);
-        l.scanned = l.invisible && !l.vertical && !l.words.is_empty() && rects.iter().any(|r| inside(r, c));
+    for (l, c) in lines.iter_mut().zip(&covers) {
+        let at = centre(l.rect);
+        l.scanned = l.invisible && *c != Some(Cover::Shape) && !l.vertical && !l.words.is_empty() && rects.iter().any(|r| inside(r, at));
+    }
+}
+
+impl TextLine {
+    /// Whether the line can't be seen: drawn invisibly (rendering mode 3 or 7), or painted over by
+    /// a picture or a filled shape drawn after it ([`painted_over`]).
+    pub fn hidden(&self) -> bool {
+        self.invisible
     }
 }
 

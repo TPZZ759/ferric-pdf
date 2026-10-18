@@ -404,6 +404,8 @@ impl Automation {
                             // `rect` is the bounding box of the (possibly turned) text.
                             "angle": displayed_angle(l.angle, info.rotation),
                             "scanned": l.scanned,
+                            // Drawn invisibly, or painted over by a picture or a filled shape.
+                            "hidden": l.hidden(),
                         })
                     })
                     .collect();
@@ -512,6 +514,7 @@ impl Automation {
                 let doc = self.doc_to_copy(&a)?;
                 let info = &doc.info.pages[page];
                 let r = |x: f32| (x as f64 * 100.0).round() / 100.0;
+                let all_lines = doc.text_lines(page);
                 let blocks: Vec<Value> = doc
                     .text_blocks(page)
                     .iter()
@@ -529,6 +532,7 @@ impl Automation {
                             "size": (b.size * 100.0).round() / 100.0,
                             "angle": displayed_angle(b.angle, info.rotation),
                             "scanned": b.scanned,
+                            "hidden": !b.lines.is_empty() && b.lines.iter().all(|i| all_lines.get(*i).is_some_and(|l| l.hidden())),
                         })
                     })
                     .collect();
@@ -2236,8 +2240,14 @@ fn summary(d: &Document) -> Value {
         "path": d.path,
         "pages": d.info.pages.len(),
         "dirty": d.dirty,
-        "editable": d.read_only_reason.is_none(),
-        "read_only_reason": d.read_only_reason,
+        // Content may be changed: not read-only, and the security settings (if any) allow it.
+        "editable": d.allows_modification(),
+        "read_only_reason": d.modification_refusal(),
+        // What the security settings allow (everything without them, or with the owner password).
+        "allows": {
+            "modify": d.allows_modification(), "fill_forms": d.allows_form_filling(), "annotate": d.allows_annotation(),
+            "assemble": d.allows_assembly(), "print": d.allows_printing(), "copy": d.allows_copying(),
+        },
         "encrypted": d.info.encrypted,
         "undo": d.can_undo(),
         "redo": d.can_redo(),
