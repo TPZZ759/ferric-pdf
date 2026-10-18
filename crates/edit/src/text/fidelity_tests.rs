@@ -846,3 +846,41 @@ fn a_word_drawn_a_glyph_per_placed_operator_is_retyped_without_moving_what_follo
     assert!((after[0].rect[2] - before[0].rect[2]).abs() < 0.01, "{:?} -> {:?}: {}", before[0].rect, after[0].rect, content(&doc));
     assert!(content(&doc).contains("( in Cambria) Tj"), "{}", content(&doc));
 }
+
+#[test]
+fn a_reversed_arabic_word_takes_the_forms_the_page_draws_in_its_own_font() {
+    // The font's ToUnicode names every form of a letter as the bare letter. The page draws
+    // "سم" (initial seen, final meem) and "مسس" (initial meem, medial seen, final seen): retyped
+    // "مس", the word needs an initial meem and a final seen, both drawn on the page, so it is set
+    // with those glyphs in its own font instead of falling back to another face.
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                5 beginbfchar <0001> <0633> <0002> <0645> <0003> <0645> <0004> <0633> <0005> <0633> endbfchar endcmap end end";
+    let mut doc = page_with(
+        "BT /F1 20 Tf 300 700 Td <00020001> Tj ET BT /F1 20 Tf 300 650 Td <000500040003> Tj ET",
+        "<< /Font << /F1 5 0 R >> >>",
+        &[
+            "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+TestArabic /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>".into(),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+TestArabic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+             /DW 500 /W [1 [400 450 420 380 520]] /FontDescriptor 8 0 R /CIDToGIDMap /Identity >>"
+                .into(),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+            "<< /Type /FontDescriptor /FontName /ABCDEF+TestArabic /Flags 4 /FontBBox [0 -300 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -300 /CapHeight 700 /StemV 80 >>".into(),
+        ],
+    );
+    let blocks = text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.clone()).collect::<Vec<_>>(), ["\u{0633}\u{0645}", "\u{0645}\u{0633}\u{0633}"]);
+    replace_block(&mut doc, 0, 0, "\u{0645}\u{0633}").unwrap();
+    let doc = reopen(&doc);
+    let lines = text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].text, "\u{0645}\u{0633}", "{}", content(&doc));
+    assert_eq!(lines[0].font, "F1", "{}", content(&doc));
+    // Drawn left to right: the final seen (code 5), then the initial meem (code 3).
+    let shown: Vec<Vec<u8>> = pdfcraft_content::parse(content(&doc).as_bytes())
+        .ops
+        .iter()
+        .filter(|o| o.is("Tj") || o.is("TJ"))
+        .flat_map(|o| o.operands.iter().flat_map(|x| x.as_array().cloned().unwrap_or_else(|| vec![x.clone()])))
+        .filter_map(|x| x.as_string().map(|s| s.bytes.clone()))
+        .collect();
+    assert!(shown.contains(&vec![0, 5, 0, 3]), "{shown:?}: {}", content(&doc));
+}

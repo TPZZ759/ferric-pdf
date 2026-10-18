@@ -256,6 +256,28 @@ fn line_units(line: &TextLine, ops: &[Op], shown: &HashMap<usize, &Shown>) -> Op
     Some(units)
 }
 
+/// A word as a line draws it: each glyph's code bytes and what it reads as.
+pub(super) type DrawnWord = Vec<(Vec<u8>, String)>;
+
+/// The words of `line` as it draws them (left to right, as the page places them): each word's
+/// glyphs, their code bytes and what each reads as. `None` when the line's operators can't be read.
+pub(super) fn line_words(line: &TextLine, ops: &[Op], shown: &HashMap<usize, &Shown>) -> Option<Vec<DrawnWord>> {
+    let mut words: Vec<DrawnWord> = vec![Vec::new()];
+    for u in line_units(line, ops, shown)? {
+        match u.kind {
+            Kind::Glyph(bytes) if !u.locked && !u.text.trim().is_empty() => {
+                if let Some(w) = words.last_mut() {
+                    w.push((bytes, u.text));
+                }
+            }
+            _ if u.is_space() || u.locked => words.push(Vec::new()),
+            _ => {}
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    Some(words)
+}
+
 /// Words and the spaces between them: unit ranges, whether it is a space, and its text.
 fn unit_tokens(units: &[Unit]) -> Vec<(Range<usize>, bool, String)> {
     let mut out: Vec<(Range<usize>, bool, String)> = Vec::new();

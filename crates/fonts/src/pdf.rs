@@ -87,6 +87,10 @@ pub struct Metrics {
     /// program (a subset's `/Widths` often lists every code; its program has only the glyphs the
     /// page used, and new text in the others drew nothing).
     program_codes: Option<[u64; 4]>,
+    /// Characters the page was seen drawing with codes the font's own mapping doesn't give for
+    /// them (an Arabic letter's contextual form, whose glyph its ToUnicode names as the bare
+    /// letter): learned from the page's own words ([`Metrics::learn`]), code bytes in drawing order.
+    learned: HashMap<char, Vec<u8>>,
 }
 
 /// Fonts whose metrics [`Metrics::shared`] keeps.
@@ -876,6 +880,7 @@ impl Metrics {
             w2: HashMap::new(),
             w2_ranges: Vec::new(),
             program_codes: None,
+            learned: HashMap::new(),
         }
     }
 
@@ -912,6 +917,19 @@ impl Metrics {
                 *k = DepCache::new(SHARED_CAPACITY);
             }
         });
+    }
+
+    /// Remembers that the page draws `c` with `bytes` (codes in drawing order) in this font, where
+    /// the font's own mapping says nothing about it; the first sighting stays.
+    pub fn learn(&mut self, c: char, bytes: Vec<u8>) {
+        if !bytes.is_empty() && self.learned.len() < 4096 {
+            self.learned.entry(c).or_insert(bytes);
+        }
+    }
+
+    /// The codes the page was seen drawing `c` with ([`Metrics::learn`]).
+    pub fn learned(&self, c: char) -> Option<&[u8]> {
+        self.learned.get(&c).map(Vec::as_slice)
     }
 
     /// The thickness of the embedded program's strokes in em ([`crate::weight::program_stroke`]),

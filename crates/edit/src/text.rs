@@ -21,6 +21,7 @@ use pdfcraft_fonts::{CraftFont, GlyphError, japanese_glyph_from};
 use crate::EditError;
 use crate::geometry::{self, Frame};
 
+mod arabic_forms;
 #[cfg(test)]
 mod fidelity_tests;
 #[cfg(test)]
@@ -1464,7 +1465,7 @@ fn own_encode(m: &Metrics, text: &str) -> Option<Vec<u8>> {
     }
     let single = |c: char| {
         let mut buf = [0u8; 4];
-        m.encode(c.encode_utf8(&mut buf)).or_else(|| {
+        m.encode(c.encode_utf8(&mut buf)).or_else(|| m.learned(c).map(<[u8]>::to_vec)).or_else(|| {
             let mut others = crate::bidi::isolated_letter(c).into_iter().chain(crate::bidi::same_glyph(c)).chain(crate::bidi::stand_ins_for(c));
             others.find_map(|other| m.encode(other.encode_utf8(&mut [0u8; 4])))
         })
@@ -3504,10 +3505,8 @@ fn edit_block(
     let vertical = members.iter().all(|l| l.vertical);
     // The codes the page shows each character with in the paragraph's font: a subset font certainly
     // has those glyphs, whatever its widths table or ToUnicode ranges leave out.
-    let first_codes: HashMap<char, Vec<u8>> = {
-        let shown = interpret(doc, &ops, &fonts_res, &mut HashMap::new(), &mut Carry::new(), None, false);
-        patch::used_codes(&ops, &shown).remove(font_name.as_bytes()).unwrap_or_default()
-    };
+    let shown_runs = interpret(doc, &ops, &fonts_res, &mut HashMap::new(), &mut Carry::new(), None, false);
+    let first_codes: HashMap<char, Vec<u8>> = patch::used_codes(&ops, &shown_runs).remove(font_name.as_bytes()).unwrap_or_default();
     let k = o.k.max(1e-6);
     // The paragraph's frame: its lines' extents along the first line's baseline (see `geometry`),
     // and the user-space length of a text-space unit along it. Widths, wrapping and alignment
@@ -3532,7 +3531,15 @@ fn edit_block(
         ts_state.word_spacing = 0.0;
     }
     let o_state = ts_state.clone();
-    let metrics = fonts_res.get(font_name.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).map(|d| Metrics::from_dict(doc, &d));
+    let mut metrics = fonts_res.get(font_name.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).map(|d| Metrics::from_dict(doc, &d));
+    // Arabic letters take the forms their new neighbours need with the codes the page draws those
+    // forms with in this font (its ToUnicode may name every form as the bare letter).
+    if let Some(m) = metrics.as_mut().filter(|_| draft.chars().any(crate::bidi::is_rtl)) {
+        for (form, bytes) in arabic_forms::learned_forms(&lines, &ops, &shown_runs, &font_name) {
+            m.learn(form, bytes);
+        }
+    }
+    let metrics = metrics;
     // Typed in logical order; each line is drawn in display order (right-to-left runs reversed,
     // Arabic letters joined).
     // Soft hyphens (U+00AD) are never drawn inside a line: a line that breaks at one ends in a
