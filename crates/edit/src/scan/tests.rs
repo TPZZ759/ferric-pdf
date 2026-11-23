@@ -2204,3 +2204,292 @@ fn hostile_cover_content_never_panics() {
         }
     }
 }
+
+/// A one-page PDF of `content` (`page_w × page_h`) with the given resources dictionary body and
+/// page-dictionary entries; `objects` are numbered from 5 (object 4 is the content stream). Each
+/// object is given whole (`<< … >>`, or a stream as `(dictionary body, data)` via [`stream_obj`]).
+fn page_pdf(page: (f64, f64), resources: &str, page_extra: &str, content: &str, objects: &[Vec<u8>]) -> Document {
+    let mut objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << {resources} >> {page_extra} /Contents 4 0 R >>", page.0, page.1)
+            .into_bytes(),
+        stream_obj("", content.as_bytes()),
+    ];
+    objs.extend(objects.iter().cloned());
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    Document::open(Arc::new(out)).unwrap()
+}
+
+fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
+    [format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes(), data.to_vec(), b"\nendstream".to_vec()].concat()
+}
+
+const HELVETICA: &[u8] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+
+/// Every line of page 0: its text, whether it is hidden and whether it is scanned.
+fn line_flags(doc: &Document) -> Vec<(String, bool, bool)> {
+    crate::text_lines(doc, 0).unwrap().iter().map(|l| (l.text.trim().to_string(), l.hidden(), l.scanned)).collect()
+}
+
+/// The message of an edit refused as text nothing would show.
+fn refusal(e: Result<crate::LineEdit, EditError>) -> String {
+    match e {
+        Err(EditError::Invalid(m)) => m,
+        other => panic!("refused: {other:?}"),
+    }
+}
+
+/// PDFium / Foxit OCR (pdf.js corpus issue12963.pdf, page 1): every recognised word visible, in
+/// its own marked `/Suspect` sequence and text object, scaled by its own text matrix (at font
+/// size one) and ending in a space, its box a little off the letters; then the page photo over
+/// them all. `raise` lifts every box off its letters' baseline (points); `widen` stretches the
+/// first box right and moves the second right as far, so they meet past the first word's letters.
+fn pdfium_ocr_page(raise: f64, widen: f64) -> Document {
+    let words = lens_words();
+    let px = draw(600, 200, &words, 0);
+    let mut content = String::new();
+    for (i, w) in words.iter().enumerate() {
+        let [l, _, r, b] = w.px;
+        let size = 16.0;
+        let (left, width) = match i {
+            0 => (l * 0.5, (r - l) * 0.5 + widen),
+            1 => (l * 0.5 + widen, (r - l) * 0.5),
+            _ => (l * 0.5, (r - l) * 0.5),
+        };
+        // Helvetica's width fitted to the box's: a text matrix of its own for each word.
+        let fit = width / pdfcraft_fonts::helvetica_width(w.text, 1.0) * (1.0 + i as f64 * 0.01);
+        content.push_str(&format!(
+            "/Suspect << /Conf 0 >> BDC q 0 0 0 rg BT {} 0 0 {size} {} {} Tm /F1 1 Tf ({} ) Tj ET Q EMC\n",
+            num(fit),
+            num(left),
+            num(100.0 - (b - 6.0) * 0.5 + raise),
+            w.text
+        ));
+    }
+    content.push_str("q 300 0 0 100 0 0 cm /Im0 Do Q\n");
+    let data = pdfcraft_filters::encode_flate(&px);
+    page_pdf(
+        (300.0, 100.0),
+        "/XObject << /Im0 5 0 R >> /Font << /F1 6 0 R >>",
+        "",
+        &content,
+        &[
+            stream_obj(
+                "/Type /XObject /Subtype /Image /Width 600 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+                &data,
+            ),
+            HELVETICA.to_vec(),
+        ],
+    )
+}
+
+#[test]
+fn visible_words_a_pdfium_ocr_photo_covers_are_scanned_and_stay_one_row_when_retyped() {
+    // Each word is a line of its own (its own text matrix); the words of a row are one paragraph.
+    let doc = pdfium_ocr_page(4.8, 0.0);
+    let lines = line_flags(&doc);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines.iter().all(|(_, hidden, scanned)| *hidden && *scanned), "{lines:?}");
+    assert!(painted_over(&doc, 0).unwrap().iter().all(|c| *c == Some(Cover::Image)));
+    let blocks = crate::text_blocks(&doc, 0).unwrap();
+    assert_eq!(
+        blocks.iter().map(|b| (b.text.as_str(), b.rows.clone())).collect::<Vec<_>>(),
+        [("Hello world Second line", vec![vec![0, 1], vec![2, 3]])]
+    );
+    // Retyping the paragraph's first word writes that word's recognised text again on its letters'
+    // baseline (0.3 em under where the engine put it): it stays on its row, beside "world".
+    let Some(face) = arimo() else { return };
+    pdfcraft_fonts::faces::override_on_this_thread(Some(face));
+    let mut doc = doc;
+    crate::replace_block(&mut doc, 0, 0, "Howdy world Second line").unwrap();
+    let doc = reopen(&doc);
+    let blocks = crate::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["Howdy world Second line"]);
+    // Retyping the second word never backs up over the unedited word to its left.
+    let mut doc = pdfium_ocr_page(0.0, 0.0);
+    crate::replace_block(&mut doc, 0, 0, "Hello dlrow Second line").unwrap();
+    let doc = reopen(&doc);
+    let blocks = crate::text_blocks(&doc, 0).unwrap();
+    assert_eq!(blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["Hello dlrow Second line"]);
+}
+
+#[test]
+fn clamp_layer_words_keeps_invisible_text_inside_neighbour_bounds() {
+    let run = Run {
+        text: "Alpha Beta".into(),
+        origin: [100.0, 200.0],
+        u: [1.0, 0.0],
+        v: [0.0, 1.0],
+        scale: 1.0,
+        shrink: 1.0,
+        em: Some(10.0),
+        layer_bounds: Some((5.0, 45.0)),
+    };
+    let mut words = vec![
+        LayerWord { text: "Alpha".into(), origin: [96.0, 200.0], across: [24.0, 0.0], up: [0.0, 10.0] },
+        LayerWord { text: "Beta".into(), origin: [124.0, 200.0], across: [32.0, 0.0], up: [0.0, 10.0] },
+    ];
+    clamp_layer_words(&run, &mut words);
+    // Clamped to [origin + 5, origin + 45] = [105, 145] while keeping word order and spacing.
+    assert!((words[0].origin[0] - 105.0).abs() < 1e-6, "{words:?}");
+    let end1 = words[0].origin[0] + words[0].across[0];
+    let start2 = words[1].origin[0];
+    let end2 = words[1].origin[0] + words[1].across[0];
+    assert!(end1 < start2, "gap between words preserved: {words:?}");
+    assert!((end2 - 145.0).abs() < 1e-6, "{words:?}");
+}
+
+#[test]
+fn a_header_printed_over_scrolled_text_hides_only_the_lines_under_it() {
+    // A browser's print (pdf.js corpus bug1868759.pdf): the page is drawn upside down, the text
+    // first, then the white header band over the text scrolled under it.
+    let content = "1 0 0 -1 0 200 cm\n\
+        BT 12 0 0 -12 20 30 Tm /F1 1 Tf (Under the header) Tj ET\n\
+        BT 12 0 0 -12 20 120 Tm /F1 1 Tf (Below the header) Tj ET\n\
+        1 1 1 rg 0 0 300 50 re f\n";
+    let mut doc = page_pdf((300.0, 200.0), "/Font << /F1 5 0 R >>", "", content, &[HELVETICA.to_vec()]);
+    assert_eq!(line_flags(&doc), [("Under the header".into(), true, false), ("Below the header".into(), false, false)]);
+    assert_eq!(painted_over(&doc, 0).unwrap(), [Some(Cover::Shape), None]);
+    assert!(refusal(crate::replace_block(&mut doc, 0, 0, "Changed")).contains("hidden by a filled shape"));
+    crate::replace_block(&mut doc, 0, 1, "Below the band").unwrap();
+}
+
+#[test]
+fn words_a_figure_partly_covers_are_hidden_and_the_rest_of_the_line_is_not() {
+    // pdf.js corpus issue19971.pdf: a figure (a form drawing a form, with a white background of
+    // its own and its own text on it) placed over the end of a line.
+    let content = "BT /F1 12 Tf 20 100 Td (Emphasizing ) Tj (important ) Tj (information) Tj ET\n\
+        q 1 0 0 1 140 80 cm /Fx Do Q\n";
+    let doc = page_pdf(
+        (400.0, 200.0),
+        "/Font << /F1 5 0 R >> /XObject << /Fx 6 0 R >>",
+        "",
+        content,
+        &[
+            HELVETICA.to_vec(),
+            stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 200 60] /Resources << /XObject << /Fy 7 0 R >> >>", b"q 10 0 0 10 0 0 cm /Fy Do Q"),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 20 6] /Resources << /Font << /F1 5 0 R >> >>",
+                b"1 g 0 0 20 6 re f 0 g BT /F1 1 Tf 2 2 Td (A3) Tj ET",
+            ),
+        ],
+    );
+    let page_lines: Vec<(String, bool, bool)> =
+        crate::text::text_lines(&doc, 0).unwrap().iter().map(|l| (l.text.trim().to_string(), l.hidden(), l.scanned)).collect();
+    assert_eq!(page_lines, [("Emphasizing important".into(), false, false), ("information".into(), true, false)]);
+    assert_eq!(painted_over(&doc, 0).unwrap(), [None, Some(Cover::Shape)]);
+    // The figure's own text, drawn over its background, shows.
+    assert!(line_flags(&doc).iter().any(|(t, hidden, _)| t == "A3" && !hidden));
+}
+
+#[test]
+fn a_picture_over_a_few_words_of_a_readable_page_hides_them_and_is_no_scan() {
+    let text = "BT /F1 12 Tf 20 150 Td (First line of text) Tj 0 -40 Td (Second line of text) Tj 0 -40 Td (Third line of text) Tj ET\n";
+    let page = |cover: &str| {
+        page_pdf(
+            (300.0, 200.0),
+            "/Font << /F1 5 0 R >> /XObject << /Im0 6 0 R >>",
+            "",
+            &format!("{text}{cover}"),
+            &[
+                HELVETICA.to_vec(),
+                stream_obj("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", &[200; 4]),
+            ],
+        )
+    };
+    // A logo over the second line: hidden, not a scan to repaint, and not edited.
+    let mut doc = page("q 160 0 0 25 15 105 cm /Im0 Do Q\n");
+    assert_eq!(
+        line_flags(&doc),
+        [("First line of text".into(), false, false), ("Second line of text".into(), true, false), ("Third line of text".into(), false, false)]
+    );
+    assert_eq!(painted_over(&doc, 0).unwrap(), [None, Some(Cover::Picture), None]);
+    assert!(refusal(crate::replace_line(&mut doc, 0, 1, "Changed")).contains("hidden by a picture"));
+    // A picture over all of the text is the page's photo: its recognised text.
+    let doc = page("q 300 0 0 200 0 0 cm /Im0 Do Q\n");
+    assert!(line_flags(&doc).iter().all(|(_, hidden, scanned)| *hidden && *scanned));
+    assert!(painted_over(&doc, 0).unwrap().iter().all(|c| *c == Some(Cover::Image)));
+}
+
+#[test]
+fn invisible_text_under_a_later_paint_stays_editable_invisible_text() {
+    // Text drawn invisibly shows nothing whatever covers it: it isn't refused as painted over
+    // (an OCR layer written before a white-out, or before a scan drawn as an inline image).
+    let text = "BT 3 Tr /F1 12 Tf 20 40 Td (Secret) Tj ET\n";
+    for cover in ["1 g 15 30 70 25 re f\n", "q 300 0 0 100 0 0 cm BI /W 2 /H 2 /CS /G /BPC 8 ID \u{7f}\u{7f}\u{7f}\u{7f} EI Q\n"] {
+        let mut doc = page_pdf((300.0, 100.0), "/Font << /F1 5 0 R >>", "", &format!("{text}{cover}"), &[HELVETICA.to_vec()]);
+        assert_eq!(line_flags(&doc), [("Secret".into(), true, false)], "{cover}");
+        assert_eq!(painted_over(&doc, 0).unwrap(), [None], "{cover}");
+        crate::replace_line(&mut doc, 0, 0, "Public").unwrap();
+        assert_eq!(line_flags(&doc), [("Public".into(), true, false)], "{cover}");
+    }
+}
+
+#[test]
+fn transparency_set_earlier_or_on_a_group_keeps_a_later_fill_from_covering() {
+    let text = "BT /F1 12 Tf 20 40 Td (Secret) Tj ET\n";
+    let resources = "/Font << /F1 5 0 R >> /XObject << /Fg 6 0 R /Fn 7 0 R >> \
+        /ExtGState << /Half << /ca 0.5 >> /Full << /ca 1 >> /Masked << /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >> \
+        /Unmasked << /SMask /None >> /Multiply << /BM /Multiply >> /Normal << /BM [/Normal] >> >> \
+        /ColorSpace << /NoInk [/Separation /None /DeviceGray << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>] >>";
+    let fill = b"/Full gs 1 g 15 30 70 25 re f";
+    let objects = [
+        HELVETICA.to_vec(),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 300 100] /Group << /S /Transparency >>", fill),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 300 100]", fill),
+    ];
+    for (cover, hidden) in [
+        // A soft mask or a blend mode stays when a later state sets full alpha.
+        ("/Masked gs /Full gs 1 g 15 30 70 25 re f\n", false),
+        ("/Multiply gs /Full gs 1 g 15 30 70 25 re f\n", false),
+        // Lifted by a state that sets it back.
+        ("/Masked gs /Unmasked gs 1 g 15 30 70 25 re f\n", true),
+        ("/Multiply gs /Normal gs 1 g 15 30 70 25 re f\n", true),
+        // A transparency group drawn at half opacity is half opacity whatever it sets inside; a
+        // form that isn't a group sets the page's alpha itself.
+        ("/Half gs /Fg Do\n", false),
+        ("/Masked gs /Fg Do\n", false),
+        ("/Fg Do\n", true),
+        ("/Half gs /Fn Do\n", true),
+        // A colour space of colorant None paints nothing; a device colour after it does.
+        ("/NoInk cs 1 sc 15 30 70 25 re f\n", false),
+        ("/NoInk cs 1 sc 0 g 15 30 70 25 re f\n", true),
+    ] {
+        let doc = page_pdf((300.0, 100.0), resources, "", &format!("{text}{cover}"), &objects);
+        assert_eq!(line_flags(&doc), [("Secret".into(), hidden, false)], "{cover}");
+        assert_eq!(painted_over(&doc, 0).unwrap(), [hidden.then_some(Cover::Shape)], "{cover}");
+    }
+}
+
+#[test]
+fn an_annotation_appearance_never_hides_the_page_text() {
+    // A white square annotation over the word: annotations aren't page content (they can be
+    // hidden, or not printed), so the word stays visible, editable text.
+    let mut doc = page_pdf(
+        (300.0, 100.0),
+        "/Font << /F1 5 0 R >>",
+        "/Annots [6 0 R]",
+        "BT /F1 12 Tf 20 40 Td (Secret) Tj ET\n",
+        &[
+            HELVETICA.to_vec(),
+            b"<< /Type /Annot /Subtype /Square /Rect [15 30 85 55] /IC [1 1 1] /AP << /N 7 0 R >> >>".to_vec(),
+            stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 70 25]", b"1 g 0 0 70 25 re f"),
+        ],
+    );
+    assert_eq!(line_flags(&doc), [("Secret".into(), false, false)]);
+    crate::replace_line(&mut doc, 0, 0, "Public").unwrap();
+}

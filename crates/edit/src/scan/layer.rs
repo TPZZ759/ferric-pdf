@@ -341,6 +341,7 @@ mod tests {
             ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             advance,
             unit: 10.0,
+            invisible: true,
             state: vec![Op::new("Tf", vec![Object::name("F1"), Object::Int(10)])],
         }
     }

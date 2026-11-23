@@ -1,18 +1,28 @@
-//! Text that something drawn later paints over. Some phone-scan apps (Microsoft Lens) write a
-//! scan's recognised words as ordinary visible text *first* and then draw the photo of the page
-//! on top, covering them: that text is the scan's recognised layer as much as invisible text
-//! (rendering mode 3 or 7) over a picture is, and editing it must repaint the photo. Text that a
-//! later opaque filled shape covers (white-out) is hidden too: nothing changed in it would show.
+//! Text that something drawn later paints over. Some phone-scan apps (Microsoft Lens, and PDFium
+//! / Foxit OCR) write a scan's recognised words as ordinary visible text *first* and then draw
+//! the photo of the page on top, covering them: that text is the scan's recognised layer as much
+//! as invisible text (rendering mode 3 or 7) over a picture is, and editing it must repaint the
+//! photo. Text that a later opaque filled shape covers (white-out, a page header a browser
+//! printed over scrolled text) is hidden too: nothing changed in it would show.
 //!
 //! The page's content is walked once, collecting every opaque paint that could hide text: image
 //! XObjects and inline images drawn without a soft mask, a mask, a stencil or transparency, and
 //! filled rectangles (and other four-cornered parallelograms) in an opaque colour, each with the
 //! clip it is drawn under. A word is painted over when a paint drawn after it (in content order)
-//! covers its whole box; a line is when all its words are.
+//! covers its whole box; a line is when all its words are. Only words drawn visibly count: text
+//! drawn invisibly (rendering mode 3 or 7) shows nothing whatever is drawn over it, and stays the
+//! editable invisible text (or recognised text over a scan) it was.
+//!
+//! A picture over the text is the scan's photo, whose recognised text an edit repaints, only
+//! when it is the page's rendition of its text: pictures paint over at least half the text the
+//! page draws visibly. A picture over a few words of an otherwise readable page (a logo or a
+//! figure placed over them) hides them, as a shape would ([`Cover::Picture`]).
 //!
 //! Conservative throughout: a paint whose extent can't be told exactly (a curved or non-convex
-//! clip, a text clip, a pattern fill, an even-odd fill of several pieces, transparency, a blend
-//! mode, optional content) never counts as covering anything.
+//! clip, a text clip, a pattern fill, an even-odd fill of several pieces, transparency, a soft
+//! mask, a blend mode, a group drawn translucently, a colour that paints nothing, optional
+//! content) never counts as covering anything. Annotations aren't page content: what their
+//! appearances paint never hides the page's text.
 
 use pdfcraft_content::{Matrix, Op, Pieces, parse};
 use pdfcraft_cos::{Dict, Document, ObjRef, Object};
@@ -23,9 +33,13 @@ use crate::text::TextLine;
 /// What paints over a line of text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cover {
-    /// A picture (an image XObject of more than one pixel each way): a scan's photo, which an
-    /// edit of the text repaints.
+    /// A picture (an image XObject of more than one pixel each way) that is the page's scan:
+    /// pictures paint over at least half the text the page draws visibly. An edit of the text
+    /// repaints the photo.
     Image,
+    /// A picture over text of a page that is otherwise readable (a logo or a figure placed over
+    /// a few words): the words are hidden, and it isn't a scan to repaint.
+    Picture,
     /// A filled shape, an inline image or a one-pixel image (white-out).
     Shape,
 }
@@ -74,11 +88,39 @@ struct Gs {
     /// The clip as parallelograms (inverse placements of unit squares) all of which a painted
     /// point is inside; `None` when it can't be told exactly.
     clip: Option<Vec<Matrix>>,
-    /// Fill alpha 1, no soft mask, a normal blend mode.
-    opaque: bool,
+    /// The fill alpha (`ca`).
+    alpha: f64,
+    /// A soft mask is in effect (`SMask` other than `/None`).
+    soft_mask: bool,
+    /// The blend mode is `Normal` (or `Compatible`).
+    normal_blend: bool,
+    /// Drawn inside a transparency group that is itself painted translucently (with alpha, a soft
+    /// mask or a blend mode): nothing inside it is opaque on the page, whatever it sets.
+    translucent_group: bool,
     /// The fill colour is a pattern.
     pattern: bool,
+    /// The fill colour space paints nothing (a `Separation` or `DeviceN` of colorant `None`).
+    paints_nothing: bool,
     render_mode: i64,
+}
+
+impl Gs {
+    /// Whether a fill or an image drawn now replaces what is under it.
+    fn opaque(&self) -> bool {
+        self.alpha >= 0.999 && !self.soft_mask && self.normal_blend && !self.translucent_group
+    }
+}
+
+/// Whether colour space `space` (resolved) paints nothing: a `Separation` of colorant `None`, or a
+/// `DeviceN` all of whose colorants are `None` (ISO 32000-2 8.6.6.4-5).
+fn space_paints_nothing(doc: &Document, space: &Object) -> bool {
+    let Some(a) = space.as_array() else { return false };
+    let none = |o: &Object| doc.resolve(o).as_name() == Some(b"None");
+    match a.first().and_then(Object::as_name) {
+        Some(b"Separation") => a.get(1).is_some_and(none),
+        Some(b"DeviceN") => a.get(1).map(|o| doc.resolve(o)).is_some_and(|o| o.as_array().is_some_and(|n| !n.is_empty() && n.iter().all(none))),
+        _ => false,
+    }
 }
 
 struct Walk<'a> {
@@ -167,37 +209,34 @@ impl Walk<'_> {
                     }
                 }
                 b"gs" => {
+                    // Each entry sets its own parameter and leaves the others as they were: a
+                    // later state with `ca 1` doesn't lift an earlier soft mask or blend mode.
                     if let Some(d) = op.name(0).and_then(|n| states.get(n)).and_then(|o| doc.dict(o)) {
-                        let alpha = d.get(b"ca").map(|o| doc.resolve(o)).and_then(|o| o.as_f64());
-                        let mask = d.get(b"SMask").map(|o| doc.resolve(o));
-                        let blend = d.get(b"BM").map(|o| doc.resolve(o));
-                        if let Some(a) = alpha {
-                            gs.opaque = a >= 0.999;
+                        if let Some(a) = d.get(b"ca").map(|o| doc.resolve(o)).and_then(|o| o.as_f64()) {
+                            gs.alpha = a;
                         }
-                        if mask.as_deref().is_some_and(|m| m.as_name() != Some(b"None")) {
-                            gs.opaque = false;
+                        if let Some(m) = d.get(b"SMask").map(|o| doc.resolve(o)) {
+                            gs.soft_mask = m.as_name() != Some(b"None");
                         }
-                        if let Some(b) = blend.as_deref() {
+                        if let Some(b) = d.get(b"BM").map(|o| doc.resolve(o)) {
                             let normal = |o: &Object| matches!(o.as_name(), Some(b"Normal" | b"Compatible"));
-                            let ok = match b {
+                            gs.normal_blend = match &*b {
                                 Object::Array(a) => a.first().is_some_and(normal),
                                 o => normal(o),
                             };
-                            if !ok {
-                                gs.opaque = false;
-                            }
                         }
                     }
                 }
-                b"g" | b"rg" | b"k" | b"sc" => gs.pattern = false,
+                // Device colours: no pattern, and they paint.
+                b"g" | b"rg" | b"k" => {
+                    gs.pattern = false;
+                    gs.paints_nothing = false;
+                }
                 b"cs" => {
-                    gs.pattern = op.name(0).is_some_and(|n| {
-                        n == b"Pattern"
-                            || spaces
-                                .get(n)
-                                .map(|o| doc.resolve(o))
-                                .is_some_and(|o| o.as_array().and_then(|a| a.first()).and_then(Object::as_name) == Some(b"Pattern"))
-                    });
+                    let named = op.name(0).and_then(|n| spaces.get(n)).map(|o| doc.resolve(o));
+                    gs.pattern = op.name(0) == Some(b"Pattern")
+                        || named.as_deref().is_some_and(|o| o.as_array().and_then(|a| a.first()).and_then(Object::as_name) == Some(b"Pattern"));
+                    gs.paints_nothing = named.as_deref().is_some_and(|o| space_paints_nothing(doc, o));
                 }
                 b"scn" => {
                     if op.operands.last().is_some_and(|o| o.as_name().is_some()) {
@@ -260,7 +299,7 @@ impl Walk<'_> {
                 b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" | b"n" => {
                     let fills = !matches!(op.op.as_slice(), b"S" | b"s" | b"n");
                     let even_odd = op.op.ends_with(b"*");
-                    if fills && gs.opaque && !gs.pattern && !optional {
+                    if fills && gs.opaque() && !gs.pattern && !gs.paints_nothing && !optional {
                         let pieces: Vec<Option<Matrix>> = path.iter().map(parallelogram).collect();
                         // Several pieces fill their union only when they can't cut holes in one
                         // another: nonzero winding, every piece turning the same way.
@@ -289,7 +328,7 @@ impl Walk<'_> {
                             || d.contains(b"SMask")
                             || d.contains(b"Mask")
                     });
-                    if gs.opaque && !optional && !stencil {
+                    if gs.opaque() && !optional && !stencil {
                         self.push(at, gs.ctm, &gs, Cover::Shape);
                     }
                 }
@@ -303,7 +342,7 @@ impl Walk<'_> {
                     }
                     match s.dict.name(b"Subtype") {
                         Some(b"Image") => {
-                            if gs.opaque && opaque_image(doc, &s.dict) {
+                            if gs.opaque() && opaque_image(doc, &s.dict) {
                                 let int = |k: &[u8]| s.dict.get(k).map(|v| doc.resolve(v)).and_then(|v| v.as_int()).unwrap_or(0);
                                 let kind = if int(b"Width") > 1 && int(b"Height") > 1 { Cover::Image } else { Cover::Shape };
                                 self.push(at, gs.ctm, &gs, kind);
@@ -313,6 +352,17 @@ impl Walk<'_> {
                             let Some(form) = crate::text::form_call(doc, resources, name, gs.ctm, &self.path, &mut self.visits) else { continue };
                             let mut inner = gs.clone();
                             inner.ctm = form.ctm;
+                            // A transparency group starts with alpha 1, no soft mask and a normal
+                            // blend mode, and is painted onto the page with the state at its `Do`
+                            // (ISO 32000-2 11.6.6): drawn translucently, nothing in it is opaque
+                            // on the page.
+                            let group = s.dict.get(b"Group").and_then(|g| doc.dict(g)).is_some_and(|g| g.name(b"S") == Some(b"Transparency"));
+                            if group {
+                                inner.translucent_group = !gs.opaque();
+                                inner.alpha = 1.0;
+                                inner.soft_mask = false;
+                                inner.normal_blend = true;
+                            }
                             // The form is clipped to its box.
                             let bbox = s.dict.get(b"BBox").map(|b| doc.resolve(b)).and_then(|b| {
                                 let v: Vec<f64> = b.as_array()?.iter().filter_map(|x| doc.resolve(x).as_f64()).collect();
@@ -347,11 +397,13 @@ impl Walk<'_> {
 }
 
 /// An image that paints every sample of its box opaquely: not a stencil mask, without a soft
-/// mask, a mask (colour key or explicit) or transparency in its JPEG 2000 data.
+/// mask, a mask (colour key or explicit) or transparency in its JPEG 2000 data, in a colour space
+/// that paints.
 fn opaque_image(doc: &Document, d: &Dict) -> bool {
     let stencil = d.get(b"ImageMask").map(|v| doc.resolve(v)).is_some_and(|v| matches!(*v, Object::Bool(true)));
     let in_data = d.get(b"SMaskInData").map(|v| doc.resolve(v)).and_then(|v| v.as_int()).unwrap_or(0);
-    !stencil && !d.contains(b"SMask") && !d.contains(b"Mask") && in_data == 0
+    let nothing = d.get(b"ColorSpace").map(|v| doc.resolve(v)).is_some_and(|v| space_paints_nothing(doc, &v));
+    !stencil && !d.contains(b"SMask") && !d.contains(b"Mask") && in_data == 0 && !nothing
 }
 
 /// The opaque paints of page `page`, in content order.
@@ -367,24 +419,38 @@ fn paints_of(doc: &Document, page: usize, ops: &[Op]) -> Result<Vec<Paint>, Edit
     let p = crate::text::page_dict(doc, page)?;
     let res = p.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     let mut w = Walk { doc, paints: Vec::new(), path: Vec::new(), visits: 0 };
-    let gs = Gs { ctm: Matrix::IDENTITY, clip: Some(Vec::new()), opaque: true, pattern: false, render_mode: 0 };
+    let gs = Gs {
+        ctm: Matrix::IDENTITY,
+        clip: Some(Vec::new()),
+        alpha: 1.0,
+        soft_mask: false,
+        normal_blend: true,
+        translucent_group: false,
+        pattern: false,
+        paints_nothing: false,
+        render_mode: 0,
+    };
     w.walk(ops, &res, gs, None);
     Ok(w.paints)
 }
 
 /// Whether each run of text (the operator drawing it, of page `page`'s operators `ops` parsed
-/// joined, and its box's bottom-left, bottom-right and top-left corners) is painted over by
-/// something drawn later. Such runs are read as hidden text as they are gathered into lines, so
-/// they join as invisible recognised words do (each its own size) and never with visible text.
-pub(crate) fn covered_runs(doc: &Document, page: usize, ops: &[Op], runs: &[(usize, [[f64; 2]; 3])]) -> Vec<bool> {
+/// joined, its box's bottom-left, bottom-right and top-left corners, and whether it is drawn
+/// invisibly by its rendering mode) is visible text painted over by something drawn later. Such
+/// runs are read as hidden text as they are gathered into lines, so they join as invisible
+/// recognised words do (each its own size) and never with visible text.
+pub(crate) fn covered_runs(doc: &Document, page: usize, ops: &[Op], runs: &[(usize, [[f64; 2]; 3], bool)]) -> Vec<bool> {
+    if runs.iter().all(|r| r.2) {
+        return vec![false; runs.len()];
+    }
     let paints = match paints_of(doc, page, ops) {
         Ok(p) if !p.is_empty() => p,
         _ => return vec![false; runs.len()],
     };
     runs.iter()
-        .map(|(op, quad)| {
+        .map(|(op, quad, invisible)| {
             let corners = shrunk(quad);
-            paints.iter().any(|p| p.covers(*op, &corners))
+            !invisible && paints.iter().any(|p| p.covers(*op, &corners))
         })
         .collect()
 }
@@ -405,14 +471,23 @@ fn shrunk(q: &[[f64; 2]; 3]) -> [[f64; 2]; 4] {
 
 /// What paints over each of `lines` (page `page`'s, [`crate::text::text_lines`]), if anything: the
 /// paint drawn last over each word decides, and a line is painted over when all its words are
-/// (by a shape when any of them is).
+/// visible text painted over (by a shape when any of them is). Pictures are the page's scan
+/// ([`Cover::Image`]) when they paint over at least half the characters the page draws visibly,
+/// else they hide what they cover as shapes do ([`Cover::Picture`]).
 pub(crate) fn covers(doc: &Document, page: usize, lines: &[TextLine]) -> Vec<Option<Cover>> {
     let mut out = vec![None; lines.len()];
+    if lines.iter().flat_map(|l| &l.words).all(|w| w.invisible) {
+        return out;
+    }
     let paints = match paints(doc, page) {
         Ok(p) if !p.is_empty() => p,
         _ => return out,
     };
+    let chars = |w: &crate::text::ShownWord| w.text.chars().filter(|c| !c.is_whitespace()).count();
+    // Characters drawn visibly, and those of them a picture paints over (the scan's share).
+    let (mut shown, mut under_pictures) = (0usize, 0usize);
     for (l, o) in lines.iter().zip(out.iter_mut()) {
+        shown = shown.saturating_add(l.words.iter().filter(|w| !w.invisible).map(chars).sum());
         let Some(first) = l.words.iter().map(|w| w.op).min() else { continue };
         let r = l.rect;
         let near: Vec<&Paint> =
@@ -421,19 +496,22 @@ pub(crate) fn covers(doc: &Document, page: usize, lines: &[TextLine]) -> Vec<Opt
             continue;
         }
         let mut kind = Some(Cover::Image);
+        let mut pictured = 0usize;
         for w in &l.words {
-            let corners = shrunk(&w.quad);
-            let top = near.iter().rev().find(|p| p.covers(w.op, &corners));
+            let top = if w.invisible { None } else { near.iter().rev().find(|p| p.covers(w.op, &shrunk(&w.quad))) };
             match top {
-                None => {
-                    kind = None;
-                    break;
-                }
-                Some(p) if p.kind == Cover::Shape => kind = Some(Cover::Shape),
-                Some(_) => {}
+                None => kind = None,
+                Some(p) if p.kind == Cover::Shape => kind = kind.map(|_| Cover::Shape),
+                Some(_) => pictured = pictured.saturating_add(chars(w)),
             }
         }
+        under_pictures = under_pictures.saturating_add(pictured);
         *o = kind;
+    }
+    if under_pictures.saturating_mul(2) < shown {
+        for o in out.iter_mut().filter(|o| **o == Some(Cover::Image)) {
+            *o = Some(Cover::Picture);
+        }
     }
     out
 }
@@ -460,7 +538,7 @@ pub(crate) fn check_shown(doc: &Document, page: usize, lines: &[usize]) -> Resul
         }
         let what = match cover {
             Cover::Shape => "a filled shape drawn over it",
-            Cover::Image => "a picture drawn over it",
+            Cover::Image | Cover::Picture => "a picture drawn over it",
         };
         return Err(EditError::Invalid(format!(
             "\"{}\" is hidden by {what}, so changing it would change nothing that shows; edit or remove what covers it instead",

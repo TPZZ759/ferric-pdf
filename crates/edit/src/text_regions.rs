@@ -269,7 +269,17 @@ fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
             // A superscript or subscript (a smaller run raised or lowered by its own matrix, as
             // Chrome and Word draw them) stays on its row.
             let (small, large) = (prev.size.min(line.size), prev.size.max(line.size));
-            let off_baseline = if mixed && small < large * 0.85 { large * 0.45 } else { small * 0.2 };
+            // Recognised lines of a scan sit in boxes an OCR engine guessed (and an edit writes a
+            // scan line's words again on their ink): side by side, they stay one row while their
+            // baselines are within 0.45 of the smaller line's height.
+            let scanned = prev.scanned && line.scanned;
+            let off_baseline = if mixed && small < large * 0.85 {
+                large * 0.45
+            } else if scanned {
+                small * 0.45
+            } else {
+                small * 0.2
+            };
             let on_row = across.abs() < off_baseline
                 || mixed
                     && anchor.is_some_and(|a| {

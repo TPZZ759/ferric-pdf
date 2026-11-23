@@ -215,6 +215,8 @@ pub(crate) struct ShownWord {
     pub advance: f64,
     pub unit: f64,
     pub state: Vec<Op>,
+    /// Drawn invisibly by its rendering mode (3 or 7).
+    pub invisible: bool,
 }
 
 impl ShownWord {
@@ -231,6 +233,7 @@ impl ShownWord {
             advance: s.advance,
             unit: s.state.size * s.state.scale,
             state,
+            invisible: matches!(s.state.render_mode, 3 | 7),
         }
     }
 }
@@ -1012,7 +1015,7 @@ fn read_text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErr
     let ops = pieces.parse().ops;
     let mut shown = interpret(doc, &ops, &fonts_res, &mut cache, &mut carry, None, true);
     // Text a later picture or filled shape paints over is hidden, as invisible text is (see `crate::scan::covered`).
-    let covered = crate::scan::covered_runs(doc, page, &ops, &shown.iter().map(|s| (s.op, s.quad)).collect::<Vec<_>>());
+    let covered = crate::scan::covered_runs(doc, page, &ops, &shown.iter().map(|s| (s.op, s.quad, s.invisible)).collect::<Vec<_>>());
     shown.iter_mut().zip(covered).for_each(|(s, c)| s.invisible |= c);
     let mut last: Option<(usize, usize, Frame, f64)> = None; // (piece, bt, previous run's frame, size)
     for s in shown {
