@@ -3890,6 +3890,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdfcraft-preview"
+version = "0.7.0"
+dependencies = [
+ "pdfcraft-render",
+ "windows",
+ "windows-core",
+ "winresource",
+]
+
+[[package]]
 name = "pdfcraft-print"
 version = "0.7.0"
 dependencies = [

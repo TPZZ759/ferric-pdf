@@ -1,0 +1,29 @@
+//! Windows only: embed VERSIONINFO into `pdfcraft_preview.dll` (`pdfcraft-preview.dll`),
+//! matching `apps/pdfcraft-cli/build.rs`.
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=PDFCRAFT_REQUIRE_WINRES");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rerun-if-changed=exports.def");
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+        let def = std::path::Path::new(&manifest_dir).join("exports.def");
+        println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def.display());
+    }
+    let mut res = winresource::WindowsResource::new();
+    res.set("ProductName", "PdfCraft")
+        .set("FileDescription", "PdfCraft PDF Preview Handler (Outlook & File Explorer)")
+        .set("LegalCopyright", "Copyright (c) the PdfCraft contributors. MIT OR Apache-2.0.")
+        .set("OriginalFilename", "pdfcraft-preview.dll")
+        .set("InternalName", "pdfcraft-preview");
+    if let Err(e) = res.compile() {
+        if std::env::var_os("PDFCRAFT_REQUIRE_WINRES").is_some() {
+            println!("cargo::error=embedding Windows resources failed: {e}");
+            return;
+        }
+        println!("cargo:warning=pdfcraft-preview.dll built without version resources: {e}");
+    }
+}

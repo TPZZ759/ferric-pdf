@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   verify-and-test:
-    name: Verify Assets, Models & Core Tests (Linux)
+    name: Verify Assets, Layers, Models & Core Tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -58,13 +58,16 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Verify layering rules
+        run: cargo xtask layers
+
       - name: Verify ATTRIBUTION.toml asset hashes
         run: cargo xtask assets
 
       - name: Fetch and SHA-256 verify OCR models and look-alike fonts
         run: cargo xtask models
 
-      - name: Run core edit, engine, and automation tests
+      - name: Run core edit, engine, automation, and previewer tests
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
@@ -73,7 +76,7 @@ jobs:
           CRAFT_FONTS_REQUIRED: "1"
           PDFCRAFT_MODELS: "${{ github.workspace }}/assets/models"
         run: |
-          cargo test --no-fail-fast -p pdfcraft-edit -p pdfcraft-engine -p pdfcraft-automation
+          cargo test --no-fail-fast -p pdfcraft-edit -p pdfcraft-engine -p pdfcraft-automation -p pdfcraft-preview
 
   build-windows:
     name: Build, Defender-Scan & Package Windows x64 Portable
@@ -113,7 +116,7 @@ jobs:
         shell: pwsh
         run: cargo xtask models
 
-      - name: Build release binaries (pdfcraft + pdfcraft-cli)
+      - name: Build release binaries (pdfcraft + pdfcraft-cli + pdfcraft-preview)
         shell: pwsh
         env:
           CARGO_INCREMENTAL: "0"
@@ -122,7 +125,17 @@ jobs:
           PDFCRAFT_MODELS: "${{ github.workspace }}\\assets\\models"
           PDFCRAFT_REQUIRE_WINRES: "1"
         run: |
-          cargo build --release -p pdfcraft -p pdfcraft-cli
+          cargo build --release -p pdfcraft -p pdfcraft-cli -p pdfcraft-preview
+
+      - name: Run Windows COM previewer tests (release)
+        shell: pwsh
+        env:
+          CARGO_INCREMENTAL: "0"
+          CRAFT_FONTS_DIR: "${{ github.workspace }}\\_craft-fonts"
+          CRAFT_FONTS_REQUIRED: "1"
+          PDFCRAFT_MODELS: "${{ github.workspace }}\\assets\\models"
+        run: |
+          cargo test --release -p pdfcraft-preview
 
       - name: Smoke-test pdfcraft-cli.exe
         shell: pwsh
@@ -139,7 +152,7 @@ jobs:
           $mp = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
           $svc = Get-Service WinDefend -ErrorAction SilentlyContinue
           if ((Test-Path $mp) -and $svc -and ($svc.Status -eq 'Running')) {
-            foreach ($rel in @('target\release\pdfcraft.exe', 'target\release\pdfcraft-cli.exe')) {
+            foreach ($rel in @('target\release\pdfcraft.exe', 'target\release\pdfcraft-cli.exe', 'target\release\pdfcraft_preview.dll')) {
               $full = (Resolve-Path $rel).Path
               & $mp -Scan -ScanType 3 -File $full
               if ($LASTEXITCODE -eq 2) { throw "Defender detected a threat in $full" }
@@ -176,6 +189,7 @@ jobs:
 
           Copy-Item "target\release\pdfcraft.exe" "$stage\pdfcraft.exe"
           Copy-Item "target\release\pdfcraft-cli.exe" "$stage\pdfcraft-cli.exe"
+          Copy-Item "target\release\pdfcraft_preview.dll" "$stage\pdfcraft-preview.dll"
           Copy-Item "scripts\install-windows.ps1" "$stage\install-windows.ps1"
           Copy-Item -Recurse "assets\models" "$stage\models"
 
@@ -201,6 +215,7 @@ jobs:
             "Runner:       windows-latest (GitHub-hosted)",
             "Toolchain:    $rustcVer",
             "craft-fonts:  3d9ab3a132ed0eff457e424226a435a901da30d3",
+            "Previewer:    pdfcraft-preview.dll ({FC89FAF2-5C5A-4206-9E63-6DD2DDAD732F})",
             "Models:       $modelCount SHA-256 verified files",
             "Defender:     $env:DEFENDER_STATUS",
             "Workflow Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -224,10 +239,12 @@ jobs:
           $hZip = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $hApp = (Get-FileHash "$stage\pdfcraft.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           $hCli = (Get-FileHash "$stage\pdfcraft-cli.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hPrev = (Get-FileHash "$stage\pdfcraft-preview.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
           $sums = @(
             "$hZip  PdfCraft-windows-x64-portable.zip",
             "$hApp  pdfcraft.exe",
-            "$hCli  pdfcraft-cli.exe"
+            "$hCli  pdfcraft-cli.exe",
+            "$hPrev  pdfcraft-preview.dll"
           ) -join "`n"
           [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), $sums + "`n")
           Copy-Item "$stage\BUILD-INFO.txt" (Join-Path $dist 'BUILD-INFO.txt')
