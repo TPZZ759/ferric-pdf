@@ -2584,6 +2584,8 @@ impl eframe::App for PdfCraftApp {
         chrome::tab_strip(self, ui);
         chrome::mode_bar(self, ui);
         if self.active.is_some() {
+            chrome::command_bar(self, ui);
+            chrome::status_bar(self, ui);
             chrome::right_rail(self, ui);
             // Read mode hides the tools, not the navigation panes: the rail stays visible
             // there, so its buttons (Bookmarks, Page thumbnails, ...) must open their panels.

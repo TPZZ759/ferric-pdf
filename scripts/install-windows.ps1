@@ -136,6 +136,7 @@ if ($ModelsDir -and (Test-Path $ModelsDir)) {
 $prog = 'PdfCraftDev.Document'
 $cmd  = "`"$dstApp`" `"%1`""
 $icon = "`"$dstApp`",0"
+$docIcon = "`"$dstApp`",-2"
 
 function Set-Key($path, $name, $value, [string]$root = 'HKCU:\Software') {
     $k = Join-Path $root $path
@@ -154,7 +155,7 @@ function Set-DwordKey($path, $name, [int]$value, [string]$root = 'HKCU:\Software
 }
 
 Set-Key "Classes\$prog" '' 'PDF Document'
-Set-Key "Classes\$prog\DefaultIcon" '' $icon
+Set-Key "Classes\$prog\DefaultIcon" '' $docIcon
 Set-Key "Classes\$prog\shell\open\command" '' $cmd
 Set-Key 'Classes\.pdf\OpenWithProgids' $prog ''
 Set-Key 'Classes\Applications\pdfcraft.exe' 'FriendlyAppName' 'PdfCraft (dev)'

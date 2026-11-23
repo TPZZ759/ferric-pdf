@@ -18,28 +18,13 @@ fn harness(setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, P
 }
 
 #[test]
-fn discord_button_in_the_top_bar_opens_discord() {
+fn top_bar_and_home_stay_free_of_community_banners() {
     let mut h = harness(|_| {});
-    h.get_by_label("Discord").click();
+    assert!(h.query_by_label("Discord").is_none(), "top bar must not show Discord promo button");
+    assert!(h.query_by_label("Join the ArtCraft community").is_none(), "Home must not show community banner");
+    h.get_by_label("Settings").click();
     h.run_steps(2);
-    assert_eq!(h.state().last_opened_url.as_deref(), Some(links::DISCORD));
-    assert_eq!(links::DISCORD, "https://discord.gg/artcraft");
-}
-
-#[test]
-fn home_screen_links() {
-    for (label, url) in [
-        ("Join our Discord", links::DISCORD),
-        ("PdfCraft web page", "https://getartcraft.com/apps/pdfcraft"),
-        ("PdfCraft on GitHub", "https://github.com/storytold/pdfcraft"),
-        ("ArtCraft website", "https://getartcraft.com"),
-    ] {
-        let mut h = harness(|_| {});
-        h.get_by_label("Join the ArtCraft community");
-        h.get_by_label(label).click();
-        h.run_steps(2);
-        assert_eq!(h.state().last_opened_url.as_deref(), Some(url), "{label}");
-    }
+    assert_eq!(h.state().dialog, Some(Dialog::Preferences));
 }
 
 #[test]

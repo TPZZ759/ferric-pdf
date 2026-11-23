@@ -64,6 +64,12 @@ jobs:
       - name: Verify ATTRIBUTION.toml asset hashes
         run: cargo xtask assets
 
+      - name: Cache verified OCR models and look-alike fonts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: assets/models
+          key: pdfcraft-models-${{ hashFiles('ATTRIBUTION.toml') }}
+
       - name: Fetch and SHA-256 verify OCR models and look-alike fonts
         run: cargo xtask models
 
@@ -111,6 +117,12 @@ jobs:
       - name: Verify ATTRIBUTION.toml asset hashes
         shell: pwsh
         run: cargo xtask assets
+
+      - name: Cache verified OCR models and look-alike fonts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: assets/models
+          key: pdfcraft-models-${{ hashFiles('ATTRIBUTION.toml') }}
 
       - name: Fetch and SHA-256 verify OCR models and look-alike fonts
         shell: pwsh

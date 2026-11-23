@@ -1,10 +1,11 @@
 //! Window chrome: tab strip (with the integrated macOS title bar), mode bar, right rail.
 
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, vec2};
+use pdfcraft_engine::catalog;
 
 use crate::canvas::{DocView, Fit, PageLayout};
 use crate::theme::{self, ThemePreference, Tokens};
-use crate::{Dialog, Mode, PdfCraftApp, PropsTab, RightPanel, icons, widgets};
+use crate::{Dialog, LeftPanel, Mode, PdfCraftApp, PropsTab, RightPanel, icons, panels::human_size, widgets};
 
 /// Height of the tab strip when it doubles as the macOS title bar (#789). AppKit draws the traffic
 /// lights itself, centred in the standard 28 pt title-bar band at the top of the window, and moving
@@ -52,8 +53,8 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     app.active = None;
                     app.combine_tab.focused = false;
                 }
-                // Keep the two icon buttons, Discord's text/padding and three gaps outside the scrolling tabs.
-                let controls_width = ui.fonts_mut(|f| f.layout_no_wrap("Discord".into(), theme::medium(13.0), t.text).size().x) + 2.0 * button + 50.0;
+                // Keep the three right-side utility icon buttons (Settings, Shortcuts, Theme) and gaps outside scrolling tabs.
+                let controls_width = 3.0 * button + 24.0;
                 // Open stays in sight after the tabs: its icon, text and padding, and the gaps around it.
                 let open_width = ui.fonts_mut(|f| f.layout_no_wrap(tl!("Open").into(), theme::medium(13.0), t.text).size().x) + 38.0 + 12.0;
                 let mut tabs_width = (ui.available_width() - controls_width - open_width).max(0.0);
@@ -213,9 +214,8 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     if icons::button(ui, "circle-help", button, false, tl!("Keyboard shortcuts")).clicked() {
                         app.dialog = Some(Dialog::Shortcuts);
                     }
-                    // One click to the community, from anywhere in the app.
-                    if widgets::ghost_button_sized(ui, "messages-square", "Discord", tab_h).on_hover_text(pdfcraft_engine::links::DISCORD).clicked() {
-                        app.execute("help.discord");
+                    if icons::button(ui, "settings", button, app.dialog == Some(Dialog::Preferences), tl!("Settings")).clicked() {
+                        app.dialog = Some(Dialog::Preferences);
                     }
                 });
             });
@@ -344,6 +344,10 @@ fn tab(
         if bg.a() > 0 {
             ui.painter().rect_filled(rect, CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, bg);
         }
+        if active {
+            let cap_bar = Rect::from_min_max(rect.left_top() + vec2(6.0, 0.0), rect.right_top() + vec2(-6.0, 2.5));
+            ui.painter().rect_filled(cap_bar, CornerRadius { nw: 0, ne: 0, sw: 2, se: 2 }, t.accent);
+        }
         icons::paint(
             ui,
             Rect::from_min_size(rect.min + vec2(6.0, (height - 16.0) / 2.0), vec2(16.0, 16.0)),
@@ -377,18 +381,23 @@ fn tab(
     })
 }
 
+/// Smart dark paper reading preset: soft charcoal background + crisp light text while keeping photos and colours intact.
+const SMART_DARK_PAPER: pdfcraft_render::ReadingColors = pdfcraft_render::ReadingColors {
+    params: Some(pdfcraft_render::ReadingParams { text: [0xE6, 0xEC, 0xF5], background: [0x1C, 0x20, 0x28], only_black: true, line_art: true }),
+};
+
 pub fn mode_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Panel::top("mode_bar")
-        .exact_size(48.0)
+        .exact_size(42.0)
         .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 0)).stroke(Stroke::new(1.0, t.divider)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 main_menu(app, ui);
                 ui.add_space(6.0);
-                ui.painter().vline(ui.cursor().left(), ui.max_rect().y_range().shrink(12.0), Stroke::new(1.0, t.divider));
-                ui.add_space(10.0);
+                ui.painter().vline(ui.cursor().left(), ui.max_rect().y_range().shrink(10.0), Stroke::new(1.0, t.divider));
+                ui.add_space(8.0);
                 for (mode, label) in
                     [(Mode::AllTools, "All tools"), (Mode::Read, "Read"), (Mode::Edit, "Edit"), (Mode::Convert, "Convert"), (Mode::Sign, "E-Sign")]
                 {
@@ -401,25 +410,105 @@ pub fn mode_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     let has_doc = app.active.is_some();
                     ui.add_enabled_ui(has_doc, |ui| {
                         let tip = crate::commands::command_tip(ui.ctx(), tl!("Print ({key})"), "print.dialog");
-                        if icons::button(ui, "printer", 32.0, false, &tip).clicked() {
+                        if icons::button(ui, "printer", 30.0, false, &tip).clicked() {
                             app.run_command("print.dialog");
                         }
                         let tip = crate::commands::command_tip(ui.ctx(), tl!("Save ({key})"), "file.save");
-                        if icons::button(ui, "save", 32.0, false, &tip).clicked() {
+                        if icons::button(ui, "save", 30.0, false, &tip).clicked() {
                             app.run_command("file.save");
                         }
+                        let reading_on = app.reading_colors.params.is_some();
+                        if icons::button(ui, "contrast", 30.0, reading_on, tl!("Reading colours")).clicked() {
+                            let next = if reading_on { pdfcraft_render::ReadingColors::default() } else { SMART_DARK_PAPER };
+                            app.set_reading_colors(next);
+                        }
                         let tip = crate::commands::command_tip(ui.ctx(), tl!("Document properties ({key})"), "file.properties");
-                        if icons::button(ui, "info", 32.0, false, &tip).clicked() {
+                        if icons::button(ui, "info", 30.0, false, &tip).clicked() {
                             app.dialog = Some(Dialog::Properties(PropsTab::Description));
                         }
                     });
                     ui.add_space(8.0);
-                    if widgets::search_box(ui, tl!("Find tools and commands"), 260.0).clicked() {
+                    if widgets::search_box(ui, tl!("Find tools and commands"), 250.0).clicked() {
                         app.palette_open = true;
                     }
                 });
             });
         });
+}
+
+/// Executive contextual command ribbon (38 px): one-click access to the tools for the active mode.
+pub fn command_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+    if app.active.is_none() || app.mode == Mode::Read {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let tools: &[&str] = match app.mode {
+        Mode::AllTools => &["edit", "fill_sign", "comment", "scan", "organize", "combine", "export", "redact", "protect"],
+        Mode::Edit => &["edit", "organize", "redact", "form", "measure"],
+        Mode::Convert => &["export", "scan", "combine", "create", "compress"],
+        Mode::Sign => &["fill_sign", "stamp", "certificate", "form", "protect"],
+        Mode::Read => &[],
+    };
+    let active_group = match app.left {
+        LeftPanel::Tool(id) => Some(id),
+        LeftPanel::AllTools => None,
+    };
+
+    egui::Panel::top("command_bar")
+        .exact_size(38.0)
+        .frame(egui::Frame::NONE.fill(t.panel).inner_margin(egui::Margin::symmetric(10, 0)).stroke(Stroke::new(1.0, t.divider)))
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let tools_tip = format!("{} — {}", tl!("All tools"), tl!("Side panels"));
+                if icons::button(ui, "panel-left", 28.0, app.left_open, &tools_tip).clicked() {
+                    app.left_open = !app.left_open;
+                }
+                ui.add_space(2.0);
+                ui.painter().vline(ui.cursor().left(), ui.max_rect().y_range().shrink(9.0), Stroke::new(1.0, t.divider));
+                ui.add_space(4.0);
+
+                egui::ScrollArea::horizontal()
+                    .id_salt("exec_command_bar")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let mut pick = None;
+                            for &id in tools {
+                                let Some(g) = catalog::group(id) else { continue };
+                                let selected = active_group == Some(g.id);
+                                if ribbon_tool_button(ui, &t, g.icon, tl!(g.label), selected).clicked() {
+                                    pick = Some(g.id);
+                                }
+                            }
+                            if let Some(id) = pick {
+                                app.select_tool(id);
+                            }
+                        });
+                    });
+            });
+        });
+}
+
+fn ribbon_tool_button(ui: &mut egui::Ui, t: &Tokens, icon: &str, label: &str, selected: bool) -> egui::Response {
+    let font = if selected { theme::semibold(12.0) } else { theme::medium(12.0) };
+    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), t.text).size().x);
+    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 34.0, 28.0), Sense::click());
+    // Distinct AccessKit label so kittest exact-match assertions on the left tool panel stay unique.
+    let a11y = format!("{}: {label}", tl!("All tools"));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, a11y.clone()));
+    let press = theme::Press::track(ui, &resp);
+    press.wash(ui, rect, 6, selected);
+    if selected {
+        ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.accent.gamma_multiply(0.35)), egui::StrokeKind::Inside);
+    }
+    let body = rect.translate(press.offset());
+    let icon_color = if selected { t.accent } else { t.icon };
+    let text_color = if selected { t.accent_text } else { t.text };
+    icons::paint(ui, Rect::from_min_size(body.min + vec2(8.0, 6.0), vec2(16.0, 16.0)), icon, 15.0, icon_color);
+    ui.painter().text(body.min + vec2(28.0, body.height() * 0.5), Align2::LEFT_CENTER, label, font, text_color);
+    theme::hand(resp)
 }
 
 fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
@@ -509,7 +598,7 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
 
 pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let Some((index, id)) = app.active_ids() else { return };
+    let Some((_index, id)) = app.active_ids() else { return };
     let Some(doc) = app.session.get(id) else { return };
     let has_signatures = doc.is_signed();
     let has_check = app.a11y.report.as_ref().is_some_and(|(d, _)| *d == id);
@@ -520,28 +609,26 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         !doc.info.layers.is_empty(),
         !doc.info.attachments.is_empty(),
     );
-    let page_count = doc.info.pages.len();
-    let labels: Vec<String> = doc.info.pages.iter().map(|p| p.label.clone()).collect();
     egui::Panel::right("rail")
         .resizable(false)
-        .exact_size(48.0)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(6, 8)).stroke(Stroke::new(1.0, t.divider)))
+        .exact_size(44.0)
+        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(5, 8)).stroke(Stroke::new(1.0, t.divider)))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             let mut rail_button = |ui: &mut egui::Ui, panel: RightPanel, icon: &str, tip: &str, has: bool| {
                 let selected = app.right == Some(panel) && (app.mode == Mode::Read || app.docking.exposed(crate::docking::Panel::Inspector));
-                let r = icons::button(ui, icon, 34.0, selected, tl!(tip));
+                let r = icons::button(ui, icon, 32.0, selected, tl!(tip));
                 if has && !selected {
-                    let c = r.rect.right_top() + vec2(-8.0, 8.0);
+                    let c = r.rect.right_top() + vec2(-7.0, 7.0);
                     ui.painter().circle_filled(c, 3.0, t.accent);
                 }
                 if r.clicked() {
                     app.choose_right_panel(if selected { None } else { Some(panel) });
                 }
             };
-            rail_button(ui, RightPanel::Comments, "message-square-text", "Comments", has_comments);
-            rail_button(ui, RightPanel::Bookmarks, "bookmark", "Bookmarks", has_outline);
             rail_button(ui, RightPanel::Pages, "files", "Page thumbnails", false);
+            rail_button(ui, RightPanel::Bookmarks, "bookmark", "Bookmarks", has_outline);
+            rail_button(ui, RightPanel::Comments, "message-square-text", "Comments", has_comments);
             rail_button(ui, RightPanel::Fields, "text-cursor-input", "Form fields", has_fields);
             rail_button(ui, RightPanel::Layers, "layers", "Layers", has_layers);
             rail_button(ui, RightPanel::Attachments, "paperclip", "Attachments", has_files);
@@ -550,76 +637,131 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 rail_button(ui, RightPanel::Accessibility, "accessibility", "Accessibility Checker", false);
             }
             rail_button(ui, RightPanel::Tags, "tag", "Tags", false);
-
-            // Page navigation cluster at the bottom (as in Acrobat's rail).
-            let view = &mut app.views[index];
-            let mut page_display = None;
-            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let tip = crate::commands::key_tip(ui.ctx(), tl!("Zoom out ({key})"), crate::commands::ZOOM_OUT);
-                if icons::button(ui, "zoom-out", 32.0, false, &tip).clicked() {
-                    view.zoom_step(false);
-                }
-                let tip = crate::commands::key_tip(ui.ctx(), tl!("Zoom in ({key})"), crate::commands::ZOOM_IN);
-                if icons::button(ui, "zoom-in", 32.0, false, &tip).clicked() {
-                    view.zoom_step(true);
-                }
-                // Between rotate and zoom, as in Acrobat. Its command runs once `view` is free.
-                let tip = crate::i18n::fmt(tl!("Page display: {layout}"), &[("layout", tl!(view.layout.label()))]);
-                let resp = icons::button(ui, view.layout.icon(), 32.0, false, &tip);
-                page_display = egui::Popup::menu(&resp)
-                    .show(|ui| {
-                        ui.set_min_width(220.0);
-                        rail_view_menu(ui, view)
-                    })
-                    .and_then(|r| r.inner);
-                let tip = crate::commands::key_tip(ui.ctx(), tl!("Rotate view clockwise ({key})"), crate::commands::ROTATE_CW);
-                if icons::button(ui, "rotate-cw", 32.0, false, &tip).clicked() {
-                    view.rotate_view(true);
-                }
-                // Not `columns-2` while fitting the page: that is the two-page view's icon.
-                let fit_icon = if view.fit == Fit::Width { "maximize" } else { "maximize-2" };
-                if icons::button(ui, fit_icon, 32.0, false, tl!("Toggle fit page / fit width")).clicked() {
-                    view.fit = if view.fit == Fit::Width { Fit::Page } else { Fit::Width };
-                    view.goto = Some((view.current, 0.0));
-                }
-                let zoom = format!("{:.0}%", view.zoom * 100.0);
-                ui.allocate_ui_with_layout(vec2(40.0, 16.0), Layout::top_down(Align::Center), |ui| {
-                    ui.label(egui::RichText::new(zoom).font(theme::medium(11.0)).color(t.text_muted));
-                });
-                ui.add_space(6.0);
-                if icons::button(ui, "chevron-down", 30.0, false, tl!("Next page")).clicked() {
-                    view.step_page(true);
-                }
-                if icons::button(ui, "chevron-up", 30.0, false, tl!("Previous page")).clicked() {
-                    view.step_page(false);
-                }
-                ui.label(egui::RichText::new(page_count.to_string()).font(theme::regular(11.0)).color(t.text_muted));
-                let edit = egui::TextEdit::singleline(&mut view.page_input)
-                    .id(egui::Id::new("page-input"))
-                    .desired_width(34.0)
-                    .horizontal_align(Align::Center)
-                    .font(theme::medium(12.0))
-                    .margin(vec2(2.0, 4.0));
-                let r = egui::Frame::NONE
-                    .fill(t.field)
-                    .stroke(Stroke::new(1.0, t.border))
-                    .corner_radius(CornerRadius::same(5))
-                    .show(ui, |ui| ui.add(edit))
-                    .inner
-                    .on_hover_text(tl!("Current page — type a page number or label (such as iv) and press Enter"));
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    // A page label first (logical page numbers, as Acrobat), then a number.
-                    let typed = view.page_input.clone();
-                    if !view.go_to_typed(&typed, &labels) {
-                        view.page_input = (view.current + 1).to_string();
-                    }
-                }
-            });
-            if let Some(id) = page_display {
-                app.execute(id);
-            }
         });
+}
+
+/// Executive bottom status bar (30 px): document metadata on the left, horizontal page navigation
+/// in the center, and page-display / rotate / fit / zoom controls on the right.
+pub fn status_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let Some((index, id)) = app.active_ids() else { return };
+    let Some(doc) = app.session.get(id) else { return };
+    let page_count = doc.info.pages.len();
+    let file_size = doc.info.file_size;
+    let is_signed = doc.is_signed();
+    let labels: Vec<String> = doc.info.pages.iter().map(|p| p.label.clone()).collect();
+    let current_dims = doc.info.pages.get(app.views[index].current).map(|p| (p.width, p.height));
+
+    let mut page_display = None;
+    egui::Panel::bottom("status_bar")
+        .resizable(false)
+        .exact_size(30.0)
+        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(12, 0)).stroke(Stroke::new(1.0, t.divider)))
+        .show(ui, |ui| {
+            let full = ui.max_rect();
+            let view = &mut app.views[index];
+
+            // Left: file stats (pages, size, current page dimensions, signed indicator).
+            let mut summary = format!(
+                "{}  \u{00B7}  {}",
+                crate::i18n::trn(crate::i18n::current(), page_count as u64, "{n} page", "{n} pages"),
+                human_size(file_size),
+            );
+            if let Some((w_pt, h_pt)) = current_dims {
+                let w_mm = (w_pt * 25.4 / 72.0).round() as i32;
+                let h_mm = (h_pt * 25.4 / 72.0).round() as i32;
+                summary.push_str(&format!("  \u{00B7}  {w_mm} \u{00D7} {h_mm} mm"));
+            }
+            if is_signed {
+                summary.push_str(&format!("  \u{00B7}  {}", tl!("Signatures")));
+            }
+
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(egui::RichText::new(summary).font(theme::regular(11.5)).color(t.text_muted));
+
+                // Right cluster: page display, rotate, fit, and zoom controls.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let tip = crate::commands::key_tip(ui.ctx(), tl!("Zoom in ({key})"), crate::commands::ZOOM_IN);
+                    if icons::button(ui, "zoom-in", 24.0, false, &tip).clicked() {
+                        view.zoom_step(true);
+                    }
+                    let zoom_text = format!("{:.0}%", view.zoom * 100.0);
+                    let zoom_resp = ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(zoom_text).font(theme::medium(11.5)).color(t.text))
+                                .frame(false)
+                                .min_size(vec2(42.0, 22.0)),
+                        )
+                        .on_hover_text(tl!("Actual size"));
+                    if theme::hand(zoom_resp).clicked() {
+                        view.set_zoom(1.0);
+                    }
+                    let tip = crate::commands::key_tip(ui.ctx(), tl!("Zoom out ({key})"), crate::commands::ZOOM_OUT);
+                    if icons::button(ui, "zoom-out", 24.0, false, &tip).clicked() {
+                        view.zoom_step(false);
+                    }
+
+                    ui.add_space(4.0);
+                    ui.painter().vline(ui.cursor().right(), full.y_range().shrink(7.0), Stroke::new(1.0, t.divider));
+                    ui.add_space(4.0);
+
+                    let fit_icon = if view.fit == Fit::Width { "maximize" } else { "maximize-2" };
+                    if icons::button(ui, fit_icon, 24.0, false, tl!("Toggle fit page / fit width")).clicked() {
+                        view.fit = if view.fit == Fit::Width { Fit::Page } else { Fit::Width };
+                        view.goto = Some((view.current, 0.0));
+                    }
+                    let tip = crate::commands::key_tip(ui.ctx(), tl!("Rotate view clockwise ({key})"), crate::commands::ROTATE_CW);
+                    if icons::button(ui, "rotate-cw", 24.0, false, &tip).clicked() {
+                        view.rotate_view(true);
+                    }
+                    let tip = crate::i18n::fmt(tl!("Page display: {layout}"), &[("layout", tl!(view.layout.label()))]);
+                    let resp = icons::button(ui, view.layout.icon(), 24.0, false, &tip);
+                    page_display = egui::Popup::menu(&resp)
+                        .show(|ui| {
+                            ui.set_min_width(220.0);
+                            rail_view_menu(ui, view)
+                        })
+                        .and_then(|r| r.inner);
+
+                    ui.add_space(8.0);
+                    ui.painter().vline(ui.cursor().right(), full.y_range().shrink(7.0), Stroke::new(1.0, t.divider));
+                    ui.add_space(8.0);
+
+                    // Horizontal page navigation cluster: < [ 1 ] / N >
+                    if icons::button(ui, "chevron-right", 24.0, false, tl!("Next page")).clicked() {
+                        view.step_page(true);
+                    }
+                    ui.label(egui::RichText::new(format!("/ {page_count}")).font(theme::regular(11.5)).color(t.text_muted));
+                    let edit = egui::TextEdit::singleline(&mut view.page_input)
+                        .id(egui::Id::new("page-input"))
+                        .desired_width(36.0)
+                        .horizontal_align(Align::Center)
+                        .font(theme::medium(11.5))
+                        .margin(vec2(2.0, 2.0));
+                    let r = egui::Frame::NONE
+                        .fill(t.field)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(CornerRadius::same(4))
+                        .show(ui, |ui| ui.add(edit))
+                        .inner
+                        .on_hover_text(tl!("Current page — type a page number or label (such as iv) and press Enter"));
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let typed = view.page_input.clone();
+                        if !view.go_to_typed(&typed, &labels) {
+                            view.page_input = (view.current + 1).to_string();
+                        }
+                    }
+                    if icons::button(ui, "chevron-left", 24.0, false, tl!("Previous page")).clicked() {
+                        view.step_page(false);
+                    }
+                });
+            });
+        });
+    if let Some(cmd) = page_display {
+        app.execute(cmd);
+    }
 }
 
 /// View ▸ Page display and the rail's Page display menu: the layouts and the cover page.
