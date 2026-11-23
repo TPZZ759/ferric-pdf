@@ -54,6 +54,11 @@ const DIFF_THRESHOLD: u8 = 16;
 const GOOD: f64 = 0.001;
 /// What a tool says when the document's permissions forbid changing it.
 const RESTRICTED: &str = "security settings don't allow changes";
+
+/// What the editor says when it refuses to edit text something drawn later paints over (a filled
+/// shape, or a picture that isn't the page's scan): the change would show nowhere. Such text is
+/// not editable as visible text, and the refusal is the expected answer, not a failed edit.
+const HIDDEN: &str = "so changing it would change nothing that shows";
 /// Most Form XObjects per page whose text is extracted for the coverage split.
 const MAX_FORMS: usize = 24;
 
@@ -271,6 +276,10 @@ struct PageReport {
     /// away). Later retypes are compared with the page as it is then drawn.
     #[serde(skip_serializing_if = "is_zero")]
     save_changed_look: usize,
+    /// Edits (identity or retype) the editor refused because the text is painted over by
+    /// something drawn later: not measured.
+    #[serde(skip_serializing_if = "is_zero")]
+    hidden_refused: usize,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -819,6 +828,10 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
                     pr.error = Some(e);
                     return Ok(());
                 }
+                Err(e) if e.contains(HIDDEN) => {
+                    pr.hidden_refused += 1;
+                    continue;
+                }
                 Err(e) => rec.error = Some(e),
                 Ok(_) => {
                     let after_lines = m.tool("text_lines", at.clone())?.ok().map(|v| items(&v, "lines", "line"));
@@ -877,6 +890,10 @@ fn measure_page(m: &mut Mcp, doc: u64, page: u64, path: &Path, o: &Options, pr: 
             eprintln!("retype {} page {page} paragraph {}: {from:?} -> {to:?}", path.display(), p.index);
         }
         match m.tool("text_edit", json!({ "doc": doc, "page": page, "paragraph": p.index, "text": text }))? {
+            Err(e) if e.contains(HIDDEN) => {
+                pr.hidden_refused += 1;
+                continue;
+            }
             Err(e) => rec.error = Some(e),
             Ok(_) => {
                 rec.reads_new = m
@@ -1897,6 +1914,7 @@ fn summarize(files: &[FileReport], found: usize, too_big: usize, skipped_budget:
         "identity_lines": identity_summary(pages.iter().flat_map(|p| &p.line_identity)),
         "retype": retype_summary(&retypes),
         "save_changed_look": pages.iter().map(|p| p.save_changed_look).sum::<usize>(),
+        "hidden_refused": pages.iter().map(|p| p.hidden_refused).sum::<usize>(),
         "retype_rotated": retype_summary(&retypes.iter().copied().filter(|r| rotated(r.angle)).collect::<Vec<_>>()),
         "retype_styled": retype_summary(&retypes.iter().copied().filter(|r| r.styled).collect::<Vec<_>>()),
         "retype_scanned": retype_summary(&retypes.iter().copied().filter(|r| r.scanned).collect::<Vec<_>>()),
@@ -1985,6 +2003,10 @@ fn markdown(o: &Options, cli: &Path, s: &Value, files: &[FileReport]) -> String 
         ));
     }
     line(format!("- Pages drawn differently after a retype was saved and undone (compared afresh from then on): {}", s["save_changed_look"]));
+    line(format!(
+        "- Edits refused because the text is painted over by something drawn later (not measured): {}",
+        s["hidden_refused"].as_u64().unwrap_or(0)
+    ));
     let c = &s["coverage"];
     line(format!(
         "- Coverage: {} of {} extracted words are editable ({}); {} missing, {} of them inside Form XObjects (form-xobject)\n",

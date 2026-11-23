@@ -351,10 +351,57 @@ pub(crate) fn lay_words(
             }
             let (scale, shrink) = fitted.unwrap_or((1.0, 1.0));
             let (o, u, v) = direction(scan, ml, start).ok_or_else(no_direction)?;
+            let box_along = |it: &Item| -> Option<(f64, f64)> {
+                let other = measured.get(it.m)?;
+                let bs: Vec<(f64, f64)> = other.m.words.get(it.words.clone())?.iter().map(|w| w.box_s).collect();
+                let b0 = bs.iter().map(|s| s.0).reduce(f64::min)?;
+                let b1 = bs.iter().map(|s| s.1).reduce(f64::max)?;
+                if it.m == first.m {
+                    return Some((b0, b1));
+                }
+                let (a, b) = other.m.baseline();
+                let s = |val: f64| ml.frame.local(other.frame.at(val, a + b * val)).map(|p| p.0);
+                Some((s(b0)?, s(b1)?))
+            };
+            let to_u = |s_px: f64| {
+                let (a, b) = ml.m.baseline();
+                let pt = scan.to_user(ml.frame.at(s_px, a + b * s_px));
+                let d = super::sub(pt, o);
+                d[0] * u[0] + d[1] * u[1]
+            };
+            let pad = (0.05 * px).max(0.5);
+            let lo = i
+                .checked_sub(1)
+                .and_then(|k| row.get(k))
+                .and_then(|it| {
+                    let a = along(it).map(|s| s.1);
+                    let b = box_along(it).map(|s| s.1);
+                    match (a, b) {
+                        (Some(x), Some(y)) => Some(x.max(y)),
+                        (x, y) => x.or(y),
+                    }
+                })
+                .map(|s| to_u(s + pad))
+                .unwrap_or(f64::NEG_INFINITY);
+            let next_shift =
+                row.get(j).and_then(|it| moves.iter().find(|mv| mv.m == it.m && mv.words.contains(&it.words)).map(|mv| mv.delta)).unwrap_or(0.0);
+            let hi = row
+                .get(j)
+                .and_then(|it| {
+                    let a = along(it).map(|s| s.0);
+                    let b = box_along(it).map(|s| s.0);
+                    match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (x, y) => x.or(y),
+                    }
+                })
+                .map(|s| to_u(s + next_shift - pad))
+                .unwrap_or(f64::INFINITY);
+            let layer_bounds = (lo.is_finite() || hi.is_finite()).then_some((lo, hi));
             if let Some(list) = owned.get_mut(first.m) {
                 list.push((start, runs.len()));
             }
-            runs.push(Run { text, origin: o, u, v, scale: scale * set, shrink, em: Some(layer_size(ml, st)) });
+            runs.push(Run { text, origin: o, u, v, scale: scale * set, shrink, em: Some(layer_size(ml, st)), layer_bounds });
             i = j;
         }
     }

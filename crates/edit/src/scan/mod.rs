@@ -147,8 +147,10 @@ pub struct FamilyScore {
 /// Mark the lines that are recognised text over a scan: invisible, with their centre on an
 /// image the page shows (drawn by the page or by a form it draws). Text a later picture paints
 /// over ([`covered`]: Microsoft Lens writes its recognised words visibly, then the photo on top)
-/// is hidden as much as invisible text is, and is a scan's recognised text too; text a later
-/// filled shape paints over (white-out) is hidden but not scanned.
+/// is hidden as much as invisible text is, and is a scan's recognised text too when the pictures
+/// are the page's rendition of its text ([`Cover::Image`]); text a later filled shape paints over
+/// (white-out), or a picture over a few words of an otherwise readable page, is hidden but not
+/// scanned.
 pub(crate) fn mark_scanned(doc: &Document, page: usize, lines: &mut [TextLine]) {
     // Painted-over text was read as invisible already ([`covered::covered_runs`]).
     if !lines.iter().any(|l| l.invisible) {
@@ -159,7 +161,11 @@ pub(crate) fn mark_scanned(doc: &Document, page: usize, lines: &mut [TextLine]) 
     let rects: Vec<[f64; 4]> = images.iter().filter(|i| i.width > 1 && i.height > 1).map(|i| i.rect).collect();
     for (l, c) in lines.iter_mut().zip(&covers) {
         let at = centre(l.rect);
-        l.scanned = l.invisible && *c != Some(Cover::Shape) && !l.vertical && !l.words.is_empty() && rects.iter().any(|r| inside(r, at));
+        l.scanned = l.invisible
+            && !matches!(c, Some(Cover::Shape | Cover::Picture))
+            && !l.vertical
+            && !l.words.is_empty()
+            && rects.iter().any(|r| inside(r, at));
     }
 }
 
@@ -1080,6 +1086,10 @@ struct Run {
     shrink: f64,
     /// The size its recognised words are written at (the style's when `None`).
     em: Option<f64>,
+    /// Optional `[lo, hi]` bounds along `u` from `origin` (user space) for this run's invisible
+    /// recognised text layer, keeping it from overlapping neighbouring unedited words on the row
+    /// without shifting the painted letters.
+    layer_bounds: Option<(f64, f64)>,
 }
 
 /// The size an edited line's recognised words are written at: the line's own, so it stays one
@@ -1347,7 +1357,7 @@ pub(crate) fn edit(
                 *e = (from..words.end).collect();
             }
             let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
-            runs.push(Run { text: shown, origin: o, u, v, scale, shrink, em: Some(layer_size(ml, &st)) });
+            runs.push(Run { text: shown, origin: o, u, v, scale, shrink, em: Some(layer_size(ml, &st)), layer_bounds: None });
             let groups = crate::text::word_groups(&ml.line);
             let before: Vec<_> = groups.iter().filter(|g| g.end <= from).cloned().collect();
             let after: Vec<_> = groups.iter().filter(|g| g.start >= words.end).cloned().collect();
@@ -1387,7 +1397,7 @@ pub(crate) fn edit(
                 *e = (0..ml.line.words.len()).collect();
             }
             let (o, u, v) = direction(&scan, ml, start).ok_or_else(no_direction)?;
-            runs.push(Run { text: shown, origin: o, u, v, scale, shrink, em: Some(layer_size(ml, &st)) });
+            runs.push(Run { text: shown, origin: o, u, v, scale, shrink, em: Some(layer_size(ml, &st)), layer_bounds: None });
             layer_lines.push(vec![Slot::Run(0)]);
             metrics
         }
@@ -1435,7 +1445,7 @@ pub(crate) fn edit(
                 let down = j as f64 * pitch;
                 let o = [origin[0] + u[0] * shift - v[0] * down, origin[1] + u[1] * shift - v[1] * down];
                 layer_lines.push(vec![Slot::Run(runs.len())]);
-                runs.push(Run { text: shown(line), origin: o, u, v, scale: 1.0, shrink: 1.0, em: None });
+                runs.push(Run { text: shown(line), origin: o, u, v, scale: 1.0, shrink: 1.0, em: None, layer_bounds: None });
             }
             metrics
         }
@@ -1510,6 +1520,43 @@ fn run_matrix(run: &Run, pt: f64) -> Matrix {
     let pt = pt * run.shrink;
     let (x, y) = (mul(run.u, pt * run.scale / 1000.0), mul(run.v, pt / 1000.0));
     Matrix([x[0], x[1], y[0], y[1], run.origin[0], run.origin[1]])
+}
+
+/// Keep a run's invisible recognised words within `run.layer_bounds` along `run.u` so text
+/// extraction never interleaves them with an unedited neighbour whose OCR box slightly overlaps
+/// the measured ink. Painted letters are unaffected.
+fn clamp_layer_words(run: &Run, words: &mut [LayerWord]) {
+    let Some((lo, hi)) = run.layer_bounds else { return };
+    if words.is_empty() {
+        return;
+    }
+    let proj = |p: [f64; 2]| {
+        let d = sub(p, run.origin);
+        d[0] * run.u[0] + d[1] * run.u[1]
+    };
+    let spans: Vec<(f64, f64)> = words.iter().map(|w| (proj(w.origin), proj(add(w.origin, w.across)))).collect();
+    let span_a = spans.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+    let span_b = spans.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+    let len = span_b - span_a;
+    if !(len.is_finite() && len > 1e-6) {
+        return;
+    }
+    let target_a = if lo.is_finite() { span_a.max(lo) } else { span_a };
+    let target_b = if hi.is_finite() { span_b.min(hi) } else { span_b };
+    if target_a == span_a && target_b == span_b {
+        return;
+    }
+    let new_len = target_b - target_a;
+    if !(new_len.is_finite() && new_len > 0.5) {
+        return;
+    }
+    let scale = new_len / len;
+    for (w, (a, b)) in words.iter_mut().zip(spans) {
+        let na = target_a + (a - span_a) * scale;
+        let nb = target_a + (b - span_a) * scale;
+        w.origin = add(run.origin, mul(run.u, na));
+        w.across = mul(run.u, nb - na);
+    }
 }
 
 /// The words of a run (split at spaces) as recognised words over the letters drawn.
@@ -1687,6 +1734,7 @@ fn finish(
         .zip(&glyphs)
         .map(|(r, g)| {
             let mut words = run_words(r, g, st.pt);
+            clamp_layer_words(r, &mut words);
             if let Some(em) = r.em {
                 words.iter_mut().for_each(|w| w.up = mul(r.v, em));
             }
