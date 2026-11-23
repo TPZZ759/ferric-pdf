@@ -7,8 +7,8 @@
 //! on a transparent background, trimmed, so it is placed, saved and reused like any image
 //! signature.
 //!
-//! Everything is local and bounded: the photo is decoded within the same limits as an imported
-//! image signature (a 4 MiB file, 32 megapixels, 8192 pixels per side), downscaled to at most
+//! Everything is local and bounded: the photo is decoded within bounded limits (a 20 MiB file,
+//! 32 megapixels, 8192 pixels per side), downscaled to at most
 //! 4 megapixels and [`WORKING_MAX_SIDE`] pixels per side, and only that copy is kept. So one
 //! scan of the whole frame touches at most 4 megapixels.
 //!
@@ -34,8 +34,9 @@ use image::{DynamicImage, ImageFormat, RgbImage};
 
 use crate::signature_image::{SignatureImage, SignatureImageError};
 
-/// Largest photo file accepted: the image signature limit (decoding shares its limits too).
-pub const MAX_PHOTO_BYTES: usize = crate::signature_image::MAX_SIGNATURE_IMAGE_BYTES;
+/// Largest photo file accepted: raw phone camera JPEGs routinely exceed 4 MiB, and the decoded
+/// copy is immediately downscaled to 4 megapixels (with the saved PNG still capped at 4 MiB).
+pub const MAX_PHOTO_BYTES: usize = 20 << 20;
 /// Longest side of the copy that is kept and scanned (it also holds at most 4 megapixels).
 pub const WORKING_MAX_SIDE: u32 = 4096;
 /// Longest side of the framed area that is cleaned for the final signature.
@@ -77,7 +78,7 @@ const TRIM_PADDING: usize = 8;
 pub enum ScanError {
     #[error("Choose a PNG or JPEG photo.")]
     Format,
-    #[error("Choose a photo smaller than 4 MiB and 32 megapixels (at most 8192 pixels per side).")]
+    #[error("Choose a photo smaller than 20 MiB and 32 megapixels (at most 8192 pixels per side).")]
     Size,
     #[error("No signature was found in the frame. Move the frame over the signature or raise the ink sensitivity.")]
     NoInk,
@@ -144,9 +145,9 @@ impl SignaturePhoto {
         if bytes.len() > MAX_PHOTO_BYTES {
             return Err(ScanError::Size);
         }
-        // The image signature decoder: same limits, EXIF orientation (phones store portrait
-        // photos as landscape pixels plus an orientation), scaled down to 4 megapixels.
-        let image = crate::signature_image::decode_source(bytes).map_err(|e| match e {
+        // The image signature decoder: bounded to 32 MP / 8192 px, EXIF orientation (phones store
+        // portrait photos as landscape pixels plus an orientation), scaled down to 4 megapixels.
+        let image = crate::signature_image::decode_source_bounded(bytes, MAX_PHOTO_BYTES).map_err(|e| match e {
             SignatureImageError::Size => ScanError::Size,
             SignatureImageError::Format => ScanError::Format,
             e => ScanError::Signature(e),
@@ -630,8 +631,8 @@ mod tests {
         out.into_inner()
     }
 
-    /// Photos keep the image signature limits (#1124): a 4 MiB file, at most 32 megapixels and
-    /// 8192 pixels per side decoded, and a working copy of at most 4 megapixels.
+    /// Photos keep bounded source limits (#1124): up to 20 MiB file (for raw phone JPEGs), at most
+    /// 32 megapixels and 8192 pixels per side decoded, and a working copy of at most 4 megapixels.
     #[test]
     fn photos_keep_the_image_signature_limits() {
         let png = |image: &RgbImage| {
@@ -639,6 +640,23 @@ mod tests {
             image.write_to(&mut out, ImageFormat::Png).unwrap();
             out.into_inner()
         };
+        assert_eq!(MAX_PHOTO_BYTES, 20 << 20);
+        // A valid photo larger than the old 4 MiB cap (padded with JPEG comment segments) is accepted.
+        let base_jpg = {
+            let mut out = Cursor::new(Vec::new());
+            RgbImage::from_pixel(64, 32, image::Rgb([230, 230, 225])).write_to(&mut out, ImageFormat::Jpeg).unwrap();
+            out.into_inner()
+        };
+        let mut big_jpg = Vec::with_capacity((5 << 20) + base_jpg.len());
+        big_jpg.extend_from_slice(&base_jpg[..2]);
+        for _ in 0..80 {
+            // 64 KiB JPEG COM (0xFF 0xFE) segment: 80 * 64 KiB = 5 MiB.
+            big_jpg.extend_from_slice(&[0xFF, 0xFE, 0xFF, 0xFE]);
+            big_jpg.resize(big_jpg.len() + 0xFFFC, b' ');
+        }
+        big_jpg.extend_from_slice(&base_jpg[2..]);
+        assert!(big_jpg.len() > crate::signature_image::MAX_SIGNATURE_IMAGE_BYTES);
+        assert_eq!(SignaturePhoto::from_bytes(&big_jpg).unwrap().size(), [64, 32]);
         assert!(matches!(SignaturePhoto::from_bytes(&vec![0; MAX_PHOTO_BYTES + 1]), Err(ScanError::Size)));
         assert!(SignaturePhoto::read(std::io::repeat(0)).is_err());
         assert!(matches!(SignaturePhoto::from_bytes(&png(&RgbImage::new(8193, 1))), Err(ScanError::Size)));

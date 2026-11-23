@@ -122,7 +122,13 @@ pub struct SignatureImage {
 /// per side, bounded allocation), upright per its EXIF orientation and scaled down to at most
 /// 4 megapixels and 4096 pixels per side. Shared by image signatures and scanned photos.
 pub(crate) fn decode_source(bytes: &[u8]) -> Result<DynamicImage, SignatureImageError> {
-    if bytes.len() > MAX_SIGNATURE_IMAGE_BYTES {
+    decode_source_bounded(bytes, MAX_SIGNATURE_IMAGE_BYTES)
+}
+
+/// Like [`decode_source`], with an explicit compressed-file byte limit (phone photos scanned for
+/// signatures are larger than 4 MiB before downscaling to 4 megapixels).
+pub(crate) fn decode_source_bounded(bytes: &[u8], max_bytes: usize) -> Result<DynamicImage, SignatureImageError> {
+    if bytes.len() > max_bytes {
         return Err(SignatureImageError::Size);
     }
     let format = image::guess_format(bytes).map_err(|_| SignatureImageError::Format)?;

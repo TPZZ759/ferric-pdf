@@ -1,0 +1,188 @@
+name: Windows Portable Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional; defaults to dev-YYYYMMDD-<shortsha>)"
+        type: string
+        default: ""
+  push:
+    tags:
+      - "dev-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-portable-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build & Verify Windows x64 Portable Release
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned craft-fonts
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: 3d9ab3a132ed0eff457e424226a435a901da30d3
+          path: _craft-fonts
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-portable-v1
+
+      - name: Verify ATTRIBUTION.toml asset hashes
+        shell: pwsh
+        run: cargo xtask assets
+
+      - name: Fetch and SHA-256 verify OCR models and look-alike fonts
+        shell: pwsh
+        run: cargo xtask models
+
+      - name: Run core edit, engine, and automation tests
+        shell: pwsh
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+          CRAFT_FONTS_DIR: "${{ github.workspace }}\\_craft-fonts"
+          PDFCRAFT_MODELS: "${{ github.workspace }}\\assets\\models"
+        run: |
+          cargo test --no-fail-fast -p pdfcraft-edit -p pdfcraft-engine -p pdfcraft-automation
+
+      - name: Build release binaries (pdfcraft + pdfcraft-cli)
+        shell: pwsh
+        env:
+          CARGO_INCREMENTAL: "0"
+          CRAFT_FONTS_DIR: "${{ github.workspace }}\\_craft-fonts"
+          PDFCRAFT_MODELS: "${{ github.workspace }}\\assets\\models"
+          PDFCRAFT_REQUIRE_WINRES: "1"
+        run: |
+          cargo build --release -p pdfcraft -p pdfcraft-cli
+
+      - name: Scan built binaries with Windows Defender
+        shell: pwsh
+        run: |
+          $mp = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+          if (Test-Path $mp) {
+            & $mp -Scan -ScanType 3 -File "target\release\pdfcraft.exe"
+            if ($LASTEXITCODE -ne 0) { throw "Defender flagged pdfcraft.exe" }
+            & $mp -Scan -ScanType 3 -File "target\release\pdfcraft-cli.exe"
+            if ($LASTEXITCODE -ne 0) { throw "Defender flagged pdfcraft-cli.exe" }
+          } else {
+            Write-Host "MpCmdRun.exe not present on runner; skipping Defender scan."
+          }
+
+      - name: Package portable zip and SHA256SUMS.txt
+        id: pkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shortSha = $env:GITHUB_SHA.Substring(0, 9)
+          $dateStr = (Get-Date).ToUniversalTime().ToString('yyyyMMdd')
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) {
+            if ($env:GITHUB_REF_TYPE -eq 'tag') {
+              $tag = $env:GITHUB_REF_NAME
+            } else {
+              $tag = "dev-$dateStr-$shortSha"
+            }
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          $stage = Join-Path $env:RUNNER_TEMP 'pdfcraft-portable'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force $stage | Out-Null
+
+          Copy-Item "target\release\pdfcraft.exe" "$stage\pdfcraft.exe"
+          Copy-Item "target\release\pdfcraft-cli.exe" "$stage\pdfcraft-cli.exe"
+          Copy-Item "scripts\install-windows.ps1" "$stage\install-windows.ps1"
+          Copy-Item -Recurse "assets\models" "$stage\models"
+
+          $launchCmd = @(
+            '@echo off',
+            'start "" "%~dp0pdfcraft.exe" %*'
+          ) -join "`r`n"
+          [IO.File]::WriteAllText("$stage\LAUNCH-PDFCRAFT.cmd", $launchCmd)
+
+          $modelCount = (Get-ChildItem "$stage\models" -File).Count
+          $rustcVer = (& rustc --version)
+          $buildInfo = @(
+            "PdfCraft Portable Windows x64 Build",
+            "===================================",
+            "Repository:   ${{ github.repository }}",
+            "Ref:          ${{ github.ref_name }}",
+            "Commit:       $env:GITHUB_SHA",
+            "Tag:          $tag",
+            "Built (UTC):  $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ssZ'))",
+            "Runner:       windows-latest (GitHub-hosted)",
+            "Toolchain:    $rustcVer",
+            "craft-fonts:  3d9ab3a132ed0eff457e424226a435a901da30d3",
+            "Models:       $modelCount SHA-256 verified files",
+            "Workflow Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ) -join "`n"
+          [IO.File]::WriteAllText("$stage\BUILD-INFO.txt", $buildInfo + "`n")
+
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          $zipPath = Join-Path $dist 'PdfCraft-windows-x64-portable.zip'
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            Push-Location $stage
+            & 7z a -tzip -mx=5 $zipPath *
+            Pop-Location
+            if ($LASTEXITCODE -ne 0) { throw "7z failed" }
+          } else {
+            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          }
+
+          $hZip = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hApp = (Get-FileHash "$stage\pdfcraft.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hCli = (Get-FileHash "$stage\pdfcraft-cli.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = @(
+            "$hZip  PdfCraft-windows-x64-portable.zip",
+            "$hApp  pdfcraft.exe",
+            "$hCli  pdfcraft-cli.exe"
+          ) -join "`n"
+          [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), $sums + "`n")
+          Copy-Item "$stage\BUILD-INFO.txt" (Join-Path $dist 'BUILD-INFO.txt')
+
+          Write-Host "Packaged $zipPath ($(([math]::Round((Get-Item $zipPath).Length / 1MB, 1))) MB)"
+          Write-Host $sums
+
+      - name: Publish private GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.pkg.outputs.tag }}"
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          $notes = Get-Content (Join-Path $dist 'BUILD-INFO.txt') -Raw
+          $exists = gh release view $tag --repo "${{ github.repository }}" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag `
+              (Join-Path $dist 'PdfCraft-windows-x64-portable.zip') `
+              (Join-Path $dist 'SHA256SUMS.txt') `
+              (Join-Path $dist 'BUILD-INFO.txt') `
+              --clobber --repo "${{ github.repository }}"
+          } else {
+            gh release create $tag `
+              (Join-Path $dist 'PdfCraft-windows-x64-portable.zip') `
+              (Join-Path $dist 'SHA256SUMS.txt') `
+              (Join-Path $dist 'BUILD-INFO.txt') `
+              --target "$env:GITHUB_SHA" `
+              --title "PdfCraft Dev ($tag)" `
+              --notes "$notes" `
+              --latest `
+              --repo "${{ github.repository }}"
+          }
