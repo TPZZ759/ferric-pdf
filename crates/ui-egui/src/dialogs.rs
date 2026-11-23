@@ -77,7 +77,7 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
         ui.set_width(match dialog {
             Dialog::Properties(_) => 640.0,
             Dialog::Print => 820.0,
-            Dialog::FieldProps | Dialog::BulkFieldProps => 600.0,
+            Dialog::FieldProps | Dialog::BulkFieldProps | Dialog::Preferences => 600.0,
             Dialog::About => 780.0,
             _ => 520.0,
         });
@@ -905,8 +905,12 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
             }
             Dialog::Preferences => {
                 // The settings outgrow a short window: scroll them rather than run off the screen.
-                let max = (ui.ctx().content_rect().height() - 120.0).max(200.0);
-                close = egui::ScrollArea::vertical().max_height(max).show(ui, |ui| crate::js_ui::preferences_body(ui, app, &t)).inner;
+                let height = (ui.ctx().content_rect().height() - 140.0).clamp(240.0, 660.0);
+                close = egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .show(ui, |ui| crate::js_ui::preferences_body(ui, app, &t))
+                    .inner;
                 return;
             }
             Dialog::RecognizeText => {

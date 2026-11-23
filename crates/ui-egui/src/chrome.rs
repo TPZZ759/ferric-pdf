@@ -4,7 +4,7 @@ use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, ve
 use pdfcraft_engine::catalog;
 
 use crate::canvas::{DocView, Fit, PageLayout};
-use crate::theme::{self, ThemePreference, Tokens};
+use crate::theme::{self, AccentColor, DarkTheme, LightTheme, ThemeKind, ThemePreference, ThemeSpec, Tokens};
 use crate::{Dialog, LeftPanel, Mode, PdfCraftApp, PropsTab, RightPanel, icons, panels::human_size, widgets};
 
 /// Height of the tab strip when it doubles as the macOS title bar (#789). AppKit draws the traffic
@@ -210,7 +210,10 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                             ThemePreference::Dark => "view.theme.system",
                         });
                     }
-                    egui::Popup::context_menu(&response).id(response.id.with("theme_menu")).show(|ui| appearance_menu(app, ui));
+                    egui::Popup::context_menu(&response)
+                        .id(response.id.with("theme_menu"))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| appearance_menu(app, ui));
                     if icons::button(ui, "circle-help", button, false, tl!("Keyboard shortcuts")).clicked() {
                         app.dialog = Some(Dialog::Shortcuts);
                     }
@@ -222,33 +225,208 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         });
 }
 
-/// Both theme entry points use the same choices and command path.
+/// Menu ▸ View ▸ Display theme: full live viewer theme & accent colour picker.
 fn theme_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
-    for (preference, command, label) in [
-        (ThemePreference::System, "view.theme.system", "Use system setting"),
-        (ThemePreference::Light, "view.theme.light", "Light gray"),
-        (ThemePreference::Dark, "view.theme.dark", "Dark gray"),
-    ] {
-        if ui.add(widgets::radio(app.theme_preference == preference, tl!(label))).clicked() {
-            app.execute(command);
-            ui.close();
-        }
-    }
-    ui.separator();
-    if ui.button(tl!("Appearance settings…")).clicked() {
-        app.dialog = Some(Dialog::Preferences);
-        ui.close();
-    }
+    viewer_theme_picker(app, ui);
 }
 
 /// The right-click menu on the title bar's theme button.
 fn appearance_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
-    let reading_on = app.reading_colors.params.is_some();
-    if ui.add(widgets::radio(reading_on, "Smart Dark Paper (scans & text)")).clicked() {
-        let next = if reading_on { pdfcraft_render::ReadingColors::default() } else { SMART_DARK_PAPER };
-        app.set_reading_colors(next);
-        ui.close();
+    viewer_theme_picker(app, ui);
+}
+
+/// Compact pill trigger in the executive toolbar showing the palette icon, active theme/accent
+/// swatch, and chevron. Always enabled (including on the Home screen).
+fn theme_picker_button(ui: &mut egui::Ui, app: &PdfCraftApp, t: &Tokens) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(60.0, 30.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Viewer theme & colours"));
+    let press = theme::Press::track(ui, &resp);
+    let fill = press.fill(t.panel, t.hover, t.pressed);
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    let body = rect.translate(press.offset());
+    icons::paint(ui, Rect::from_min_size(body.min + vec2(7.0, 7.0), vec2(16.0, 16.0)), "palette", 15.0, t.icon);
+    let dot_center = egui::pos2(body.left() + 33.0, body.center().y);
+    ui.painter().circle_filled(dot_center, 5.5, app.accent_color.swatch());
+    ui.painter().circle_stroke(dot_center, 5.5, Stroke::new(1.0, t.border));
+    icons::paint(ui, Rect::from_min_size(body.min + vec2(43.0, 9.0), vec2(12.0, 12.0)), "chevron-down", 12.0, t.text_muted);
+    let active_name = match app.theme {
+        ThemeKind::Dark => app.dark_theme.label(),
+        ThemeKind::Light => app.light_theme.label(),
+    };
+    theme::hand(resp).on_hover_text(format!("Viewer theme & colours ({active_name} · {})", app.accent_color.label()))
+}
+
+/// Miniature 26×18 viewer swatch showing the theme's pasteboard, title bar, sidebar, and a crisp
+/// white PDF page inside.
+fn paint_theme_swatch(ui: &egui::Ui, rect: Rect, spec: ThemeSpec, t: &Tokens) {
+    let p = Tokens::for_spec(spec);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), p.pasteboard);
+    let top = Rect::from_min_size(rect.min, vec2(rect.width(), 4.5));
+    painter.rect_filled(top, CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, p.titlebar);
+    // Active accent tab pip in the title bar.
+    painter.rect_filled(Rect::from_min_size(rect.min + vec2(3.0, 1.5), vec2(7.0, 2.0)), CornerRadius::same(1), p.accent);
+    // Sidebar rail.
+    let rail = Rect::from_min_size(egui::pos2(rect.left(), top.bottom()), vec2(5.5, rect.height() - top.height()));
+    painter.rect_filled(rail, CornerRadius { nw: 0, ne: 0, sw: 4, se: 0 }, p.panel);
+    // Crisp white PDF page in the pasteboard.
+    let page_area = Rect::from_min_max(egui::pos2(rail.right(), top.bottom()), rect.max);
+    let page = Rect::from_center_size(page_area.center(), vec2(8.5, 9.5));
+    painter.rect_filled(page, CornerRadius::same(1), Color32::WHITE);
+    painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+}
+
+/// Full-width clickable theme row with live miniature preview swatch and active checkmark.
+fn theme_row(ui: &mut egui::Ui, t: &Tokens, spec: ThemeSpec, label: &str, active: bool, staged: bool) -> egui::Response {
+    let w = ui.available_width().max(240.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label));
+    let press = theme::Press::track(ui, &resp);
+    press.wash(ui, rect, 6, active);
+    if active {
+        ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.accent.gamma_multiply(0.45)), egui::StrokeKind::Inside);
     }
+    let body = rect.translate(press.offset());
+    let swatch = Rect::from_min_size(body.min + vec2(6.0, 5.0), vec2(26.0, 18.0));
+    paint_theme_swatch(ui, swatch, spec, t);
+    let font = if active { theme::semibold(12.5) } else { theme::regular(12.5) };
+    let color = if active { t.accent_text } else { t.text };
+    ui.painter().text(egui::pos2(swatch.right() + 9.0, body.center().y), Align2::LEFT_CENTER, label, font, color);
+    if active {
+        let chk = Rect::from_center_size(egui::pos2(body.right() - 14.0, body.center().y), vec2(14.0, 14.0));
+        icons::paint(ui, chk, "check", 14.0, t.accent_text);
+    } else if staged {
+        ui.painter().circle_filled(egui::pos2(body.right() - 14.0, body.center().y), 3.0, t.text_faint);
+    }
+    theme::hand(resp)
+}
+
+/// Live viewer theme & accent colour popover shared by the toolbar palette button, the title-bar
+/// right-click menu, and Menu ▸ View ▸ Display theme.
+pub(crate) fn viewer_theme_picker(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    ui.set_min_width(272.0);
+    ui.set_max_width(272.0);
+    ui.spacing_mut().item_spacing.y = 3.0;
+
+    // Header row with explicit reassurance that PDF pages stay white.
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Viewer theme").font(theme::semibold(12.5)).color(t.text));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(egui::RichText::new("Pages stay white").font(theme::regular(10.5)).color(t.text_muted));
+        });
+    });
+    ui.add_space(3.0);
+
+    // Segmented mode bar: System | Light | Dark.
+    egui::Frame::NONE
+        .fill(t.pasteboard)
+        .stroke(Stroke::new(1.0, t.divider))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.columns(3, |cols| {
+                let modes = [
+                    (ThemePreference::System, "view.theme.system", "System"),
+                    (ThemePreference::Light, "view.theme.light", "Light"),
+                    (ThemePreference::Dark, "view.theme.dark", "Dark"),
+                ];
+                for (col, (pref, cmd, label)) in cols.iter_mut().zip(modes) {
+                    let selected = app.theme_preference == pref;
+                    let w = col.available_width();
+                    let (rect, resp) = col.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+                    let fill = if selected {
+                        t.selected
+                    } else if resp.hovered() {
+                        t.hover
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if fill.a() > 0 {
+                        col.painter().rect_filled(rect, CornerRadius::same(5), fill);
+                    }
+                    if selected {
+                        col.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(5),
+                            Stroke::new(1.0, t.accent.gamma_multiply(0.55)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let font = if selected { theme::semibold(11.5) } else { theme::medium(11.5) };
+                    let color = if selected { t.accent_text } else { t.text_muted };
+                    col.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, color);
+                    if theme::hand(resp).clicked() {
+                        app.execute(cmd);
+                    }
+                }
+            });
+        });
+
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("Dark themes").font(theme::medium(11.0)).color(t.text_muted));
+    for dark in DarkTheme::ALL {
+        let spec = ThemeSpec { kind: ThemeKind::Dark, light: app.light_theme, dark, accent: app.accent_color };
+        let active = app.theme == ThemeKind::Dark && app.dark_theme == dark;
+        let staged = app.theme != ThemeKind::Dark && app.dark_theme == dark;
+        if theme_row(ui, &t, spec, dark.label(), active, staged).clicked() {
+            app.set_dark_theme(dark);
+            if app.theme != ThemeKind::Dark {
+                app.set_theme_preference(ThemePreference::Dark);
+            }
+        }
+    }
+
+    ui.add_space(5.0);
+    ui.label(egui::RichText::new("Light themes").font(theme::medium(11.0)).color(t.text_muted));
+    for light in LightTheme::ALL {
+        let spec = ThemeSpec { kind: ThemeKind::Light, light, dark: app.dark_theme, accent: app.accent_color };
+        let active = app.theme == ThemeKind::Light && app.light_theme == light;
+        let staged = app.theme != ThemeKind::Light && app.light_theme == light;
+        if theme_row(ui, &t, spec, light.label(), active, staged).clicked() {
+            app.set_light_theme(light);
+            if app.theme != ThemeKind::Light {
+                app.set_theme_preference(ThemePreference::Light);
+            }
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Accent colour").font(theme::medium(11.0)).color(t.text_muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(egui::RichText::new(app.accent_color.label()).font(theme::medium(11.0)).color(t.accent_text));
+        });
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        let n = AccentColor::ALL.len() as f32;
+        let gap = ((ui.available_width() - n * 28.0) / (n - 1.0)).clamp(4.0, 14.0);
+        ui.spacing_mut().item_spacing.x = gap;
+        for accent in AccentColor::ALL {
+            let active = app.accent_color == accent;
+            let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, accent.label()));
+            let center = rect.center();
+            let fill = accent.swatch();
+            if active {
+                ui.painter().circle_stroke(center, 12.5, Stroke::new(2.0, t.text));
+            } else if resp.hovered() {
+                ui.painter().circle_stroke(center, 12.5, Stroke::new(1.5, fill.gamma_multiply(0.75)));
+            }
+            ui.painter().circle_filled(center, 9.5, fill);
+            if active {
+                icons::paint(ui, Rect::from_center_size(center, vec2(11.0, 11.0)), "check", 11.0, Color32::WHITE);
+            }
+            if theme::hand(resp).on_hover_text(accent.label()).clicked() {
+                app.set_accent_color(accent);
+            }
+        }
+    });
+
+    ui.add_space(4.0);
     ui.separator();
     if ui.button(tl!("Appearance settings…")).clicked() {
         app.dialog = Some(Dialog::Preferences);
@@ -388,21 +566,6 @@ fn tab(
     })
 }
 
-/// Smart dark paper reading preset: hue-preserving charcoal background + crisp light ink for both
-/// vector PDFs and scanned PDFs while keeping signatures, stamps and colours true to hue.
-const SMART_DARK_PAPER: pdfcraft_render::ReadingColors = pdfcraft_render::ReadingColors::SMART_DARK;
-
-/// Vector-only dark paper preset (leaves embedded raster photos completely untouched).
-const VECTOR_DARK_PAPER: pdfcraft_render::ReadingColors = pdfcraft_render::ReadingColors {
-    params: Some(pdfcraft_render::ReadingParams {
-        text: [0xE8, 0xEE, 0xF5],
-        background: [0x1A, 0x1E, 0x26],
-        only_black: true,
-        line_art: true,
-        smart_invert: false,
-    }),
-};
-
 pub fn mode_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Panel::top("mode_bar")
@@ -434,42 +597,21 @@ pub fn mode_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         if icons::button(ui, "save", 30.0, false, &tip).clicked() {
                             app.run_command("file.save");
                         }
-                        let reading_on = app.reading_colors.params.is_some();
-                        let reading_btn = icons::button(ui, "contrast", 30.0, reading_on, tl!("Reading colours"));
-                        if reading_btn.clicked() {
-                            let next = if reading_on { pdfcraft_render::ReadingColors::default() } else { SMART_DARK_PAPER };
-                            app.set_reading_colors(next);
-                        }
-                        egui::Popup::context_menu(&reading_btn).id(reading_btn.id.with("reading_menu")).show(|ui| {
-                            if ui.add(widgets::radio(app.reading_colors.params.is_none(), tl!("Off"))).clicked() {
-                                app.set_reading_colors(pdfcraft_render::ReadingColors::default());
-                                ui.close();
-                            }
-                            if ui.add(widgets::radio(app.reading_colors == SMART_DARK_PAPER, "Smart Dark Paper (scans & text)")).clicked() {
-                                app.set_reading_colors(SMART_DARK_PAPER);
-                                ui.close();
-                            }
-                            if ui.add(widgets::radio(app.reading_colors == VECTOR_DARK_PAPER, "Dark text only (keep photos)")).clicked() {
-                                app.set_reading_colors(VECTOR_DARK_PAPER);
-                                ui.close();
-                            }
-                            if ui.add(widgets::radio(app.reading_colors == pdfcraft_render::ReadingColors::WARM_SEPIA, "Warm sepia")).clicked() {
-                                app.set_reading_colors(pdfcraft_render::ReadingColors::WARM_SEPIA);
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button(tl!("Preferences")).clicked() {
-                                app.dialog = Some(Dialog::Preferences);
-                                ui.close();
-                            }
-                        });
                         let tip = crate::commands::command_tip(ui.ctx(), tl!("Document properties ({key})"), "file.properties");
                         if icons::button(ui, "info", 30.0, false, &tip).clicked() {
                             app.dialog = Some(Dialog::Properties(PropsTab::Description));
                         }
                     });
+                    ui.add_space(4.0);
+                    ui.painter().vline(ui.cursor().right(), ui.max_rect().y_range().shrink(10.0), Stroke::new(1.0, t.divider));
+                    ui.add_space(4.0);
+                    let theme_btn = theme_picker_button(ui, app, &t);
+                    egui::Popup::menu(&theme_btn)
+                        .id(theme_btn.id.with("viewer_theme_picker"))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| viewer_theme_picker(app, ui));
                     ui.add_space(8.0);
-                    if widgets::search_box(ui, tl!("Find tools and commands"), 250.0).clicked() {
+                    if widgets::search_box(ui, tl!("Find tools and commands"), 260.0).clicked() {
                         app.palette_open = true;
                     }
                 });

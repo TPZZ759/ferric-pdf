@@ -13,6 +13,278 @@ pub enum ThemeKind {
     Dark,
 }
 
+/// Light viewer chrome themes (PDF pages always stay crisp white).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LightTheme {
+    /// Crisp cool Fluent porcelain & cool slate.
+    #[default]
+    Porcelain,
+    /// Colour-neutral studio silver for accurate print proofing.
+    Silver,
+    /// Soft paper-warm alabaster & stone for gentle daytime reading.
+    Alabaster,
+    /// Cool airy mist-blue executive workspace.
+    Frost,
+}
+
+impl LightTheme {
+    pub const ALL: [Self; 4] = [Self::Porcelain, Self::Silver, Self::Alabaster, Self::Frost];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Porcelain => "Porcelain Slate",
+            Self::Silver => "Classic Silver",
+            Self::Alabaster => "Warm Alabaster",
+            Self::Frost => "Nordic Frost",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Porcelain => "porcelain",
+            Self::Silver => "silver",
+            Self::Alabaster => "alabaster",
+            Self::Frost => "frost",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.id().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// Preview swatch `(pasteboard, chrome)` for the quick switcher.
+    pub fn swatch(self) -> (Color32, Color32) {
+        let t = Tokens::for_spec(ThemeSpec { kind: ThemeKind::Light, light: self, dark: DarkTheme::Obsidian, accent: AccentColor::Blue });
+        (t.pasteboard, t.panel)
+    }
+}
+
+/// Dark viewer chrome themes (PDF pages stay crisp white unless Reading Colours is enabled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum DarkTheme {
+    /// Modern Fluent 11 deep obsidian charcoal.
+    #[default]
+    Obsidian,
+    /// Executive deep sapphire-navy studio.
+    Midnight,
+    /// Classic colour-neutral dark grey (zero blue tint, ideal for print proofing).
+    Graphite,
+    /// Ultra-deep black for OLED displays and maximum focus.
+    Pitch,
+    /// Warm dark charcoal/espresso to reduce blue-light fatigue.
+    Espresso,
+}
+
+impl DarkTheme {
+    pub const ALL: [Self; 5] = [Self::Obsidian, Self::Midnight, Self::Graphite, Self::Pitch, Self::Espresso];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Obsidian => "Obsidian Dark",
+            Self::Midnight => "Midnight Navy",
+            Self::Graphite => "Graphite Pro",
+            Self::Pitch => "Pure Pitch (OLED)",
+            Self::Espresso => "Warm Charcoal",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Obsidian => "obsidian",
+            Self::Midnight => "midnight",
+            Self::Graphite => "graphite",
+            Self::Pitch => "pitch",
+            Self::Espresso => "espresso",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.id().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// Preview swatch `(pasteboard, chrome)` for the quick switcher.
+    pub fn swatch(self) -> (Color32, Color32) {
+        let t = Tokens::for_spec(ThemeSpec { kind: ThemeKind::Dark, light: LightTheme::Porcelain, dark: self, accent: AccentColor::Blue });
+        (t.pasteboard, t.card)
+    }
+}
+
+/// Selectable viewer accent colour (active tabs, buttons, highlights, focus rings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum AccentColor {
+    #[default]
+    Blue,
+    Indigo,
+    Teal,
+    Green,
+    Amber,
+    Ruby,
+    Slate,
+}
+
+impl AccentColor {
+    pub const ALL: [Self; 7] = [Self::Blue, Self::Indigo, Self::Teal, Self::Green, Self::Amber, Self::Ruby, Self::Slate];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blue => "Fluent Blue",
+            Self::Indigo => "Royal Indigo",
+            Self::Teal => "Emerald Teal",
+            Self::Green => "Forest Green",
+            Self::Amber => "Warm Amber",
+            Self::Ruby => "Crimson Ruby",
+            Self::Slate => "Monochrome Slate",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Indigo => "indigo",
+            Self::Teal => "teal",
+            Self::Green => "green",
+            Self::Amber => "amber",
+            Self::Ruby => "ruby",
+            Self::Slate => "slate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.id().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// Swatch dot colour shown in the theme picker.
+    pub fn swatch(self) -> Color32 {
+        match self {
+            Self::Blue => Color32::from_rgb(0x1D, 0x76, 0xDB),
+            Self::Indigo => Color32::from_rgb(0x63, 0x66, 0xF1),
+            Self::Teal => Color32::from_rgb(0x0D, 0x94, 0x88),
+            Self::Green => Color32::from_rgb(0x16, 0xA3, 0x4A),
+            Self::Amber => Color32::from_rgb(0xD9, 0x77, 0x06),
+            Self::Ruby => Color32::from_rgb(0xE1, 0x1D, 0x48),
+            Self::Slate => Color32::from_rgb(0x64, 0x74, 0x8B),
+        }
+    }
+
+    /// `(accent, accent_text, accent_soft, selected, badge_new)` tuned for WCAG AA contrast.
+    fn palette(self, dark: bool) -> (Color32, Color32, Color32, Color32, Color32) {
+        if dark {
+            match self {
+                Self::Blue => (
+                    Color32::from_rgb(0x3B, 0x9E, 0xFF),
+                    Color32::from_rgb(0x7C, 0xC2, 0xFF),
+                    Color32::from_rgb(0x17, 0x31, 0x52),
+                    Color32::from_rgb(0x1B, 0x3B, 0x66),
+                    Color32::from_rgb(0x2F, 0x8D, 0xF0),
+                ),
+                Self::Indigo => (
+                    Color32::from_rgb(0x81, 0x8C, 0xF8),
+                    Color32::from_rgb(0xA5, 0xB4, 0xFC),
+                    Color32::from_rgb(0x23, 0x26, 0x54),
+                    Color32::from_rgb(0x2D, 0x31, 0x6B),
+                    Color32::from_rgb(0x63, 0x66, 0xF1),
+                ),
+                Self::Teal => (
+                    Color32::from_rgb(0x2D, 0xD4, 0xBF),
+                    Color32::from_rgb(0x5E, 0xEA, 0xD4),
+                    Color32::from_rgb(0x13, 0x38, 0x36),
+                    Color32::from_rgb(0x18, 0x49, 0x46),
+                    Color32::from_rgb(0x14, 0xB8, 0xA6),
+                ),
+                Self::Green => (
+                    Color32::from_rgb(0x4A, 0xDE, 0x80),
+                    Color32::from_rgb(0x86, 0xEF, 0xAC),
+                    Color32::from_rgb(0x14, 0x37, 0x23),
+                    Color32::from_rgb(0x1A, 0x49, 0x2E),
+                    Color32::from_rgb(0x22, 0xC5, 0x5E),
+                ),
+                Self::Amber => (
+                    Color32::from_rgb(0xFB, 0xBF, 0x24),
+                    Color32::from_rgb(0xFC, 0xD3, 0x4D),
+                    Color32::from_rgb(0x3E, 0x2C, 0x10),
+                    Color32::from_rgb(0x52, 0x39, 0x13),
+                    Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                ),
+                Self::Ruby => (
+                    Color32::from_rgb(0xFB, 0x71, 0x85),
+                    Color32::from_rgb(0xFD, 0xA4, 0xAF),
+                    Color32::from_rgb(0x47, 0x18, 0x25),
+                    Color32::from_rgb(0x5E, 0x1F, 0x30),
+                    Color32::from_rgb(0xF4, 0x3F, 0x5E),
+                ),
+                Self::Slate => (
+                    Color32::from_rgb(0x94, 0xA3, 0xB8),
+                    Color32::from_rgb(0xCB, 0xD5, 0xE1),
+                    Color32::from_rgb(0x26, 0x2D, 0x38),
+                    Color32::from_rgb(0x32, 0x3B, 0x4A),
+                    Color32::from_rgb(0x64, 0x74, 0x8B),
+                ),
+            }
+        } else {
+            match self {
+                Self::Blue => (
+                    Color32::from_rgb(0x0F, 0x6C, 0xBD),
+                    Color32::from_rgb(0x0B, 0x53, 0x94),
+                    Color32::from_rgb(0xE8, 0xF3, 0xFC),
+                    Color32::from_rgb(0xDC, 0xEB, 0xFA),
+                    Color32::from_rgb(0x0F, 0x6C, 0xBD),
+                ),
+                Self::Indigo => (
+                    Color32::from_rgb(0x4F, 0x46, 0xE5),
+                    Color32::from_rgb(0x37, 0x30, 0xA3),
+                    Color32::from_rgb(0xEE, 0xF0, 0xFF),
+                    Color32::from_rgb(0xE0, 0xE5, 0xFF),
+                    Color32::from_rgb(0x4F, 0x46, 0xE5),
+                ),
+                Self::Teal => (
+                    Color32::from_rgb(0x0D, 0x7A, 0x6F),
+                    Color32::from_rgb(0x0A, 0x5C, 0x54),
+                    Color32::from_rgb(0xE6, 0xF7, 0xF5),
+                    Color32::from_rgb(0xCF, 0xEF, 0xEB),
+                    Color32::from_rgb(0x0D, 0x7A, 0x6F),
+                ),
+                Self::Green => (
+                    Color32::from_rgb(0x15, 0x7A, 0x3B),
+                    Color32::from_rgb(0x12, 0x5E, 0x2E),
+                    Color32::from_rgb(0xE8, 0xF7, 0xED),
+                    Color32::from_rgb(0xD3, 0xF0, 0xDD),
+                    Color32::from_rgb(0x15, 0x7A, 0x3B),
+                ),
+                Self::Amber => (
+                    Color32::from_rgb(0xB4, 0x53, 0x09),
+                    Color32::from_rgb(0x8A, 0x3E, 0x06),
+                    Color32::from_rgb(0xFE, 0xF3, 0xE2),
+                    Color32::from_rgb(0xFC, 0xE5, 0xC2),
+                    Color32::from_rgb(0xB4, 0x53, 0x09),
+                ),
+                Self::Ruby => (
+                    Color32::from_rgb(0xBE, 0x12, 0x3C),
+                    Color32::from_rgb(0x93, 0x0E, 0x2F),
+                    Color32::from_rgb(0xFD, 0xEA, 0xEF),
+                    Color32::from_rgb(0xFA, 0xD4, 0xDE),
+                    Color32::from_rgb(0xBE, 0x12, 0x3C),
+                ),
+                Self::Slate => (
+                    Color32::from_rgb(0x33, 0x41, 0x55),
+                    Color32::from_rgb(0x1E, 0x29, 0x3B),
+                    Color32::from_rgb(0xEB, 0xEE, 0xF2),
+                    Color32::from_rgb(0xDC, 0xE2, 0xEA),
+                    Color32::from_rgb(0x33, 0x41, 0x55),
+                ),
+            }
+        }
+    }
+}
+
+/// Complete resolved viewer theme configuration (mode + light/dark variant + accent colour).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThemeSpec {
+    pub kind: ThemeKind,
+    pub light: LightTheme,
+    pub dark: DarkTheme,
+    pub accent: AccentColor,
+}
+
 /// The saved user choice, independent of the light/dark colours currently displayed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ThemePreference {
@@ -69,56 +341,232 @@ pub struct Tokens {
 
 impl Tokens {
     pub fn for_kind(kind: ThemeKind) -> Self {
-        match kind {
-            // Executive Slate & Fluent Blue (Light: Porcelain & Cool Slate, WCAG AA >= 5.0:1).
-            ThemeKind::Light => Self {
-                kind,
-                titlebar: Color32::from_rgb(0xE4, 0xE9, 0xF0),
-                chrome: Color32::from_rgb(0xFA, 0xFB, 0xFD),
-                panel: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                pasteboard: Color32::from_rgb(0xE5, 0xEA, 0xF1),
-                card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                border: Color32::from_rgb(0xCF, 0xD7, 0xE3),
-                divider: Color32::from_rgb(0xE2, 0xE8, 0xF0),
-                text: Color32::from_rgb(0x18, 0x20, 0x2C),
-                text_muted: Color32::from_rgb(0x4A, 0x56, 0x68),
-                text_faint: Color32::from_rgb(0x57, 0x63, 0x75),
-                icon: Color32::from_rgb(0x3B, 0x48, 0x5B),
-                hover: Color32::from_rgb(0xED, 0xF2, 0xF7),
-                pressed: Color32::from_rgb(0xDC, 0xE5, 0xF0),
-                selected: Color32::from_rgb(0xDC, 0xEB, 0xFA),
-                accent: Color32::from_rgb(0x0F, 0x6C, 0xBD),
-                accent_text: Color32::from_rgb(0x0B, 0x53, 0x94),
-                accent_soft: Color32::from_rgb(0xE8, 0xF3, 0xFC),
-                field: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                badge_new: Color32::from_rgb(0x0F, 0x6C, 0xBD),
-                page_shadow: Color32::from_black_alpha(40),
-                radius: 6,
+        Self::for_spec(ThemeSpec { kind, ..ThemeSpec::default() })
+    }
+
+    pub fn for_spec(spec: ThemeSpec) -> Self {
+        let dark = spec.kind == ThemeKind::Dark;
+        let (accent, accent_text, accent_soft, selected, badge_new) = spec.accent.palette(dark);
+        match spec.kind {
+            ThemeKind::Light => match spec.light {
+                LightTheme::Porcelain => Self {
+                    kind: ThemeKind::Light,
+                    titlebar: Color32::from_rgb(0xE4, 0xE9, 0xF0),
+                    chrome: Color32::from_rgb(0xFA, 0xFB, 0xFD),
+                    panel: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                    pasteboard: Color32::from_rgb(0xE5, 0xEA, 0xF1),
+                    card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                    border: Color32::from_rgb(0xCF, 0xD7, 0xE3),
+                    divider: Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                    text: Color32::from_rgb(0x18, 0x20, 0x2C),
+                    text_muted: Color32::from_rgb(0x4A, 0x56, 0x68),
+                    text_faint: Color32::from_rgb(0x55, 0x61, 0x73),
+                    icon: Color32::from_rgb(0x3B, 0x48, 0x5B),
+                    hover: Color32::from_rgb(0xED, 0xF2, 0xF7),
+                    pressed: Color32::from_rgb(0xDC, 0xE5, 0xF0),
+                    selected,
+                    accent,
+                    accent_text,
+                    accent_soft,
+                    field: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                    badge_new,
+                    page_shadow: Color32::from_black_alpha(40),
+                    radius: 6,
+                },
+                LightTheme::Silver => Self {
+                    kind: ThemeKind::Light,
+                    titlebar: Color32::from_rgb(0xDC, 0xDF, 0xE4),
+                    chrome: Color32::from_rgb(0xEE, 0xF0, 0xF3),
+                    panel: Color32::from_rgb(0xF7, 0xF8, 0xFA),
+                    pasteboard: Color32::from_rgb(0xDF, 0xE2, 0xE6),
+                    card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                    border: Color32::from_rgb(0xC6, 0xCA, 0xD1),
+                    divider: Color32::from_rgb(0xD9, 0xDD, 0xE3),
+                    text: Color32::from_rgb(0x1A, 0x1C, 0x20),
+                    text_muted: Color32::from_rgb(0x49, 0x4D, 0x55),
+                    text_faint: Color32::from_rgb(0x52, 0x57, 0x60),
+                    icon: Color32::from_rgb(0x3A, 0x3E, 0x46),
+                    hover: Color32::from_rgb(0xE6, 0xE9, 0xEE),
+                    pressed: Color32::from_rgb(0xD6, 0xDA, 0xE1),
+                    selected,
+                    accent,
+                    accent_text,
+                    accent_soft,
+                    field: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                    badge_new,
+                    page_shadow: Color32::from_black_alpha(44),
+                    radius: 6,
+                },
+                LightTheme::Alabaster => Self {
+                    kind: ThemeKind::Light,
+                    titlebar: Color32::from_rgb(0xE4, 0xDE, 0xD3),
+                    chrome: Color32::from_rgb(0xF6, 0xF2, 0xEA),
+                    panel: Color32::from_rgb(0xFC, 0xFA, 0xF5),
+                    pasteboard: Color32::from_rgb(0xE7, 0xE2, 0xD8),
+                    card: Color32::from_rgb(0xFF, 0xFE, 0xFB),
+                    border: Color32::from_rgb(0xD1, 0xC8, 0xBA),
+                    divider: Color32::from_rgb(0xE4, 0xDD, 0xD0),
+                    text: Color32::from_rgb(0x23, 0x1F, 0x1A),
+                    text_muted: Color32::from_rgb(0x54, 0x4C, 0x42),
+                    text_faint: Color32::from_rgb(0x5C, 0x53, 0x49),
+                    icon: Color32::from_rgb(0x47, 0x40, 0x37),
+                    hover: Color32::from_rgb(0xEE, 0xE8, 0xDD),
+                    pressed: Color32::from_rgb(0xE1, 0xD9, 0xCB),
+                    selected,
+                    accent,
+                    accent_text,
+                    accent_soft,
+                    field: Color32::from_rgb(0xFF, 0xFE, 0xFB),
+                    badge_new,
+                    page_shadow: Color32::from_black_alpha(38),
+                    radius: 6,
+                },
+                LightTheme::Frost => Self {
+                    kind: ThemeKind::Light,
+                    titlebar: Color32::from_rgb(0xD7, 0xE4, 0xF5),
+                    chrome: Color32::from_rgb(0xF1, 0xF6, 0xFD),
+                    panel: Color32::from_rgb(0xFA, 0xFC, 0xFF),
+                    pasteboard: Color32::from_rgb(0xDC, 0xE7, 0xF6),
+                    card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                    border: Color32::from_rgb(0xC2, 0xD3, 0xEA),
+                    divider: Color32::from_rgb(0xD9, 0xE5, 0xF5),
+                    text: Color32::from_rgb(0x13, 0x20, 0x33),
+                    text_muted: Color32::from_rgb(0x40, 0x51, 0x69),
+                    text_faint: Color32::from_rgb(0x4A, 0x5B, 0x73),
+                    icon: Color32::from_rgb(0x31, 0x45, 0x61),
+                    hover: Color32::from_rgb(0xE5, 0xEE, 0xFA),
+                    pressed: Color32::from_rgb(0xD2, 0xE1, 0xF5),
+                    selected,
+                    accent,
+                    accent_text,
+                    accent_soft,
+                    field: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                    badge_new,
+                    page_shadow: Color32::from_black_alpha(42),
+                    radius: 6,
+                },
             },
-            // Executive Obsidian & Luminous Fluent Blue (Dark: layered Fluent 11 charcoal, WCAG AA >= 5.0:1).
-            ThemeKind::Dark => Self {
-                kind,
-                titlebar: Color32::from_rgb(0x11, 0x14, 0x1A),
-                chrome: Color32::from_rgb(0x1A, 0x1F, 0x28),
-                panel: Color32::from_rgb(0x16, 0x1A, 0x22),
-                pasteboard: Color32::from_rgb(0x0C, 0x0E, 0x13),
-                card: Color32::from_rgb(0x21, 0x27, 0x33),
-                border: Color32::from_rgb(0x32, 0x3C, 0x4E),
-                divider: Color32::from_rgb(0x25, 0x2C, 0x39),
-                text: Color32::from_rgb(0xF0, 0xF4, 0xF8),
-                text_muted: Color32::from_rgb(0xA6, 0xB3, 0xC6),
-                text_faint: Color32::from_rgb(0x92, 0xA0, 0xB5),
-                icon: Color32::from_rgb(0xD0, 0xD9, 0xE6),
-                hover: Color32::from_rgb(0x28, 0x30, 0x40),
-                pressed: Color32::from_rgb(0x33, 0x3D, 0x50),
-                selected: Color32::from_rgb(0x1B, 0x3B, 0x66),
-                accent: Color32::from_rgb(0x3B, 0x9E, 0xFF),
-                accent_text: Color32::from_rgb(0x7C, 0xC2, 0xFF),
-                accent_soft: Color32::from_rgb(0x17, 0x31, 0x52),
-                field: Color32::from_rgb(0x10, 0x13, 0x19),
-                badge_new: Color32::from_rgb(0x2F, 0x8D, 0xF0),
-                page_shadow: Color32::from_black_alpha(180),
-                radius: 6,
+            ThemeKind::Dark => match spec.dark {
+                DarkTheme::Obsidian => Self {
+                    kind: ThemeKind::Dark,
+                    titlebar: Color32::from_rgb(0x11, 0x14, 0x1A),
+                    chrome: Color32::from_rgb(0x1A, 0x1F, 0x28),
+                    panel: Color32::from_rgb(0x16, 0x1A, 0x22),
+                    pasteboard: Color32::from_rgb(0x0C, 0x0E, 0x13),
+                    card: Color32::from_rgb(0x21, 0x27, 0x33),
+                    border: Color32::from_rgb(0x32, 0x3C, 0x4E),
+                    divider: Color32::from_rgb(0x25, 0x2C, 0x39),
+                    text: Color32::from_rgb(0xF0, 0xF4, 0xF8),
+                    text_muted: Color32::from_rgb(0xA6, 0xB3, 0xC6),
+                    text_faint: Color32::from_rgb(0x94, 0xA2, 0xB7),
+                    icon: Color32::from_rgb(0xD0, 0xD9, 0xE6),
+                    hover: Color32::from_rgb(0x28, 0x30, 0x40),
+                    pressed: Color32::from_rgb(0x33, 0x3D, 0x50),
+                    selected,
+                    accent,
+                    accent_text,
+                    accent_soft,
+                    field: Color32::from_rgb(0x10, 0x13, 0x19),
+                    badge_new,
+                    page_shadow: Color32::from_black_alpha(180),
+                    radius: 6,
+                },
+                DarkTheme::Midnight => Self {
+                    kind: ThemeKind::Dark,
+                    titlebar: Color32::from_rgb(0x0B, 0x12, 0x21),
+                    chrome: Color32::from_rgb(0x14, 0x20, 0x36),
+                    panel: Color32::from_rgb(0x10, 0x1A, 0x2D),
+                    pasteboard: Color32::from_rgb(0x08, 0x0E, 0x1A),
+                    card: Color32::from_rgb(0x1B, 0x29, 0x44),
+                    border: Color32::from_rgb(0x2C, 0x3E, 0x61),
+                    divider: Color32::from_rgb(0x1F, 0x2E, 0x4A),
+                    text: Color32::from_rgb(0xEE, 0xF4, 0xFC),
+                    text_muted: Color32::from_rgb(0xA5, 0xB8, 0xD4),
+                    text_faint: Color32::from_rgb(0x96, 0xAA, 0xC7),
+                    icon: Color32::from_rgb(0xCC, 0xDA, 0xEE),
+                    hover: Color32::from_rgb(0x21, 0x32, 0x52),
+                    pressed: Color32::from_rgb(0x2B, 0x40, 0x66),
+                    selected,
+                    accent,
+                    accent_text,
+                    accent_soft,
+                    field: Color32::from_rgb(0x0C, 0x14, 0x24),
+                    badge_new,
+                    page_shadow: Color32::from_black_alpha(190),
+                    radius: 6,
+                },
+                DarkTheme::Graphite => Self {
+                    kind: ThemeKind::Dark,
+                    titlebar: Color32::from_rgb(0x1C, 0x1D, 0x1F),
+                    chrome: Color32::from_rgb(0x2A, 0x2B, 0x2E),
+                    panel: Color32::from_rgb(0x23, 0x24, 0x27),
+                    pasteboard: Color32::from_rgb(0x18, 0x19, 0x1B),
+                    card: Color32::from_rgb(0x31, 0x32, 0x36),
+                    border: Color32::from_rgb(0x45, 0x47, 0x4D),
+                    divider: Color32::from_rgb(0x36, 0x38, 0x3D),
+                    text: Color32::from_rgb(0xF2, 0xF2, 0xF4),
+                    text_muted: Color32::from_rgb(0xB6, 0xB8, 0xBE),
+                    text_faint: Color32::from_rgb(0xA6, 0xA9, 0xB0),
+                    icon: Color32::from_rgb(0xD6, 0xD8, 0xDC),
+                    hover: Color32::from_rgb(0x39, 0x3B, 0x40),
+                    pressed: Color32::from_rgb(0x44, 0x46, 0x4C),
+                    selected,
+                    accent,
+                    accent_text,
+                    accent_soft,
+                    field: Color32::from_rgb(0x1B, 0x1C, 0x1E),
+                    badge_new,
+                    page_shadow: Color32::from_black_alpha(175),
+                    radius: 6,
+                },
+                DarkTheme::Pitch => Self {
+                    kind: ThemeKind::Dark,
+                    titlebar: Color32::from_rgb(0x08, 0x09, 0x0C),
+                    chrome: Color32::from_rgb(0x12, 0x15, 0x1C),
+                    panel: Color32::from_rgb(0x0D, 0x0F, 0x14),
+                    pasteboard: Color32::from_rgb(0x04, 0x05, 0x07),
+                    card: Color32::from_rgb(0x18, 0x1C, 0x25),
+                    border: Color32::from_rgb(0x2B, 0x32, 0x40),
+                    divider: Color32::from_rgb(0x1F, 0x24, 0x2E),
+                    text: Color32::from_rgb(0xF4, 0xF7, 0xFB),
+                    text_muted: Color32::from_rgb(0xA4, 0xAF, 0xC0),
+                    text_faint: Color32::from_rgb(0x90, 0x9C, 0xAF),
+                    icon: Color32::from_rgb(0xD2, 0xDA, 0xE6),
+                    hover: Color32::from_rgb(0x21, 0x26, 0x32),
+                    pressed: Color32::from_rgb(0x2C, 0x33, 0x42),
+                    selected,
+                    accent,
+                    accent_text,
+                    accent_soft,
+                    field: Color32::from_rgb(0x07, 0x08, 0x0B),
+                    badge_new,
+                    page_shadow: Color32::from_black_alpha(210),
+                    radius: 6,
+                },
+                DarkTheme::Espresso => Self {
+                    kind: ThemeKind::Dark,
+                    titlebar: Color32::from_rgb(0x17, 0x14, 0x12),
+                    chrome: Color32::from_rgb(0x25, 0x21, 0x1D),
+                    panel: Color32::from_rgb(0x1E, 0x1B, 0x18),
+                    pasteboard: Color32::from_rgb(0x13, 0x11, 0x0F),
+                    card: Color32::from_rgb(0x2D, 0x28, 0x24),
+                    border: Color32::from_rgb(0x42, 0x3B, 0x34),
+                    divider: Color32::from_rgb(0x32, 0x2C, 0x27),
+                    text: Color32::from_rgb(0xF5, 0xF0, 0xEA),
+                    text_muted: Color32::from_rgb(0xBD, 0xB3, 0xA8),
+                    text_faint: Color32::from_rgb(0xAC, 0xA2, 0x97),
+                    icon: Color32::from_rgb(0xDB, 0xD2, 0xC8),
+                    hover: Color32::from_rgb(0x36, 0x30, 0x2B),
+                    pressed: Color32::from_rgb(0x42, 0x3A, 0x34),
+                    selected,
+                    accent,
+                    accent_text,
+                    accent_soft,
+                    field: Color32::from_rgb(0x16, 0x13, 0x11),
+                    badge_new,
+                    page_shadow: Color32::from_black_alpha(185),
+                    radius: 6,
+                },
             },
         }
     }
@@ -373,11 +821,15 @@ pub fn semibold(size: f32) -> FontId {
 }
 
 pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
+    apply_spec(ctx, ThemeSpec { kind, ..ThemeSpec::default() });
+}
+
+pub fn apply_spec(ctx: &egui::Context, spec: ThemeSpec) {
     // Keep the native window inherited. A concrete egui theme pins macOS's
     // NSWindow appearance and prevents winit from delivering ThemeChanged.
     // Our saved choice owns the palette; both egui branches receive it below.
     ctx.set_theme(egui::ThemePreference::System);
-    let t = Tokens::for_kind(kind);
+    let t = Tokens::for_spec(spec);
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("pdfcraft-theme"), t));
     let mut v = if t.dark() { Visuals::dark() } else { Visuals::light() };
     v.panel_fill = t.panel;
@@ -670,13 +1122,24 @@ mod tests {
 
     #[test]
     fn text_is_readable_on_every_surface() {
-        // #76: the faintest text (hints, zoom level, captions) was 3.3:1 in the light theme.
-        for kind in [ThemeKind::Light, ThemeKind::Dark] {
-            let t = Tokens::for_kind(kind);
-            for (name, fg) in [("text", t.text), ("text_muted", t.text_muted), ("text_faint", t.text_faint)] {
-                for bg in [t.chrome, t.panel, t.card, t.pasteboard] {
-                    let r = contrast(fg, bg);
-                    assert!(r >= 4.5, "{kind:?} {name} on {bg:?}: {r:.2}:1, WCAG AA needs 4.5:1");
+        // Exhaustively verify every light theme, dark theme, and accent colour hits WCAG AA >= 4.5:1.
+        for accent in AccentColor::ALL {
+            for light in LightTheme::ALL {
+                let t = Tokens::for_spec(ThemeSpec { kind: ThemeKind::Light, light, dark: DarkTheme::Obsidian, accent });
+                for (name, fg) in [("text", t.text), ("text_muted", t.text_muted), ("text_faint", t.text_faint), ("accent_text", t.accent_text)] {
+                    for bg in [t.chrome, t.panel, t.card, t.pasteboard] {
+                        let r = contrast(fg, bg);
+                        assert!(r >= 4.5, "Light/{light:?}/{accent:?} {name} on {bg:?}: {r:.2}:1, WCAG AA needs 4.5:1");
+                    }
+                }
+            }
+            for dark in DarkTheme::ALL {
+                let t = Tokens::for_spec(ThemeSpec { kind: ThemeKind::Dark, light: LightTheme::Porcelain, dark, accent });
+                for (name, fg) in [("text", t.text), ("text_muted", t.text_muted), ("text_faint", t.text_faint), ("accent_text", t.accent_text)] {
+                    for bg in [t.chrome, t.panel, t.card, t.pasteboard] {
+                        let r = contrast(fg, bg);
+                        assert!(r >= 4.5, "Dark/{dark:?}/{accent:?} {name} on {bg:?}: {r:.2}:1, WCAG AA needs 4.5:1");
+                    }
                 }
             }
         }

@@ -479,6 +479,9 @@ pub struct PdfCraftApp {
     /// Resolved colours, including the current OS theme when following the system.
     pub theme: ThemeKind,
     pub theme_preference: ThemePreference,
+    pub light_theme: theme::LightTheme,
+    pub dark_theme: theme::DarkTheme,
+    pub accent_color: theme::AccentColor,
     #[cfg(target_os = "windows")]
     synced_window_theme: Option<ThemePreference>,
     /// The reading-colours preference (Preferences ▸ Reading colours): applied to every open
@@ -826,6 +829,9 @@ impl PdfCraftApp {
             comment_prefs: Default::default(),
             theme: ThemeKind::Light,
             theme_preference: ThemePreference::System,
+            light_theme: theme::LightTheme::default(),
+            dark_theme: theme::DarkTheme::default(),
+            accent_color: theme::AccentColor::default(),
             #[cfg(target_os = "windows")]
             synced_window_theme: None,
             reading_colors: Default::default(),
@@ -1561,11 +1567,36 @@ impl PdfCraftApp {
         self.notify(i18n::fmt(tl!(template), args));
     }
 
+    pub fn theme_spec(&self) -> theme::ThemeSpec {
+        theme::ThemeSpec { kind: self.theme, light: self.light_theme, dark: self.dark_theme, accent: self.accent_color }
+    }
+
+    fn apply_current_theme(&self) {
+        if let Some(ctx) = &self.ctx {
+            theme::apply_spec(ctx, self.theme_spec());
+        }
+    }
+
+    pub fn set_light_theme(&mut self, light: theme::LightTheme) {
+        self.light_theme = light;
+        self.apply_current_theme();
+    }
+
+    pub fn set_dark_theme(&mut self, dark: theme::DarkTheme) {
+        self.dark_theme = dark;
+        self.apply_current_theme();
+    }
+
+    pub fn set_accent_color(&mut self, accent: theme::AccentColor) {
+        self.accent_color = accent;
+        self.apply_current_theme();
+    }
+
     pub fn set_theme_preference(&mut self, preference: ThemePreference) {
         self.theme_preference = preference;
         if let Some(ctx) = self.ctx.clone() {
             self.sync_theme(&ctx);
-            theme::apply(&ctx, self.theme);
+            theme::apply_spec(&ctx, self.theme_spec());
         } else {
             self.theme = preference.resolve(None, ThemeKind::Light);
         }
@@ -1618,7 +1649,7 @@ impl PdfCraftApp {
         let kind = self.theme_preference.resolve(system, ThemeKind::Light);
         if kind != self.theme {
             self.theme = kind;
-            theme::apply(ctx, kind);
+            theme::apply_spec(ctx, self.theme_spec());
         }
         #[cfg(target_os = "windows")]
         if self.synced_window_theme != Some(self.theme_preference) {
@@ -1781,6 +1812,9 @@ impl PdfCraftApp {
             "reload_changed_files": self.reload_changed_files,
             "pinned_folders": self.pinned.folders,
             "theme": self.theme_preference,
+            "light_theme": self.light_theme,
+            "dark_theme": self.dark_theme,
+            "accent_color": self.accent_color,
             "scroll_speed": self.scroll_speed,
             "animation_effects": self.animation_effects,
             "default_mode": self.default_mode,
@@ -1863,9 +1897,19 @@ impl PdfCraftApp {
             self.reload_changed_files = on;
         }
         self.pinned.restore(&v["pinned_folders"]);
+        if let Ok(light) = serde_json::from_value::<theme::LightTheme>(v["light_theme"].clone()) {
+            self.light_theme = light;
+        }
+        if let Ok(dark) = serde_json::from_value::<theme::DarkTheme>(v["dark_theme"].clone()) {
+            self.dark_theme = dark;
+        }
+        if let Ok(accent) = serde_json::from_value::<theme::AccentColor>(v["accent_color"].clone()) {
+            self.accent_color = accent;
+        }
         if let Ok(preference) = serde_json::from_value::<ThemePreference>(v["theme"].clone()) {
             self.set_theme_preference(preference);
         }
+        self.apply_current_theme();
         if let Ok(speed) = serde_json::from_value::<scroll_speed::ScrollSpeed>(v["scroll_speed"].clone()) {
             self.scroll_speed = speed;
         }
@@ -1999,6 +2043,18 @@ impl PdfCraftApp {
                     _ => return Err("theme must be light, dark, or system".into()),
                 };
                 self.set_theme_preference(preference);
+            }
+            ("light-theme", _) => {
+                let light = theme::LightTheme::parse(value).ok_or("light-theme must be porcelain, silver, alabaster, or frost")?;
+                self.set_light_theme(light);
+            }
+            ("dark-theme", _) => {
+                let dark = theme::DarkTheme::parse(value).ok_or("dark-theme must be obsidian, midnight, graphite, pitch, or espresso")?;
+                self.set_dark_theme(dark);
+            }
+            ("accent", _) => {
+                let accent = theme::AccentColor::parse(value).ok_or("accent must be blue, indigo, teal, green, amber, ruby, or slate")?;
+                self.set_accent_color(accent);
             }
             ("reading-colors", _) => {
                 let colors = pdfcraft_render::ReadingColors::parse(value, None, None, None, None)?;
@@ -2436,7 +2492,7 @@ impl eframe::App for PdfCraftApp {
             egui_extras::install_image_loaders(ctx);
             theme::install_fonts_for(ctx, cjk);
             self.fonts_cjk = cjk;
-            theme::apply(ctx, self.theme);
+            theme::apply_spec(ctx, self.theme_spec());
             self.styled = true;
         } else {
             self.fonts_ready = true;
