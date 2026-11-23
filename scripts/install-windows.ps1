@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 # Canonical COM CLSID matching apps/pdfcraft-preview/src/lib.rs & win32.rs
 $PreviewClsid = '{FC89FAF2-5C5A-4206-9E63-6DD2DDAD732F}'
 $PreviewHandlerGuid = '{8895b1c6-b41f-4c1c-a562-0d564250836f}'
-$PrevHost64AppId = '{6d2b5079-2f0b-48dd-ab7f-97cec51430b}'
+$PrevHost64AppId = '{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}'
 
 # Resolve source binaries directory
 if (-not $SourceDir) {
@@ -147,6 +147,12 @@ function Set-Key($path, $name, $value, [string]$root = 'HKCU:\Software') {
     }
 }
 
+function Set-DwordKey($path, $name, [int]$value, [string]$root = 'HKCU:\Software') {
+    $k = Join-Path $root $path
+    if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+    New-ItemProperty -Path $k -Name $name -Value $value -PropertyType DWord -Force | Out-Null
+}
+
 Set-Key "Classes\$prog" '' 'PDF Document'
 Set-Key "Classes\$prog\DefaultIcon" '' $icon
 Set-Key "Classes\$prog\shell\open\command" '' $cmd
@@ -166,6 +172,7 @@ if ($previewInstalled) {
     Set-Key "Classes\CLSID\$PreviewClsid" '' 'PdfCraft PDF Previewer'
     Set-Key "Classes\CLSID\$PreviewClsid" 'DisplayName' 'PdfCraft PDF Previewer'
     Set-Key "Classes\CLSID\$PreviewClsid" 'AppID' $PrevHost64AppId
+    Set-DwordKey "Classes\CLSID\$PreviewClsid" 'EnablePreviewHandler' 1
     Set-Key "Classes\CLSID\$PreviewClsid\InprocServer32" '' $dstPreview
     Set-Key "Classes\CLSID\$PreviewClsid\InprocServer32" 'ThreadingModel' 'Apartment'
 

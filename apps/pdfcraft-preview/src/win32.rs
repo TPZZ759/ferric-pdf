@@ -1,7 +1,7 @@
 //! Windows COM `IPreviewHandler` implementation (`pdfcraft-preview.dll`).
 //!
 //! Runs out-of-process inside Windows' 64-bit preview surrogate (`prevhost.exe`, AppID
-//! `{6d2b5079-2f0b-48dd-ab7f-97cec51430b}`) for 64-bit Classic Outlook and File Explorer.
+//! `{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`) for 64-bit Classic Outlook and File Explorer.
 //!
 //! Every `unsafe` block is isolated to Win32/COM FFI with an explicit safety rationale, and every
 //! COM / `WndProc` entry point catches panics so nothing can unwind across the C ABI.
