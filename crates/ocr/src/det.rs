@@ -56,22 +56,59 @@ impl Detector {
     /// `scale` enlarges the image the model sees (small print reads better at 2), within the
     /// model's size limits.
     pub fn detect(&self, img: &Rgb, scale: f32) -> Result<Vec<RotatedRect>, String> {
+        self.detect_region(img, 0, 0, img.width(), img.height(), scale)
+    }
+
+    /// Detect text lines inside a sub-rectangle `(rx0, ry0, rw, rh)` of `img`, returning boxes in
+    /// full-image pixel coordinates with gentle horizontal end padding so edge letters are not clipped.
+    pub fn detect_region(&self, img: &Rgb, rx0: usize, ry0: usize, rw: usize, rh: usize, scale: f32) -> Result<Vec<RotatedRect>, String> {
+        let rw = rw.min(img.width().saturating_sub(rx0));
+        let rh = rh.min(img.height().saturating_sub(ry0));
+        if rw == 0 || rh == 0 {
+            return Ok(Vec::new());
+        }
         let k = if scale.is_finite() { scale.clamp(0.25, 4.0) } else { 1.0 };
-        let (w, h) = input_size((img.width() as f32 * k) as usize, (img.height() as f32 * k) as usize);
-        let mut data = vec![0f32; 3usize.saturating_mul(w).saturating_mul(h)];
-        let (sx, sy) = (img.width() as f32 / w as f32, img.height() as f32 / h as f32);
-        let plane = w * h;
-        for y in 0..h {
-            for x in 0..w {
-                let [r, g, b] = img.sample((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy);
-                let i = y * w + x;
-                // In bounds: i < plane and data holds three planes.
-                for (c, v) in [b, g, r].into_iter().enumerate() {
-                    if let Some(d) = data.get_mut(c * plane + i) {
-                        *d = (v / 255.0 - MEAN[c]) / STD[c];
+        let (w, h) = input_size((rw as f32 * k) as usize, (rh as f32 * k) as usize);
+        let plane = w.saturating_mul(h);
+        let mut data = vec![0f32; 3usize.saturating_mul(plane)];
+        let (sx, sy) = (rw as f32 / w as f32, rh as f32 / h as f32);
+        let (ox, oy) = (rx0 as f32, ry0 as f32);
+        let fill_rows = |dst_b: &mut [f32], dst_g: &mut [f32], dst_r: &mut [f32], y_start: usize, y_end: usize| {
+            for y in y_start..y_end {
+                let sample_y = oy + (y as f32 + 0.5) * sy;
+                let row_off = (y - y_start) * w;
+                for x in 0..w {
+                    let [r, g, b] = img.sample(ox + (x as f32 + 0.5) * sx, sample_y);
+                    let idx = row_off + x;
+                    if let (Some(db), Some(dg), Some(dr)) = (dst_b.get_mut(idx), dst_g.get_mut(idx), dst_r.get_mut(idx)) {
+                        *db = (b / 255.0 - MEAN[0]) / STD[0];
+                        *dg = (g / 255.0 - MEAN[1]) / STD[1];
+                        *dr = (r / 255.0 - MEAN[2]) / STD[2];
                     }
                 }
             }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let threads = if plane >= 300_000 { std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 6) } else { 1 };
+        #[cfg(target_arch = "wasm32")]
+        let threads = 1usize;
+        if threads == 1 || data.len() < 3 * plane {
+            let (p0, rest) = data.split_at_mut(plane);
+            let (p1, p2) = rest.split_at_mut(plane);
+            fill_rows(p0, p1, p2, 0, h);
+        } else {
+            let rows_per = h.div_ceil(threads);
+            let (p0, rest) = data.split_at_mut(plane);
+            let (p1, p2) = rest.split_at_mut(plane);
+            std::thread::scope(|s| {
+                for (stripe, ((sb, sg), sr)) in
+                    p0.chunks_mut(rows_per * w).zip(p1.chunks_mut(rows_per * w)).zip(p2.chunks_mut(rows_per * w)).enumerate()
+                {
+                    let y0 = stripe * rows_per;
+                    let y1 = (y0 + rows_per).min(h);
+                    s.spawn(move || fill_rows(sb, sg, sr, y0, y1));
+                }
+            });
         }
         let input = NdTensor::try_from_data([1, 3, h, w], data).map_err(|e| format!("{e:?}"))?;
         let out = self.model.run_one(input.view().into(), None).map_err(|e| e.to_string())?;
@@ -79,18 +116,255 @@ impl Detector {
         let [_, _, mh, mw] = map.shape();
         let probs: Vec<f32> = map.iter().copied().collect();
         let boxes = boxes_from_map(&probs, mw, mh, &self.params);
-        // Back to image pixels. The two axes may be scaled slightly differently (each side was
-        // rounded to the stride), so map the corners and fit the rectangle again.
-        let (kx, ky) = (img.width() as f32 / mw.max(1) as f32, img.height() as f32 / mh.max(1) as f32);
+        let (kx, ky) = (rw as f32 / mw.max(1) as f32, rh as f32 / mh.max(1) as f32);
+        let max_w = img.width() as f32;
+        let max_h = img.height() as f32;
         Ok(boxes
             .into_iter()
             .filter_map(|r| {
-                let corners = r.corners().map(|p| PointF::from_yx(p.y * ky, p.x * kx));
+                let corners = r.corners().map(|p| PointF::from_yx(oy + p.y * ky, ox + p.x * kx));
                 min_area_rect(&corners)
             })
-            .map(|r| r.orient_towards(Vec2::from_xy(0.0, -1.0)))
+            .map(|r| {
+                let r = r.orient_towards(Vec2::from_xy(0.0, -1.0));
+                pad_line_ends(r, max_w, max_h)
+            })
             .collect())
     }
+
+    /// Re-detect small-print regions on large pages at native 1:1 resolution (without coarse
+    /// downscaling), deduplicate overlapping coarse boxes, and heal colinear horizontal splits on
+    /// wide small-print lines (e.g., footnotes). `coarse_scale` is the scale used for `coarse`
+    /// (`<= 1.0` when downscaled).
+    pub fn refine_small_print(&self, img: &Rgb, coarse: Vec<RotatedRect>, coarse_scale: f32) -> Result<Vec<RotatedRect>, String> {
+        let (iw, ih) = (img.width(), img.height());
+        let max_side = iw.max(ih) as f32;
+        // `detect(img, coarse_scale)` scales by `coarse_scale`, then clamps the longest side to `MAX_SIDE`.
+        let eff_scale = coarse_scale.clamp(0.1, 1.0).min(MAX_SIDE as f32 / max_side).max(0.1);
+        let downscale = 1.0 / eff_scale;
+        if coarse.is_empty() || downscale <= 1.02 {
+            // Even when the whole page fits inside MAX_SIDE, retry at 2× only when median text is tiny.
+            let mut heights: Vec<f32> = coarse.iter().map(|b| b.width().min(b.height())).filter(|h| h.is_finite()).collect();
+            heights.sort_by(f32::total_cmp);
+            let median = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
+            if median > 0.0 && median < 16.0 && max_side * 1.5 <= MAX_SIDE as f32 {
+                return self.detect(img, 2.0);
+            }
+            return Ok(merge_colinear_fragments(coarse));
+        }
+
+        // Lines whose height in the downscaled detector map fell below 15.5 px (typically <= 8 pt
+        // footnotes or dense fine print at 300 dpi) risk mid-line splits or dropped words.
+        let small_thresh = 15.5 * downscale;
+        let mut bands: Vec<(usize, usize)> = Vec::new();
+        for b in &coarse {
+            let line_h = b.width().min(b.height());
+            if line_h < small_thresh {
+                let bb = b.bounding_rect();
+                let y0 = (bb.top().floor().max(0.0) as usize).saturating_sub(24);
+                let y1 = ((bb.bottom().ceil().max(0.0) as usize) + 24).min(ih);
+                if y1 > y0 {
+                    bands.push((y0, y1));
+                }
+            }
+        }
+        if bands.is_empty() {
+            return Ok(merge_colinear_fragments(coarse));
+        }
+        bands.sort_by_key(|b| b.0);
+        let mut merged_bands: Vec<(usize, usize)> = Vec::new();
+        for (y0, y1) in bands {
+            match merged_bands.last_mut() {
+                Some(last) if y0 <= last.1 + 64 => last.1 = last.1.max(y1),
+                _ => merged_bands.push((y0, y1)),
+            }
+        }
+
+        let covered_h: usize = merged_bands.iter().map(|(a, b)| b.saturating_sub(*a)).sum();
+        if covered_h * 100 > ih * 55 {
+            // Whole page is dense small print: run clean 2×2 overlapping tiles at 1:1 resolution.
+            let tiled = self.detect_grid_2x2(img)?;
+            return Ok(merge_colinear_fragments(tiled));
+        }
+
+        // Localized small-print bands (such as dense footnotes at the bottom of an invoice):
+        // re-detect ONLY those strips at native 1:1 resolution and drop any coarse box overlapping
+        // the refined detections (preventing edge-of-band duplicates).
+        let mut refined_all: Vec<RotatedRect> = Vec::new();
+        for &(y0, y1) in &merged_bands {
+            let bh = y1 - y0;
+            if bh < 16 {
+                continue;
+            }
+            refined_all.extend(self.detect_horizontal_band(img, y0, bh)?);
+        }
+        let refined_bbs: Vec<[f32; 4]> = refined_all
+            .iter()
+            .map(|r| {
+                let bb = r.bounding_rect();
+                [bb.left(), bb.top(), bb.right(), bb.bottom()]
+            })
+            .collect();
+        let in_any_band = |cy: f32| merged_bands.iter().any(|&(y0, y1)| cy >= y0 as f32 && cy <= y1 as f32);
+        let overlaps_refined = |b: &RotatedRect| {
+            let bb = b.bounding_rect();
+            let a = [bb.left(), bb.top(), bb.right(), bb.bottom()];
+            let area_a = ((a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)).max(1.0);
+            refined_bbs.iter().any(|r| {
+                let iw = (a[2].min(r[2]) - a[0].max(r[0])).max(0.0);
+                let ih = (a[3].min(r[3]) - a[1].max(r[1])).max(0.0);
+                let inter = iw * ih;
+                let area_r = ((r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0)).max(1.0);
+                inter >= 0.30 * area_a.min(area_r)
+            })
+        };
+        let mut out: Vec<RotatedRect> = coarse.into_iter().filter(|b| !in_any_band(b.center().y) && !overlaps_refined(b)).collect();
+        out.extend(refined_all);
+        Ok(merge_colinear_fragments(out))
+    }
+
+    /// Detect a horizontal band `(0..iw, y0..y0+bh)` at native 1:1 resolution (only splitting
+    /// horizontally if wider than `MAX_SIDE`, so a 300 dpi A4 footnote band runs in ONE single
+    /// native-resolution pass with zero downscaling and zero seam cuts).
+    fn detect_horizontal_band(&self, img: &Rgb, y0: usize, bh: usize) -> Result<Vec<RotatedRect>, String> {
+        let iw = img.width();
+        if iw <= MAX_SIDE && bh <= MAX_SIDE {
+            return self.detect_region(img, 0, y0, iw, bh, 1.0);
+        }
+        let mid = iw / 2;
+        let overlap = (iw / 8).clamp(80, 320);
+        let left_w = (mid + overlap).min(iw);
+        let right_x0 = mid.saturating_sub(overlap);
+        let right_w = iw.saturating_sub(right_x0);
+        let mut found = Vec::new();
+        for b in self.detect_region(img, 0, y0, left_w, bh, 1.0)? {
+            if b.center().x <= mid as f32 {
+                found.push(b);
+            }
+        }
+        for b in self.detect_region(img, right_x0, y0, right_w, bh, 1.0)? {
+            if b.center().x > mid as f32 {
+                found.push(b);
+            }
+        }
+        Ok(found)
+    }
+
+    /// 2×2 overlapping tiles covering the whole page at 1:1 resolution, deduplicated by box center.
+    fn detect_grid_2x2(&self, img: &Rgb) -> Result<Vec<RotatedRect>, String> {
+        let (iw, ih) = (img.width(), img.height());
+        let (mx, my) = (iw / 2, ih / 2);
+        let ox = (iw / 10).clamp(64, 280);
+        let oy = (ih / 10).clamp(64, 280);
+        let tiles = [
+            (0, 0, (mx + ox).min(iw), (my + oy).min(ih), 0.0, mx as f32, 0.0, my as f32),
+            (mx.saturating_sub(ox), 0, iw - mx.saturating_sub(ox), (my + oy).min(ih), mx as f32, iw as f32 + 1.0, 0.0, my as f32),
+            (0, my.saturating_sub(oy), (mx + ox).min(iw), ih - my.saturating_sub(oy), 0.0, mx as f32, my as f32, ih as f32 + 1.0),
+            (
+                mx.saturating_sub(ox),
+                my.saturating_sub(oy),
+                iw - mx.saturating_sub(ox),
+                ih - my.saturating_sub(oy),
+                mx as f32,
+                iw as f32 + 1.0,
+                my as f32,
+                ih as f32 + 1.0,
+            ),
+        ];
+        let mut out = Vec::new();
+        for (x0, y0, w, h, cx0, cx1, cy0, cy1) in tiles {
+            for b in self.detect_region(img, x0, y0, w, h, 1.0)? {
+                let c = b.center();
+                if c.x >= cx0 && c.x < cx1 && c.y >= cy0 && c.y < cy1 {
+                    out.push(b);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Gently pad horizontal line ends (+0.22 × line height each side) so first/last characters are never clipped.
+fn pad_line_ends(r: RotatedRect, max_w: f32, max_h: f32) -> RotatedRect {
+    let (w, h) = (r.width(), r.height());
+    if w <= h * 1.8 {
+        return r;
+    }
+    let pad = (h * 0.22).clamp(2.0, 14.0);
+    let expanded = r.expanded(2.0 * pad, 0.0);
+    // Keep center/dimensions sensible near page edges by clamping corners back inside image bounds.
+    let corners = expanded.corners().map(|p| PointF::from_yx(p.y.clamp(0.0, max_h), p.x.clamp(0.0, max_w)));
+    min_area_rect(&corners).map_or(r, |clamped| clamped.orient_towards(Vec2::from_xy(0.0, -1.0)))
+}
+
+/// Merge adjacent horizontal line fragments on the exact same baseline (heals DBNet mid-line splits
+/// and tile-seam cuts on long small-print lines without ever merging separate table columns).
+fn merge_colinear_fragments(boxes: Vec<RotatedRect>) -> Vec<RotatedRect> {
+    if boxes.len() < 2 {
+        return boxes;
+    }
+    let mut items: Vec<(RotatedRect, [f32; 4], bool)> = boxes
+        .into_iter()
+        .map(|r| {
+            let bb = r.bounding_rect();
+            let horiz = r.width() > r.height() * 1.4 && r.up_axis().y.abs() > 0.92;
+            (r, [bb.left(), bb.top(), bb.right(), bb.bottom()], horiz)
+        })
+        .collect();
+    // Sort top-to-bottom, then left-to-right.
+    items.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]).then(a.1[0].total_cmp(&b.1[0])));
+
+    let mut used = vec![false; items.len()];
+    let mut out = Vec::with_capacity(items.len());
+    for i in 0..items.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let (mut cur_r, mut cur_bb, cur_h) = items[i];
+        if !cur_h {
+            out.push(cur_r);
+            continue;
+        }
+        // Greedily merge any fragment directly to the right on the exact same line.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let ch = (cur_bb[3] - cur_bb[1]).max(1.0);
+            for j in 0..items.len() {
+                if used[j] || !items[j].2 {
+                    continue;
+                }
+                let obb = items[j].1;
+                let oh = (obb[3] - obb[1]).max(1.0);
+                // Must match height closely and share >= 70% vertical overlap.
+                if ch.max(oh) > ch.min(oh) * 1.35 {
+                    continue;
+                }
+                let v_ov = cur_bb[3].min(obb[3]) - cur_bb[1].max(obb[1]);
+                if v_ov < 0.70 * ch.min(oh) {
+                    continue;
+                }
+                // Horizontal gap must be tiny (tile overlap or mid-sentence break, NOT a column gutter).
+                let gap = (obb[0] - cur_bb[2]).max(cur_bb[0] - obb[2]);
+                let max_gap = (ch.min(oh) * 1.25).clamp(6.0, 42.0);
+                if gap <= max_gap {
+                    let mut pts = Vec::with_capacity(8);
+                    pts.extend(cur_r.corners());
+                    pts.extend(items[j].0.corners());
+                    if let Some(merged) = min_area_rect(&pts) {
+                        cur_r = merged.orient_towards(Vec2::from_xy(0.0, -1.0));
+                        let bb = cur_r.bounding_rect();
+                        cur_bb = [bb.left(), bb.top(), bb.right(), bb.bottom()];
+                        used[j] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        out.push(cur_r);
+    }
+    out
 }
 
 /// The model's input size for a `width` × `height` image: the longest side at most [`MAX_SIDE`],

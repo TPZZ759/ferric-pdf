@@ -10,6 +10,30 @@ use crate::{Compression, ImageSettings, OptimizeError, Report, Settings, Stage};
 /// Images with more pixels than this are left alone (memory).
 const MAX_PIXELS: u64 = 80_000_000;
 
+pub(crate) fn max_image_pixels() -> u64 {
+    MAX_PIXELS
+}
+
+pub(crate) fn components_of(doc: &Document, cs: &Object) -> Option<usize> {
+    components(doc, cs)
+}
+
+pub(crate) fn is_dct_stream(s: &Stream) -> Option<bool> {
+    is_dct(s)
+}
+
+pub(crate) fn pixels_of(s: &Stream, n: usize) -> Option<Vec<u8>> {
+    pixels(s, n)
+}
+
+pub(crate) fn is_identity_decode_array(doc: &Document, decode: &Object, n: usize) -> bool {
+    is_identity_decode(doc, decode, n)
+}
+
+pub(crate) fn image_stream_from(old: &Dict, px: &[u8], n: usize, w: u32, h: u32, compression: Compression, was_dct: bool) -> Option<Stream> {
+    image_stream(old, px, n, w, h, compression, was_dct)
+}
+
 /// The resources of a page, inherited from the page tree if the page has none.
 fn page_resources(doc: &Document, page: ObjRef) -> Option<Dict> {
     let mut node = Some(page);

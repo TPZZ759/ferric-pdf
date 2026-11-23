@@ -65,6 +65,7 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
     let mut open_revision: Option<usize> = None;
     let mut a11y_now = false;
     let mut ocr_now = false;
+    let mut scan_clean_now = false;
     let mut compare_now = false;
     let mut images_now = false;
     let mut stamp_now = false;
@@ -914,6 +915,12 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
                 close = go || cancel;
                 return;
             }
+            Dialog::EnhanceScan => {
+                let (go, cancel) = crate::scan_clean_ui::body(ui, app, &t);
+                scan_clean_now = go;
+                close = go || cancel;
+                return;
+            }
             Dialog::AccessibilityOptions => {
                 let (start, cancel) = crate::a11y_ui::options_body(ui, app, &t);
                 a11y_now = start;
@@ -1328,6 +1335,9 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
     }
     if ocr_now {
         app.start_ocr();
+    }
+    if scan_clean_now {
+        app.start_scan_clean();
     }
     if compare_now {
         app.run_compare();

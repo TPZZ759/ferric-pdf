@@ -249,14 +249,16 @@ pub(crate) fn document_js_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tok
 }
 
 /// The label for a [`pdfcraft_render::ReadingColors`] mode name (`mode_name`).
-fn reading_mode_label(mode: &str) -> &'static str {
+fn reading_mode_label(mode: &str) -> String {
     match mode {
-        "black-on-white" => "Black on white",
-        "white-on-black" => "White on black",
-        "yellow-on-black" => "Yellow on black",
-        "green-on-black" => "Green on black",
-        "custom" => "Custom",
-        _ => "Off",
+        "black-on-white" => tl!("Black on white").to_string(),
+        "white-on-black" => tl!("White on black").to_string(),
+        "yellow-on-black" => tl!("Yellow on black").to_string(),
+        "green-on-black" => tl!("Green on black").to_string(),
+        "smart-dark" => "Smart Dark Paper (scans & text)".to_string(),
+        "sepia" => "Warm sepia".to_string(),
+        "custom" => tl!("Custom").to_string(),
+        _ => tl!("Off").to_string(),
     }
 }
 
@@ -403,16 +405,9 @@ pub(crate) fn preferences_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tok
     ui.horizontal(|ui| {
         ui.label(tl!("Replace document colours"));
         let mode = app.reading_colors.mode_name();
-        egui::ComboBox::from_id_salt("reading-colors").selected_text(tl!(reading_mode_label(mode))).show_ui(ui, |ui| {
-            for (m, label) in [
-                ("off", "Off"),
-                ("black-on-white", "Black on white"),
-                ("white-on-black", "White on black"),
-                ("yellow-on-black", "Yellow on black"),
-                ("green-on-black", "Green on black"),
-                ("custom", "Custom"),
-            ] {
-                if ui.selectable_label(mode == m, tl!(label)).clicked() {
+        egui::ComboBox::from_id_salt("reading-colors").selected_text(reading_mode_label(mode)).show_ui(ui, |ui| {
+            for m in ["off", "smart-dark", "sepia", "black-on-white", "white-on-black", "yellow-on-black", "green-on-black", "custom"] {
+                if ui.selectable_label(mode == m, reading_mode_label(m)).clicked() {
                     match m {
                         "off" => app.set_reading_colors(pdfcraft_render::ReadingColors::default()),
                         "custom" => {
@@ -443,11 +438,16 @@ pub(crate) fn preferences_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tok
                 let background = ui.label(tl!("Page background"));
                 changed |= ui.color_edit_button_srgb(&mut params.background).labelled_by(background.id).changed();
             });
-            if ui.add(crate::widgets::checkbox(&mut params.only_black, tl!("Only change the colour of black text or line art"))).changed() {
+            if ui.add(crate::widgets::checkbox(&mut params.smart_invert, "Smart invert (also darkens scanned PDFs & keeps colours)")).changed() {
                 changed = true;
             }
-            if ui.add(crate::widgets::checkbox(&mut params.line_art, tl!("Change the colour of line art as well as text"))).changed() {
-                changed = true;
+            if !params.smart_invert {
+                if ui.add(crate::widgets::checkbox(&mut params.only_black, tl!("Only change the colour of black text or line art"))).changed() {
+                    changed = true;
+                }
+                if ui.add(crate::widgets::checkbox(&mut params.line_art, tl!("Change the colour of line art as well as text"))).changed() {
+                    changed = true;
+                }
             }
         }
         if changed {

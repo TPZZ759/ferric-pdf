@@ -16,8 +16,8 @@ pub enum ThemeKind {
 /// The saved user choice, independent of the light/dark colours currently displayed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ThemePreference {
-    System,
     #[default]
+    System,
     Light,
     Dark,
 }
@@ -95,29 +95,29 @@ impl Tokens {
                 page_shadow: Color32::from_black_alpha(40),
                 radius: 6,
             },
-            // Executive Slate & Fluent Blue (Dark: Obsidian Slate, WCAG AA >= 5.0:1).
+            // Executive Obsidian & Luminous Fluent Blue (Dark: layered Fluent 11 charcoal, WCAG AA >= 5.0:1).
             ThemeKind::Dark => Self {
                 kind,
-                titlebar: Color32::from_rgb(0x14, 0x17, 0x1C),
-                chrome: Color32::from_rgb(0x1D, 0x21, 0x29),
-                panel: Color32::from_rgb(0x1D, 0x21, 0x29),
-                pasteboard: Color32::from_rgb(0x13, 0x16, 0x1B),
-                card: Color32::from_rgb(0x24, 0x29, 0x33),
-                border: Color32::from_rgb(0x34, 0x3C, 0x4A),
-                divider: Color32::from_rgb(0x2B, 0x31, 0x3D),
-                text: Color32::from_rgb(0xED, 0xF2, 0xF7),
-                text_muted: Color32::from_rgb(0xA8, 0xB3, 0xC4),
-                text_faint: Color32::from_rgb(0x98, 0xA4, 0xB6),
-                icon: Color32::from_rgb(0xCB, 0xD5, 0xE1),
-                hover: Color32::from_rgb(0x2A, 0x30, 0x3C),
-                pressed: Color32::from_rgb(0x34, 0x3B, 0x4A),
-                selected: Color32::from_rgb(0x1E, 0x3A, 0x5F),
-                accent: Color32::from_rgb(0x4E, 0xA1, 0xF3),
-                accent_text: Color32::from_rgb(0x7B, 0xB9, 0xF7),
-                accent_soft: Color32::from_rgb(0x1A, 0x31, 0x4D),
-                field: Color32::from_rgb(0x16, 0x19, 0x20),
-                badge_new: Color32::from_rgb(0x38, 0x8C, 0xE8),
-                page_shadow: Color32::from_black_alpha(135),
+                titlebar: Color32::from_rgb(0x11, 0x14, 0x1A),
+                chrome: Color32::from_rgb(0x1A, 0x1F, 0x28),
+                panel: Color32::from_rgb(0x16, 0x1A, 0x22),
+                pasteboard: Color32::from_rgb(0x0C, 0x0E, 0x13),
+                card: Color32::from_rgb(0x21, 0x27, 0x33),
+                border: Color32::from_rgb(0x32, 0x3C, 0x4E),
+                divider: Color32::from_rgb(0x25, 0x2C, 0x39),
+                text: Color32::from_rgb(0xF0, 0xF4, 0xF8),
+                text_muted: Color32::from_rgb(0xA6, 0xB3, 0xC6),
+                text_faint: Color32::from_rgb(0x92, 0xA0, 0xB5),
+                icon: Color32::from_rgb(0xD0, 0xD9, 0xE6),
+                hover: Color32::from_rgb(0x28, 0x30, 0x40),
+                pressed: Color32::from_rgb(0x33, 0x3D, 0x50),
+                selected: Color32::from_rgb(0x1B, 0x3B, 0x66),
+                accent: Color32::from_rgb(0x3B, 0x9E, 0xFF),
+                accent_text: Color32::from_rgb(0x7C, 0xC2, 0xFF),
+                accent_soft: Color32::from_rgb(0x17, 0x31, 0x52),
+                field: Color32::from_rgb(0x10, 0x13, 0x19),
+                badge_new: Color32::from_rgb(0x2F, 0x8D, 0xF0),
+                page_shadow: Color32::from_black_alpha(180),
                 radius: 6,
             },
         }
@@ -387,6 +387,7 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
     v.faint_bg_color = t.hover;
     v.selection.bg_fill = t.accent_soft;
     v.selection.stroke = Stroke::new(1.0, t.accent);
+    v.slider_trailing_fill = true;
     v.hyperlink_color = t.accent_text;
     v.override_text_color = Some(t.text);
     v.window_corner_radius = CornerRadius::same(10);

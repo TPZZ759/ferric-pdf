@@ -26,6 +26,7 @@ pub mod links;
 mod object_layout;
 pub mod ocr;
 pub mod optimizer;
+pub mod scan_clean;
 pub mod signature_image;
 pub mod signature_scan;
 pub mod text_fonts;

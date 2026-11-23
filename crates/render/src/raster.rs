@@ -322,11 +322,15 @@ fn render_page<'a>(
         if !(w.is_finite() && h.is_finite()) || w < 0.5 || h < 0.5 {
             return Err(format!("page {} has an empty or invalid page box ({w}×{h} pt)", req.page + 1));
         }
-        // Reading colours: the page clears to the setting's background, and solid text and
-        // line-art paints are remapped (images and patterns never are). Off renders as before.
+        // Reading colours: vector colour replacement remaps solid text/line-art paints via hayro;
+        // smart_invert renders normally first and then applies hue-preserving perceptual lightness
+        // inversion across the finished RGBA buffer so scanned PDFs turn dark too.
+        let smart_invert = reading.params.filter(|p| p.smart_invert);
         let (bg_color, color_replacement) = match reading.params {
-            Some(p) => (AlphaColor::from_rgb8(p.background[0], p.background[1], p.background[2]), Some(hayro::ColorReplacement::from(p))),
-            None => (WHITE, None),
+            Some(p) if !p.smart_invert => {
+                (AlphaColor::from_rgb8(p.background[0], p.background[1], p.background[2]), Some(hayro::ColorReplacement::from(p)))
+            }
+            _ => (WHITE, None),
         };
         let rs = match req.tile {
             // Tiles are bounded by construction, so the page itself may be arbitrarily large.
@@ -374,6 +378,9 @@ fn render_page<'a>(
         let mut preview_settings = settings.clone();
         preview_settings.preview = req.preview;
         render_into(page, cache, &preview_settings, &rs, pixels.bytes_mut());
+        if let Some(p) = smart_invert {
+            crate::reading::apply_smart_invert(pixels.bytes_mut(), p.background, p.text);
+        }
         Ok((w.into(), h.into(), pixels, None))
     }));
     match result {

@@ -513,15 +513,6 @@ fn load_recognizer(onnx: &Path, list: &Path) -> Result<rec::Recognizer, OcrError
     Ok(rec::Recognizer::new(load_model(onnx)?, dict))
 }
 
-/// The median height of line boxes (0 for none).
-fn median_height(boxes: &[rten_imageproc::RotatedRect]) -> f32 {
-    let mut h: Vec<f32> = boxes.iter().map(|b| b.width().min(b.height())).filter(|h| h.is_finite()).collect();
-    h.sort_by(f32::total_cmp);
-    h.get(h.len() / 2).copied().unwrap_or(0.0)
-}
-
-/// Lines whose boxes are shorter than this (pixels) are looked for again at twice the size.
-const SMALL_PRINT: f32 = 16.0;
 /// A part of a line: the line's number and the part's span (fractions along its cut).
 type Part = (usize, (f32, f32));
 /// A list of letters ([`Ocr::list_letters`]): its line, its letters' spans and its script.
@@ -676,9 +667,13 @@ impl Ocr {
         let original = turned.unwrap_or(given);
         let (img, rotation, skew) = cleaned(&original, &options.preprocess);
         let img = img.as_ref().unwrap_or(&original);
-        let mut boxes = detector.detect(img, 1.0).map_err(OcrError::Recognize)?;
-        if options.preprocess.upscale && !boxes.is_empty() && median_height(&boxes) < SMALL_PRINT {
-            boxes = detector.detect(img, 2.0).map_err(OcrError::Recognize)?;
+        // Fast coarse detection capped at 1920 px on large 300+ dpi scans (~1.8× faster CNN than
+        // 2560 px on body text), followed by native 1:1 refinement on any small-print bands.
+        let max_side = img.width().max(img.height()).max(1) as f32;
+        let coarse_scale = if max_side > 1920.0 { 1920.0 / max_side } else { 1.0 };
+        let mut boxes = detector.detect(img, coarse_scale).map_err(OcrError::Recognize)?;
+        if options.preprocess.upscale && !boxes.is_empty() {
+            boxes = detector.refine_small_print(img, boxes, coarse_scale).map_err(OcrError::Recognize)?;
         }
         let crops: Vec<rec::Crop> = boxes.iter().map(rec::Crop::new).collect();
         // A page the main model reads surely (detected Latin or CJK) is read as one in a
@@ -1668,8 +1663,9 @@ fn snap_parts(lines: &[rec::LineRead], parts: Vec<Part>, model: Script, installe
 
 /// Lines looked at to tell which way up a page is…
 const ORIENT_SAMPLE: usize = 4;
-/// …found on a copy at most this many pixels on its longer side.
-const ORIENT_SIDE: f32 = 1600.0;
+/// …found on a copy at most this many pixels on its longer side (640 px is ~6.25× fewer pixels
+/// than 1600 px; recognition still crops from the full-resolution image so upright checks stay exact).
+const ORIENT_SIDE: f32 = 640.0;
 /// How sure some model's reading of a page the usual way up must be for it to be taken as the
 /// right way up without reading it turned.
 const ORIENT_SURE: f32 = 0.9;
@@ -1708,7 +1704,7 @@ fn orientation(
     };
     let first = score(reader, usual)?;
     // An upright page read surely needs no second reading.
-    if !sideways && first >= 0.95 {
+    if !sideways && first >= 0.85 {
         return Ok(0);
     }
     // Otherwise each way up is read by every model at hand (with the language detected, the

@@ -21,21 +21,74 @@ pub struct ReadingParams {
     pub only_black: bool,
     /// When `true`, line-art paints are mapped in addition to text paints.
     pub line_art: bool,
+    /// When `true`, apply hue-preserving perceptual lightness inversion across the rendered page
+    /// (so scanned PDFs and white-background images turn dark while blue/red ink keeps its hue).
+    #[serde(default)]
+    pub smart_invert: bool,
 }
 
 impl ReadingColors {
     /// Black text on a white page.
-    pub const BLACK_ON_WHITE: Self =
-        Self { params: Some(ReadingParams { text: [0x00, 0x00, 0x00], background: [0xff, 0xff, 0xff], only_black: false, line_art: true }) };
+    pub const BLACK_ON_WHITE: Self = Self {
+        params: Some(ReadingParams {
+            text: [0x00, 0x00, 0x00],
+            background: [0xff, 0xff, 0xff],
+            only_black: false,
+            line_art: true,
+            smart_invert: false,
+        }),
+    };
     /// White text on a black page.
-    pub const WHITE_ON_BLACK: Self =
-        Self { params: Some(ReadingParams { text: [0xff, 0xff, 0xff], background: [0x00, 0x00, 0x00], only_black: false, line_art: true }) };
+    pub const WHITE_ON_BLACK: Self = Self {
+        params: Some(ReadingParams {
+            text: [0xff, 0xff, 0xff],
+            background: [0x00, 0x00, 0x00],
+            only_black: false,
+            line_art: true,
+            smart_invert: false,
+        }),
+    };
     /// Yellow text on a black page.
-    pub const YELLOW_ON_BLACK: Self =
-        Self { params: Some(ReadingParams { text: [0xff, 0xff, 0x00], background: [0x00, 0x00, 0x00], only_black: false, line_art: true }) };
+    pub const YELLOW_ON_BLACK: Self = Self {
+        params: Some(ReadingParams {
+            text: [0xff, 0xff, 0x00],
+            background: [0x00, 0x00, 0x00],
+            only_black: false,
+            line_art: true,
+            smart_invert: false,
+        }),
+    };
     /// Green text on a black page.
-    pub const GREEN_ON_BLACK: Self =
-        Self { params: Some(ReadingParams { text: [0x00, 0xff, 0x00], background: [0x00, 0x00, 0x00], only_black: false, line_art: true }) };
+    pub const GREEN_ON_BLACK: Self = Self {
+        params: Some(ReadingParams {
+            text: [0x00, 0xff, 0x00],
+            background: [0x00, 0x00, 0x00],
+            only_black: false,
+            line_art: true,
+            smart_invert: false,
+        }),
+    };
+    /// Hue-preserving Smart Dark Paper: calm obsidian charcoal paper + crisp light text for both
+    /// digital vector PDFs and scanned PDFs, keeping signatures, stamps and colours true to hue.
+    pub const SMART_DARK: Self = Self {
+        params: Some(ReadingParams {
+            text: [0xe8, 0xee, 0xf5],
+            background: [0x1a, 0x1e, 0x26],
+            only_black: true,
+            line_art: true,
+            smart_invert: true,
+        }),
+    };
+    /// Warm sepia parchment reading comfort for daytime reading.
+    pub const WARM_SEPIA: Self = Self {
+        params: Some(ReadingParams {
+            text: [0x24, 0x1e, 0x17],
+            background: [0xf4, 0xec, 0xdc],
+            only_black: false,
+            line_art: true,
+            smart_invert: false,
+        }),
+    };
 
     /// Parses tool/settings input. `mode` is one of `off | black-on-white | white-on-black |
     /// yellow-on-black | green-on-black | custom`; `custom` needs `text` and `background` as
@@ -61,6 +114,8 @@ impl ReadingColors {
             "white-on-black" => Ok(with_flags(Self::WHITE_ON_BLACK)),
             "yellow-on-black" => Ok(with_flags(Self::YELLOW_ON_BLACK)),
             "green-on-black" => Ok(with_flags(Self::GREEN_ON_BLACK)),
+            "smart-dark" => Ok(with_flags(Self::SMART_DARK)),
+            "sepia" => Ok(with_flags(Self::WARM_SEPIA)),
             "custom" => match (text, background) {
                 (None, None) => Err("custom needs text and background as #rrggbb".into()),
                 (None, Some(_)) => Err("custom needs text as #rrggbb".into()),
@@ -71,6 +126,7 @@ impl ReadingColors {
                         background: parse_hex("background", background)?,
                         only_black: false,
                         line_art: true,
+                        smart_invert: false,
                     }),
                 })),
             },
@@ -93,6 +149,10 @@ impl ReadingColors {
                     "yellow-on-black"
                 } else if Some(params) == Self::GREEN_ON_BLACK.params {
                     "green-on-black"
+                } else if Some(params) == Self::SMART_DARK.params {
+                    "smart-dark"
+                } else if Some(params) == Self::WARM_SEPIA.params {
+                    "sepia"
                 } else {
                     "custom"
                 }
@@ -114,6 +174,75 @@ impl ReadingColors {
 impl From<ReadingParams> for hayro::ColorReplacement {
     fn from(p: ReadingParams) -> Self {
         hayro::ColorReplacement { text: p.text, background: p.background, only_black: p.only_black, line_art: p.line_art }
+    }
+}
+
+/// Apply hue-preserving perceptual lightness inversion across an RGBA8 page buffer in place.
+/// Turns bright white/grey paper (including scanned JPEGs and raster diagrams) into `background`
+/// and dark ink into `text`, while preserving the hue of coloured stamps, signatures and charts.
+pub(crate) fn apply_smart_invert(rgba: &mut [u8], background: [u8; 3], text: [u8; 3]) {
+    let bg = background.map(|v| f32::from(v) / 255.0);
+    let tx = text.map(|v| f32::from(v) / 255.0);
+    let bg_l = 0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2];
+    let tx_l = 0.2126 * tx[0] + 0.7152 * tx[1] + 0.0722 * tx[2];
+
+    // Precompute exact LUT for neutral/near-neutral pixels (95%+ of documents and scans).
+    let mut gray_lut = [[0u8; 3]; 256];
+    for (i, slot) in gray_lut.iter_mut().enumerate() {
+        // Gentle paper snap so slightly off-white scanned paper (240..255) settles cleanly to `background`.
+        let norm = (i as f32 / 248.0).min(1.0);
+        let t = 1.0 - norm;
+        *slot = [
+            ((bg[0] + (tx[0] - bg[0]) * t) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((bg[1] + (tx[1] - bg[1]) * t) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((bg[2] + (tx[2] - bg[2]) * t) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ];
+    }
+
+    for px in rgba.chunks_exact_mut(4) {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        let hi = r.max(g).max(b);
+        let lo = r.min(g).min(b);
+        if hi - lo <= 10 {
+            let y = ((u32::from(r) * 54 + u32::from(g) * 183 + u32::from(b) * 19) >> 8).min(255) as usize;
+            let mapped = gray_lut[y];
+            px[0] = mapped[0];
+            px[1] = mapped[1];
+            px[2] = mapped[2];
+            continue;
+        }
+        let (rf, gf, bf) = (f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0);
+        let y = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+        let t = 1.0 - (y / (248.0 / 255.0)).min(1.0);
+        let y_dst = bg_l + (tx_l - bg_l) * t;
+
+        // Hue-preserving shift: move along neutral axis, then clip chroma uniformly toward y_dst if needed.
+        let mut nr = rf - y;
+        let mut ng = gf - y;
+        let mut nb = bf - y;
+        let mut scale = 1.0f32;
+        for c in [nr, ng, nb] {
+            if y_dst + c > 1.0 && c > 1e-5 {
+                scale = scale.min((1.0 - y_dst) / c);
+            } else if y_dst + c < 0.0 && c < -1e-5 {
+                scale = scale.min(-y_dst / c);
+            }
+        }
+        scale = scale.clamp(0.0, 1.0);
+        nr = y_dst + nr * scale;
+        ng = y_dst + ng * scale;
+        nb = y_dst + nb * scale;
+
+        // Smoothly blend low-chroma tints (yellowed paper / scan cast) with the target dark neutral tone.
+        let chroma = f32::from(hi - lo) / 255.0;
+        let mix = ((chroma - 10.0 / 255.0) / (36.0 / 255.0)).clamp(0.0, 1.0);
+        let base_r = bg[0] + (tx[0] - bg[0]) * t;
+        let base_g = bg[1] + (tx[1] - bg[1]) * t;
+        let base_b = bg[2] + (tx[2] - bg[2]) * t;
+
+        px[0] = ((base_r + (nr - base_r) * mix) * 255.0).round().clamp(0.0, 255.0) as u8;
+        px[1] = ((base_g + (ng - base_g) * mix) * 255.0).round().clamp(0.0, 255.0) as u8;
+        px[2] = ((base_b + (nb - base_b) * mix) * 255.0).round().clamp(0.0, 255.0) as u8;
     }
 }
 
@@ -210,5 +339,29 @@ mod tests {
         assert_eq!(ReadingColors::parse("custom", None, None, None, None), Err("custom needs text and background as #rrggbb".to_string()));
         assert_eq!(ReadingColors::parse("custom", None, Some("#000000"), None, None), Err("custom needs text as #rrggbb".to_string()));
         assert_eq!(ReadingColors::parse("custom", Some("#000000"), None, None, None), Err("custom needs background as #rrggbb".to_string()));
+    }
+
+    #[test]
+    fn smart_invert_darkens_paper_lightens_ink_and_preserves_hues() {
+        let p = ReadingColors::SMART_DARK.params.unwrap();
+        // White paper, black ink, cobalt blue signature, crimson red stamp.
+        let mut rgba = vec![
+            255, 255, 255, 255, // paper
+            0, 0, 0, 255, // black text
+            20, 80, 210, 255, // blue signature
+            200, 30, 30, 255, // red stamp
+        ];
+        apply_smart_invert(&mut rgba, p.background, p.text);
+        // White paper -> dark charcoal background.
+        assert_eq!(&rgba[0..3], &p.background);
+        // Black ink -> crisp light text.
+        assert_eq!(&rgba[4..7], &p.text);
+        // Blue signature stays clearly blue-dominant (B > R and B > G).
+        assert!(rgba[10] > rgba[8] + 35 && rgba[10] > rgba[9] + 20, "blue shifted: {:?}", &rgba[8..11]);
+        // Red stamp stays clearly red-dominant (R > G and R > B).
+        assert!(rgba[12] > rgba[13] + 35 && rgba[12] > rgba[14] + 35, "red shifted: {:?}", &rgba[12..15]);
+        // Round-trip preset parsing works.
+        assert_eq!(ReadingColors::parse("smart-dark", None, None, None, None).unwrap(), ReadingColors::SMART_DARK);
+        assert_eq!(ReadingColors::parse("sepia", None, None, None, None).unwrap(), ReadingColors::WARM_SEPIA);
     }
 }

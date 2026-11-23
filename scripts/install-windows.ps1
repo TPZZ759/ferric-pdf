@@ -159,6 +159,7 @@ Set-Key "Classes\$prog\DefaultIcon" '' $docIcon
 Set-Key "Classes\$prog\shell\open\command" '' $cmd
 Set-Key 'Classes\.pdf\OpenWithProgids' $prog ''
 Set-Key 'Classes\Applications\pdfcraft.exe' 'FriendlyAppName' 'PdfCraft (dev)'
+Set-Key 'Classes\Applications\pdfcraft.exe\DefaultIcon' '' $docIcon
 Set-Key 'Classes\Applications\pdfcraft.exe\SupportedTypes' '.pdf' ''
 Set-Key 'Classes\Applications\pdfcraft.exe\shell\open\command' '' $cmd
 Set-Key 'PdfCraftDev\Capabilities' 'ApplicationName' 'PdfCraft (dev)'
@@ -199,7 +200,8 @@ try {
     $sc = $shell.CreateShortcut($startMenu)
     $sc.TargetPath = $dstApp
     $sc.WorkingDirectory = $InstallDir
-    $sc.IconLocation = $icon
+    # WScript.Shell IconLocation requires an unquoted path (quotes break Start Menu & Taskbar icon resolution).
+    $sc.IconLocation = "$dstApp,0"
     $sc.Description = 'PdfCraft (dev) PDF Editor'
     $sc.Save()
 } catch {

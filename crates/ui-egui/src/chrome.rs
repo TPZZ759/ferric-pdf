@@ -243,6 +243,13 @@ fn theme_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
 
 /// The right-click menu on the title bar's theme button.
 fn appearance_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+    let reading_on = app.reading_colors.params.is_some();
+    if ui.add(widgets::radio(reading_on, "Smart Dark Paper (scans & text)")).clicked() {
+        let next = if reading_on { pdfcraft_render::ReadingColors::default() } else { SMART_DARK_PAPER };
+        app.set_reading_colors(next);
+        ui.close();
+    }
+    ui.separator();
     if ui.button(tl!("Appearance settings…")).clicked() {
         app.dialog = Some(Dialog::Preferences);
         ui.close();
@@ -381,9 +388,19 @@ fn tab(
     })
 }
 
-/// Smart dark paper reading preset: soft charcoal background + crisp light text while keeping photos and colours intact.
-const SMART_DARK_PAPER: pdfcraft_render::ReadingColors = pdfcraft_render::ReadingColors {
-    params: Some(pdfcraft_render::ReadingParams { text: [0xE6, 0xEC, 0xF5], background: [0x1C, 0x20, 0x28], only_black: true, line_art: true }),
+/// Smart dark paper reading preset: hue-preserving charcoal background + crisp light ink for both
+/// vector PDFs and scanned PDFs while keeping signatures, stamps and colours true to hue.
+const SMART_DARK_PAPER: pdfcraft_render::ReadingColors = pdfcraft_render::ReadingColors::SMART_DARK;
+
+/// Vector-only dark paper preset (leaves embedded raster photos completely untouched).
+const VECTOR_DARK_PAPER: pdfcraft_render::ReadingColors = pdfcraft_render::ReadingColors {
+    params: Some(pdfcraft_render::ReadingParams {
+        text: [0xE8, 0xEE, 0xF5],
+        background: [0x1A, 0x1E, 0x26],
+        only_black: true,
+        line_art: true,
+        smart_invert: false,
+    }),
 };
 
 pub fn mode_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
@@ -418,10 +435,34 @@ pub fn mode_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                             app.run_command("file.save");
                         }
                         let reading_on = app.reading_colors.params.is_some();
-                        if icons::button(ui, "contrast", 30.0, reading_on, tl!("Reading colours")).clicked() {
+                        let reading_btn = icons::button(ui, "contrast", 30.0, reading_on, tl!("Reading colours"));
+                        if reading_btn.clicked() {
                             let next = if reading_on { pdfcraft_render::ReadingColors::default() } else { SMART_DARK_PAPER };
                             app.set_reading_colors(next);
                         }
+                        egui::Popup::context_menu(&reading_btn).id(reading_btn.id.with("reading_menu")).show(|ui| {
+                            if ui.add(widgets::radio(app.reading_colors.params.is_none(), tl!("Off"))).clicked() {
+                                app.set_reading_colors(pdfcraft_render::ReadingColors::default());
+                                ui.close();
+                            }
+                            if ui.add(widgets::radio(app.reading_colors == SMART_DARK_PAPER, "Smart Dark Paper (scans & text)")).clicked() {
+                                app.set_reading_colors(SMART_DARK_PAPER);
+                                ui.close();
+                            }
+                            if ui.add(widgets::radio(app.reading_colors == VECTOR_DARK_PAPER, "Dark text only (keep photos)")).clicked() {
+                                app.set_reading_colors(VECTOR_DARK_PAPER);
+                                ui.close();
+                            }
+                            if ui.add(widgets::radio(app.reading_colors == pdfcraft_render::ReadingColors::WARM_SEPIA, "Warm sepia")).clicked() {
+                                app.set_reading_colors(pdfcraft_render::ReadingColors::WARM_SEPIA);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(tl!("Preferences")).clicked() {
+                                app.dialog = Some(Dialog::Preferences);
+                                ui.close();
+                            }
+                        });
                         let tip = crate::commands::command_tip(ui.ctx(), tl!("Document properties ({key})"), "file.properties");
                         if icons::button(ui, "info", 30.0, false, &tip).clicked() {
                             app.dialog = Some(Dialog::Properties(PropsTab::Description));

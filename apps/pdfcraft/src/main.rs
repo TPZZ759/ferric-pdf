@@ -266,7 +266,15 @@ fn native_options(integrated: bool, renderer: eframe::Renderer) -> eframe::Nativ
         .with_drag_and_drop(true)
         // Wayland app id: matches packaging/linux/ai.storyteller.pdfcraft.desktop.
         .with_app_id(APP_ID);
+    // eframe replaces ICON_BIG with a system-sized copy on its first active frame.
+    // An explicitly empty icon disables that setter on Windows; `app_creator` installs
+    // both ICON_BIG (taskbar/Alt-Tab) and ICON_SMALL (title bar) directly through winit.
+    #[cfg(target_os = "windows")]
+    {
+        viewport = viewport.with_icon(egui::IconData::default());
+    }
     // Dock, taskbar, Alt-Tab and launcher icon when running unbundled.
+    #[cfg(not(target_os = "windows"))]
     match eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
         Ok(icon) => viewport = viewport.with_icon(icon),
         Err(e) => log::warn!("app icon: {e}"),
@@ -291,6 +299,25 @@ struct Launch {
     control_file: Option<String>,
     create_images: bool,
     integrated: bool,
+}
+
+/// Install both Windows window icons before the first frame: full-resolution 256px PNG for
+/// taskbar & Alt-Tab (`ICON_BIG`) and DPI-matched embedded resource ID 1 for the title bar (`ICON_SMALL`).
+#[cfg(target_os = "windows")]
+fn set_taskbar_icon(window: &winit::window::Window) {
+    use winit::platform::windows::{IconExtWindows as _, WindowExtWindows as _};
+    match eframe::icon_data::from_png_bytes(APP_ICON_PNG)
+        .map_err(|e| e.to_string())
+        .and_then(|icon| winit::window::Icon::from_rgba(icon.rgba, icon.width, icon.height).map_err(|e| e.to_string()))
+    {
+        Ok(icon) => window.set_taskbar_icon(Some(icon)),
+        Err(e) => log::warn!("taskbar icon: {e}"),
+    }
+    let side = (16.0 * window.scale_factor()).round().clamp(16.0, 256.0) as u32;
+    match winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(side, side))) {
+        Ok(icon) => window.set_window_icon(Some(icon)),
+        Err(e) => log::warn!("window icon: {e}"),
+    }
 }
 
 fn app_creator<'a>(
@@ -318,6 +345,9 @@ fn app_creator<'a>(
         // it is set to On or Off.
         #[cfg(target_os = "windows")]
         {
+            if let Some(window) = cc.winit_window() {
+                set_taskbar_icon(window);
+            }
             app.motion.source = Some(motion::source());
         }
         app.update_source = Some(std::sync::Arc::new(updates::latest_release));

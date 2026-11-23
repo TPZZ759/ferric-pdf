@@ -2784,7 +2784,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Master artwork; every other app-icon file is rendered from it (packaging/icons.sh)"
-sha256 = "d285b5407f8cd1732994edd6f809b78b2900778591b078fe71e8cd6b36ced4ca"
+sha256 = "de15930cb82ff6c45fc247b18ba47ca48b7efa3c9a7310816e440901c7e706d1"
 
 [[asset]]
 path = "assets/app-icon/pdfcraft-small.svg"
@@ -2795,7 +2795,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "README header and assets/app-icon/README.md"
-sha256 = "d285b5407f8cd1732994edd6f809b78b2900778591b078fe71e8cd6b36ced4ca"
+sha256 = "de15930cb82ff6c45fc247b18ba47ca48b7efa3c9a7310816e440901c7e706d1"
 
 [[asset]]
 path = "assets/app-icon/pdfcraft-1024.png"
@@ -2806,7 +2806,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Runtime window/Dock icon on macOS (apps/pdfcraft/src/main.rs)"
-sha256 = "fd5f92e761264b79da9b1cedc0c8bb8a0e9a37ff316f708d9a640a6711b4510c"
+sha256 = "f7e4b5700c9c67daa4a1c697bbbad6b5fcb3cddf2e9a66ae894cdfb769d9f272"
 
 [[asset]]
 path = "assets/app-icon/pdfcraft.icns"
@@ -2817,7 +2817,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "macOS app bundle icon"
-sha256 = "2e019c6b02d0cadb6319978d628cd18e415f9aec17eac95500ce17f015608dad"
+sha256 = "173f15b6c3f587fbfe6904d6a23f750296baff42fb9708c91b3479f6951d0fed"
 
 [[asset]]
 path = "assets/app-icon/pdfcraft.ico"
@@ -2828,7 +2828,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Embedded in pdfcraft.exe by apps/pdfcraft/build.rs (Explorer, taskbar, Start menu, Alt-Tab)"
-sha256 = "38006d586b93cc90fb1296c5c6470b70eeebf11fea34c79a76bbd237e6c24481"
+sha256 = "53f4d5f921ce27171b004640b06283a31607d0c38263c1628e8ab7b5bcb79edb"
 
 [[asset]]
 path = "assets/app-icon/pdfcraft-document.svg"
@@ -2839,7 +2839,7 @@ licence = "ISC AND (MIT OR Apache-2.0)"
 licence_file = "assets/app-icon/LICENSE-document.txt"
 kind = "icon"
 usage = "Master artwork for the Windows PDF file type icon; rendered by packaging/icons.sh, without fonts or external images"
-sha256 = "59be1dbad70a441a88aaae13824d649cbd5ed518efea84d2ec1000c554d8e327"
+sha256 = "3f387984e555940af8602946982e8ae23675a1631118ef06bf62f854dbc8e7be"
 
 [[asset]]
 path = "assets/app-icon/pdfcraft-document.ico"
@@ -2850,7 +2850,7 @@ licence = "ISC AND (MIT OR Apache-2.0)"
 licence_file = "assets/app-icon/LICENSE-document.txt"
 kind = "icon"
 usage = "Embedded in pdfcraft.exe as resource 2; the Windows installer uses it for PdfCraft.Document and Applications/pdfcraft.exe PDF file associations"
-sha256 = "1cb859b8aa595ef4782a9282d3182e3d612f1345c5a23053d36cc8deed45c858"
+sha256 = "2dd3f86e810769f545e4384f0d098ce8f5c390eddd972668d4bcd226714d6d3e"
 
 [[asset]]
 path = "assets/app-icon/hicolor/16x16/apps/ai.storyteller.pdfcraft.png"
@@ -2861,7 +2861,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Linux hicolor theme icon (packaging/linux/ai.storyteller.pdfcraft.desktop)"
-sha256 = "f4e804734f6d23933b8ff26fcd8f8cea33ba236dcd87e7ef68cc5647e173d566"
+sha256 = "a947704c58e43f589154fc25c8855e12a0f3c87b29f5a136cba395a8d1f7e423"
 
 [[asset]]
 path = "assets/app-icon/hicolor/24x24/apps/ai.storyteller.pdfcraft.png"
@@ -2872,7 +2872,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Linux hicolor theme icon (packaging/linux/ai.storyteller.pdfcraft.desktop)"
-sha256 = "b3047c01c5aa9e3ff9205504df3b772ddb0be069dbdada7f2077040c5596275d"
+sha256 = "d33d33c85882be3d6ee8c19051614951d1a977a53985c1d2f053b33dc3a2acc1"
 
 [[asset]]
 path = "assets/app-icon/hicolor/32x32/apps/ai.storyteller.pdfcraft.png"
@@ -2883,7 +2883,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Linux hicolor theme icon (packaging/linux/ai.storyteller.pdfcraft.desktop)"
-sha256 = "27915859b9752c31d1c385e8571fa1d8e035ae46a25db932eb983846e8c65aef"
+sha256 = "ca2ab800aaeaa1dabdb33e284e6ccd4b675b6477148b5fe013b1e743a55dfddd"
 
 [[asset]]
 path = "assets/app-icon/hicolor/48x48/apps/ai.storyteller.pdfcraft.png"
@@ -2894,7 +2894,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Linux hicolor theme icon (packaging/linux/ai.storyteller.pdfcraft.desktop)"
-sha256 = "38923c92d0e2710d9694b4bdf162dd8988e7952a181b6d0f4a4ef97ed9ac4c4d"
+sha256 = "a9cd4933cd59a1e6786dd141086218cf129e0a2aacb8d7bc671f30d386496f5a"
 
 [[asset]]
 path = "assets/app-icon/hicolor/64x64/apps/ai.storyteller.pdfcraft.png"
@@ -2905,7 +2905,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Linux hicolor theme icon (packaging/linux/ai.storyteller.pdfcraft.desktop)"
-sha256 = "27fb4f5a1285873826c6abeea6cbf20fbf17bd63b00e8ba4414bceb58e2b8e93"
+sha256 = "b490496249c64808756fd9671ae8c19b6b09088082ee3eb09f844294874c67b1"
 
 [[asset]]
 path = "assets/app-icon/hicolor/128x128/apps/ai.storyteller.pdfcraft.png"
@@ -2916,7 +2916,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Linux hicolor theme icon (packaging/linux/ai.storyteller.pdfcraft.desktop)"
-sha256 = "b12ecc1c5dd68ffee8330437255dead4f7e245c6b67b90b07a5a2ac396c13bc2"
+sha256 = "d240f7d6e21692c6c34e9aa2e1393af51962af95a9763426ae209c57875f3812"
 
 [[asset]]
 path = "assets/app-icon/hicolor/256x256/apps/ai.storyteller.pdfcraft.png"
@@ -2927,7 +2927,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Linux hicolor theme icon (packaging/linux/ai.storyteller.pdfcraft.desktop); runtime window icon on Windows and Linux (apps/pdfcraft/src/main.rs)"
-sha256 = "68de237ea4bd6e623cac12a9e9cef3cbbaaa7284c14e142958a010076cbb77be"
+sha256 = "a7480ee7de93218fc723bb40c305088c38cc13b3a004fddeab0970219e16be14"
 
 [[asset]]
 path = "assets/app-icon/hicolor/512x512/apps/ai.storyteller.pdfcraft.png"
@@ -2938,7 +2938,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Linux hicolor theme icon (packaging/linux/ai.storyteller.pdfcraft.desktop)"
-sha256 = "b678330e0c2957dce029377e03e5387ee2cdd646695d15f6fe2a5d243b839c73"
+sha256 = "d074bafd88881d526e6f42d3da771767b64ce66b893957a264af454d67ba49ef"
 
 [[asset]]
 path = "assets/app-icon/hicolor/scalable/apps/ai.storyteller.pdfcraft.svg"
@@ -2949,7 +2949,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "assets/app-icon/LICENSE.txt"
 kind = "icon"
 usage = "Linux hicolor theme icon (packaging/linux/ai.storyteller.pdfcraft.desktop)"
-sha256 = "d285b5407f8cd1732994edd6f809b78b2900778591b078fe71e8cd6b36ced4ca"
+sha256 = "de15930cb82ff6c45fc247b18ba47ca48b7efa3c9a7310816e440901c7e706d1"
 
 [[asset]]
 path = "docs/images/pdfcraft-bookmarks.png"

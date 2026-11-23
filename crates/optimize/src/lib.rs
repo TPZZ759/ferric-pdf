@@ -22,6 +22,7 @@
 mod audit;
 mod images;
 mod links;
+pub mod samples;
 mod unused;
 
 pub use audit::{SpaceCategory, SpaceUse, audit_space};

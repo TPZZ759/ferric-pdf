@@ -63,6 +63,14 @@ impl Rgb {
         self.height
     }
 
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.px
+    }
+
     /// The pixel at (`x`, `y`), clamped to the image.
     pub fn pixel(&self, x: usize, y: usize) -> [f32; 3] {
         let i = (y.min(self.height.saturating_sub(1)) * self.width + x.min(self.width.saturating_sub(1))) * self.channels;

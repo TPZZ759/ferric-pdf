@@ -5,6 +5,7 @@
 //! captures what it needs, [`OcrJob::run`] works anywhere (the UI runs it on a worker thread) and
 //! [`Session::apply_ocr`] applies the result as one undoable step.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pdfcraft_render::{PageInfo, PageRenderer, RenderConfig, RenderRequest, RequestKind};
@@ -113,98 +114,186 @@ pub struct OcrJob {
     pub settings: OcrSettings,
 }
 
+/// One pre-rendered page ready for OCR inference.
+struct RenderedInput {
+    page: usize,
+    existing: Vec<[f32; 4]>,
+    shot: Option<pdfcraft_render::RenderedPage>,
+    skip_reason: Option<String>,
+}
+
 impl OcrJob {
-    /// Read the pages. `progress(done, total)` is called before each page; returning `false`
-    /// stops (the pages read so far are returned).
-    pub fn run(self, ocr: &Ocr, mut progress: impl FnMut(usize, usize) -> bool) -> Vec<OcrPage> {
-        let config = RenderConfig { password: self.password.as_deref().map(Arc::from), ..Default::default() };
-        let mut r = PageRenderer::new(self.bytes.clone(), config);
-        let mut out = Vec::new();
-        let total = self.pages.len();
-        let mut language = self.settings.language.clone();
-        for (done, &page) in self.pages.iter().enumerate() {
-            if !progress(done, total) {
-                break;
-            }
-            let Some(info) = self.infos.get(page) else { continue };
-            let skip = |why: &str| OcrPage {
-                page,
-                words: Vec::new(),
-                already_on_page: 0,
-                skipped: Some(why.into()),
-                confidence: 0.0,
-                low_confidence_words: 0,
-                script: None,
-            };
-            // The boxes of the page's own text (an earlier OCR layer's included), in view space.
-            let existing: Vec<[f32; 4]> = r
-                .render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() })
-                .text
-                .map(|t| t.glyphs.iter().filter(|g| !g.text.trim().is_empty()).map(|g| g.rect).collect())
-                .unwrap_or_default();
-            if self.settings.skip_text_pages && !existing.is_empty() {
-                out.push(skip("the page already contains text"));
-                continue;
-            }
-            // A scan is read at its own resolution (enlarging it only blurs the letters), at most
-            // the chosen one.
-            let wanted = self.settings.dpi.clamp(72.0, 600.0) / 72.0;
-            let scale = self.native.get(page).copied().flatten().map_or(wanted, |n| n.clamp(1.0, wanted));
-            let shot = r.render(RenderRequest { page, scale, ..Default::default() });
-            if let Some(e) = shot.error {
-                out.push(skip(&e));
-                continue;
-            }
-            let options = pdfcraft_ocr::Options { language: language.clone(), accurate: self.settings.accurate, ..Default::default() };
-            let mut read = match ocr.recognize_page(&shot.rgba, shot.width, shot.height, &options) {
-                Ok(p) => p,
-                Err(e) => {
-                    out.push(skip(&e.to_string()));
-                    continue;
-                }
-            };
-            // A page read unsurely in the script settled on (a page in another language) is
-            // looked at again with the script detected afresh; the surer reading stays.
-            if self.settings.language == AUTO && language != AUTO && read.lines.iter().any(|l| !l.words.is_empty()) && read.confidence() < RECHECK {
-                let again = pdfcraft_ocr::Options { language: AUTO.into(), ..options.clone() };
-                if let Ok(p) = ocr.recognize_page(&shot.rgba, shot.width, shot.height, &again)
-                    && p.confidence() > read.confidence()
-                {
-                    if let Some(s) = p.script {
-                        language = language_for(s).to_string();
-                    }
-                    read = p;
-                }
-            }
-            // Automatic detection settles on the script of the first page read surely.
-            if language == AUTO
-                && read.lines.iter().any(|l| !l.words.is_empty())
-                && read.confidence() >= RECHECK
-                && let Some(s) = read.script
-            {
-                language = language_for(s).to_string();
-            }
-            let scale = shot.width as f32 / info.width.max(1e-3);
-            let to_user = |x: f32, y: f32| {
-                let [u, v] = info.view_to_user(x / scale, y / scale);
-                [u as f64, v as f64]
-            };
-            // Words the page's own text already has are not added a second time.
-            let (fresh, already): (Vec<_>, Vec<_>) = read.words().partition(|w| covered(w.rect.map(|v| v / scale), &existing) < ALREADY_ON_PAGE);
-            // A page scanned sideways or upside down reads as it was turned to read it.
-            let words = fresh.into_iter().map(|w| PlacedWord::place_turned(w, to_user, read.orientation)).collect();
-            out.push(OcrPage {
-                page,
-                words,
-                already_on_page: already.len(),
-                skipped: None,
-                confidence: read.confidence(),
-                low_confidence_words: read.low_confidence_words(),
-                script: read.script,
-            });
+    fn prepare_page(&self, page: usize, r: &mut PageRenderer) -> Option<RenderedInput> {
+        let _info = self.infos.get(page)?;
+        let existing: Vec<[f32; 4]> = r
+            .render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() })
+            .text
+            .map(|t| t.glyphs.iter().filter(|g| !g.text.trim().is_empty()).map(|g| g.rect).collect())
+            .unwrap_or_default();
+        if self.settings.skip_text_pages && !existing.is_empty() {
+            return Some(RenderedInput { page, existing, shot: None, skip_reason: Some("the page already contains text".into()) });
         }
+        let wanted = self.settings.dpi.clamp(72.0, 600.0) / 72.0;
+        let scale = self.native.get(page).copied().flatten().map_or(wanted, |n| n.clamp(1.0, wanted));
+        let shot = r.render(RenderRequest { page, scale, ..Default::default() });
+        if let Some(e) = shot.error {
+            return Some(RenderedInput { page, existing, shot: None, skip_reason: Some(e) });
+        }
+        Some(RenderedInput { page, existing, shot: Some(shot), skip_reason: None })
+    }
+
+    fn recognize_prepared(&self, input: RenderedInput, language: &mut String, ocr: &Ocr) -> Option<OcrPage> {
+        let page = input.page;
+        let info = self.infos.get(page)?;
+        let skip = |why: String| OcrPage {
+            page,
+            words: Vec::new(),
+            already_on_page: 0,
+            skipped: Some(why),
+            confidence: 0.0,
+            low_confidence_words: 0,
+            script: None,
+        };
+        if let Some(why) = input.skip_reason {
+            return Some(skip(why));
+        }
+        let shot = input.shot?;
+        let options = pdfcraft_ocr::Options { language: language.clone(), accurate: self.settings.accurate, ..Default::default() };
+        let mut read = match ocr.recognize_page(&shot.rgba, shot.width, shot.height, &options) {
+            Ok(p) => p,
+            Err(e) => return Some(skip(e.to_string())),
+        };
+        if self.settings.language == AUTO && *language != AUTO && read.lines.iter().any(|l| !l.words.is_empty()) && read.confidence() < RECHECK {
+            let again = pdfcraft_ocr::Options { language: AUTO.into(), ..options.clone() };
+            if let Ok(p) = ocr.recognize_page(&shot.rgba, shot.width, shot.height, &again)
+                && p.confidence() > read.confidence()
+            {
+                if let Some(s) = p.script {
+                    *language = language_for(s).to_string();
+                }
+                read = p;
+            }
+        }
+        if *language == AUTO
+            && read.lines.iter().any(|l| !l.words.is_empty())
+            && read.confidence() >= RECHECK
+            && let Some(s) = read.script
+        {
+            *language = language_for(s).to_string();
+        }
+        let scale = shot.width as f32 / info.width.max(1e-3);
+        let to_user = |x: f32, y: f32| {
+            let [u, v] = info.view_to_user(x / scale, y / scale);
+            [u as f64, v as f64]
+        };
+        let (fresh, already): (Vec<_>, Vec<_>) = read.words().partition(|w| covered(w.rect.map(|v| v / scale), &input.existing) < ALREADY_ON_PAGE);
+        let words = fresh.into_iter().map(|w| PlacedWord::place_turned(w, to_user, read.orientation)).collect();
+        Some(OcrPage {
+            page,
+            words,
+            already_on_page: already.len(),
+            skipped: None,
+            confidence: read.confidence(),
+            low_confidence_words: read.low_confidence_words(),
+            script: read.script,
+        })
+    }
+
+    /// Read the pages. `progress(done, total)` is called as pages complete; returning `false`
+    /// stops (the pages read so far are returned). On multi-page desktop jobs, up to 4 workers
+    /// process pages in parallel for near-linear multi-core speedup while keeping output in exact
+    /// page order.
+    pub fn run(self, ocr: &Ocr, mut progress: impl FnMut(usize, usize) -> bool) -> Vec<OcrPage> {
+        let total = self.pages.len();
+        if total == 0 {
+            progress(0, 0);
+            return Vec::new();
+        }
+        let config = RenderConfig { password: self.password.as_deref().map(Arc::from), ..Default::default() };
+        let mut out: Vec<Option<OcrPage>> = vec![None; total];
+        let mut language = self.settings.language.clone();
+        let mut start = 0usize;
+
+        #[cfg(target_arch = "wasm32")]
+        let parallel_workers = 1usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let parallel_workers = if total >= 2 {
+            // Cap at 4 workers (half logical cores min 2) to scale cleanly without oversubscribing RAM.
+            (std::thread::available_parallelism().map(usize::from).unwrap_or(2) / 2).clamp(2, 4)
+        } else {
+            1
+        };
+
+        if parallel_workers == 1 || language == AUTO {
+            let mut r = PageRenderer::new(self.bytes.clone(), config.clone());
+            let end = if parallel_workers == 1 { total } else { 1 };
+            for idx in 0..end {
+                if !progress(idx, total) {
+                    return out.into_iter().flatten().collect();
+                }
+                if let Some(prep) = self.prepare_page(self.pages[idx], &mut r)
+                    && let Some(res) = self.recognize_prepared(prep, &mut language, ocr)
+                {
+                    out[idx] = Some(res);
+                }
+                start = idx + 1;
+            }
+        }
+
+        if start < total {
+            if !progress(start, total) {
+                return out.into_iter().flatten().collect();
+            }
+            let next_idx = AtomicUsize::new(start);
+            let cancelled = AtomicBool::new(false);
+            let next_ref = &next_idx;
+            let cancel_ref = &cancelled;
+            let job_ref = &self;
+            let lang_ref = &language;
+            let cfg_ref = &config;
+            let remaining = total - start;
+            let workers = parallel_workers.min(remaining);
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<OcrPage>)>();
+            let mut done = start;
+
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let tx = tx.clone();
+                    s.spawn(move || {
+                        let mut r = PageRenderer::new(job_ref.bytes.clone(), cfg_ref.clone());
+                        loop {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            let mut local_lang = lang_ref.clone();
+                            let res = job_ref
+                                .prepare_page(job_ref.pages[idx], &mut r)
+                                .and_then(|prep| job_ref.recognize_prepared(prep, &mut local_lang, ocr));
+                            let _ = tx.send((idx, res));
+                        }
+                    });
+                }
+                drop(tx);
+                while let Ok((idx, res)) = rx.recv() {
+                    out[idx] = res;
+                    done += 1;
+                    if done < total && !progress(done, total) {
+                        cancel_ref.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            if !cancelled.load(Ordering::Relaxed) {
+                progress(total, total);
+            }
+            return out.into_iter().flatten().collect();
+        }
+
         progress(total, total);
-        out
+        out.into_iter().flatten().collect()
     }
 }
 

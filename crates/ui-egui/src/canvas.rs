@@ -300,6 +300,8 @@ pub struct DocView {
     pub highlight_fields: bool,
     pub page_input: String,
     pub notice_dismissed: bool,
+    /// Cached scan-page check `(doc_generation, page_index, has_scan_image)` to avoid reparsing per frame.
+    pub(crate) scan_page_cache: Option<(u64, usize, bool)>,
     /// The user has been told that the form's scripts were turned off (it is said once).
     pub scripts_off_noted: bool,
     /// The file changed on disk while this document had unsaved changes: the notice bar asks
@@ -596,6 +598,7 @@ impl DocView {
             highlight_fields: defaults.highlight_fields,
             page_input: "1".into(),
             notice_dismissed: false,
+            scan_page_cache: None,
             scripts_off_noted: false,
             disk_changed: false,
             cover: false,
@@ -2131,6 +2134,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         Some(Notice::Signatures) => app.right = Some(RightPanel::Signatures),
         Some(Notice::FieldHighlights(on)) => app.view_defaults.highlight_fields = on,
         Some(Notice::Console) => app.dialog = Some(crate::Dialog::JsConsole),
+        Some(Notice::EnhanceScan) => app.dialog = Some(crate::Dialog::EnhanceScan),
+        Some(Notice::RecognizeText) => app.dialog = Some(crate::Dialog::RecognizeText),
         None => {}
     }
     // No dialog, close prompt or palette over the page: only then does page input count.
@@ -3721,6 +3726,10 @@ enum Notice {
     Console,
     /// Unlock… (enter the permissions password).
     Unlock,
+    /// Scan-detected banner: open Enhance scanned file.
+    EnhanceScan,
+    /// Scan-detected banner: open Recognize text (OCR).
+    RecognizeText,
 }
 
 /// The notice bar above the pages: the signature status first (Acrobat's signature bar), then
@@ -3817,6 +3826,47 @@ fn notices(
     } else if !info.warnings.is_empty() {
         Some(("triangle-alert", info.warnings[0].clone(), false))
     } else {
+        // Detect un-OCR'd scanned pages once per (generation, page) and offer 1-click Enhance / OCR.
+        let page_idx = view.current;
+        let text_empty = view.texts.get(&page_idx).is_some_and(|pt| pt.glyphs.iter().all(|g| g.text.trim().is_empty()));
+        if text_empty && doc.allows_modification() {
+            let is_scan = match view.scan_page_cache {
+                Some((gen_id, p, v)) if gen_id == doc.generation() && p == page_idx => v,
+                _ => {
+                    let v = doc.page_has_scan_image(page_idx);
+                    view.scan_page_cache = Some((doc.generation(), page_idx, v));
+                    v
+                }
+            };
+            if is_scan {
+                let mut open_enhance = false;
+                let mut open_ocr = false;
+                notice_bar(
+                    ui,
+                    t,
+                    "scan-text",
+                    t.accent_text,
+                    "This page looks like a scan. Clean it up or make its text searchable in one click.".to_string(),
+                    |ui| {
+                        if icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked() {
+                            view.notice_dismissed = true;
+                        }
+                        if pdfcraft_engine::ocr::available() && crate::widgets::pill_button(ui, tl!("Recognize text"), true).clicked() {
+                            open_ocr = true;
+                        }
+                        if crate::widgets::pill_button(ui, tl!("Enhance scanned file"), false).clicked() {
+                            open_enhance = true;
+                        }
+                    },
+                );
+                if open_ocr {
+                    return Some(Notice::RecognizeText);
+                }
+                if open_enhance {
+                    return Some(Notice::EnhanceScan);
+                }
+            }
+        }
         None
     };
     let (icon, text, fields) = msg?;

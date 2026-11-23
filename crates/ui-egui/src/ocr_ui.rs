@@ -202,6 +202,11 @@ impl PdfCraftApp {
         }
     }
 
+    /// Trigger background OCR on `doc` (used when chaining Scan Enhancement -> OCR).
+    pub(crate) fn run_ocr_for_doc(&mut self, id: DocId, pages: &[usize], settings: OcrSettings) {
+        self.run_ocr(id, pages, settings, None);
+    }
+
     /// Recognize text on `pages` (all when empty) of document `id` in the background. Returns
     /// whether it started.
     fn run_ocr(&mut self, id: DocId, pages: &[usize], settings: OcrSettings, open_at: Option<(usize, [f64; 2])>) -> bool {

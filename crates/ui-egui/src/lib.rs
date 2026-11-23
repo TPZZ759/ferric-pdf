@@ -53,6 +53,7 @@ mod ocr_review_ui;
 pub use ocr_review_ui::OcrReview;
 mod ocr_ui;
 mod optimize_ui;
+mod scan_clean_ui;
 mod search_ui;
 mod sign_ui;
 mod stamps_ui;
@@ -315,6 +316,8 @@ pub enum Dialog {
     AccessibilityOptions,
     /// Scan & OCR ▸ Recognize text.
     RecognizeText,
+    /// Scan & OCR ▸ Enhance scanned file.
+    EnhanceScan,
     /// The JavaScript console (⌘J).
     JsConsole,
     /// Document JavaScripts.
@@ -476,6 +479,8 @@ pub struct PdfCraftApp {
     /// Resolved colours, including the current OS theme when following the system.
     pub theme: ThemeKind,
     pub theme_preference: ThemePreference,
+    #[cfg(target_os = "windows")]
+    synced_window_theme: Option<ThemePreference>,
     /// The reading-colours preference (Preferences ▸ Reading colours): applied to every open
     /// document, and documents open with it (Acrobat's Replace Document Colors).
     pub reading_colors: pdfcraft_render::ReadingColors,
@@ -591,6 +596,9 @@ pub struct PdfCraftApp {
     pub show_suspects: bool,
     pub ocr_run: Option<ocr_ui::OcrRun>,
     pub ocr_batch: Option<std::sync::Arc<std::sync::Mutex<ocr_ui::BatchProgress>>>,
+    /// Scan & OCR ▸ Enhance scanned file: dialog draft and active worker job.
+    pub scan_clean_draft: scan_clean_ui::ScanCleanDraft,
+    pub scan_clean_run: Option<scan_clean_ui::ScanCleanRun>,
     /// Background jobs (OCR, actions, listing pinned folders) run inline instead (tests).
     pub run_inline: bool,
     /// Action Wizard: the user's actions, the dialog state, the running action and (tests) the
@@ -817,7 +825,9 @@ impl PdfCraftApp {
             space_hand: None,
             comment_prefs: Default::default(),
             theme: ThemeKind::Light,
-            theme_preference: ThemePreference::Light,
+            theme_preference: ThemePreference::System,
+            #[cfg(target_os = "windows")]
+            synced_window_theme: None,
             reading_colors: Default::default(),
             #[cfg(target_os = "linux")]
             desktop_theme: None,
@@ -883,6 +893,8 @@ impl PdfCraftApp {
             show_suspects: false,
             ocr_run: None,
             ocr_batch: None,
+            scan_clean_draft: scan_clean_ui::ScanCleanDraft::default(),
+            scan_clean_run: None,
             run_inline: false,
             custom_actions: Vec::new(),
             wizard: Default::default(),
@@ -1608,6 +1620,16 @@ impl PdfCraftApp {
             self.theme = kind;
             theme::apply(ctx, kind);
         }
+        #[cfg(target_os = "windows")]
+        if self.synced_window_theme != Some(self.theme_preference) {
+            self.synced_window_theme = Some(self.theme_preference);
+            let target = match self.theme_preference {
+                ThemePreference::System => egui::SystemTheme::SystemDefault,
+                ThemePreference::Light => egui::SystemTheme::Light,
+                ThemePreference::Dark => egui::SystemTheme::Dark,
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(target));
+        }
     }
 
     /// Run a catalogue command. Commands that aren't implemented yet say which milestone ships them.
@@ -1978,6 +2000,10 @@ impl PdfCraftApp {
                 };
                 self.set_theme_preference(preference);
             }
+            ("reading-colors", _) => {
+                let colors = pdfcraft_render::ReadingColors::parse(value, None, None, None, None)?;
+                self.set_reading_colors(colors);
+            }
             ("scroll_speed", _) => {
                 self.scroll_speed = scroll_speed::ScrollSpeed::parse(value).ok_or("scroll_speed must be slow, normal, or fast")?;
             }
@@ -2035,6 +2061,7 @@ impl PdfCraftApp {
                     "export-all-images" => Some(Dialog::Export(export_ui::ExportKind::AllImages)),
                     "accessibility-options" => Some(Dialog::AccessibilityOptions),
                     "recognize-text" => Some(Dialog::RecognizeText),
+                    "enhance-scan" => Some(Dialog::EnhanceScan),
                     "js-console" => Some(Dialog::JsConsole),
                     "document-js" => Some(Dialog::DocumentJs),
                     "preferences" => Some(Dialog::Preferences),
@@ -2533,6 +2560,7 @@ impl eframe::App for PdfCraftApp {
         }
         self.poll_export();
         self.poll_ocr();
+        self.poll_scan_clean();
         self.poll_optimize();
         self.poll_action();
         self.poll_office();

@@ -15,11 +15,53 @@ pub(crate) struct Grey {
     pub px: Vec<u8>,
 }
 
+/// Parallel worker count for large page buffers (>250k pixels); 1 on tiny images or wasm32.
+fn worker_count(pixels: usize) -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = pixels;
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if pixels < 250_000 {
+            return 1;
+        }
+        std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 8)
+    }
+}
+
 impl Grey {
     /// The luma of `img` (Rec. 601 weights), or `None` when it is empty or too large.
     pub fn from_rgb(img: &Rgb) -> Option<Grey> {
         let (w, h) = (img.width(), img.height());
         let n = w.checked_mul(h).filter(|n| *n > 0 && *n <= MAX_PIXELS)?;
+        let raw = img.bytes();
+        if img.channels() == 1 && raw.len() == n {
+            return Some(Grey { w, h, px: raw.to_vec() });
+        }
+        if img.channels() == 3 && raw.len() == n.checked_mul(3)? {
+            let mut px = vec![0u8; n];
+            let threads = worker_count(n);
+            if threads == 1 {
+                for (dst, rgb) in px.iter_mut().zip(raw.chunks_exact(3)) {
+                    // Integer Rec.601 approximation matching (0.299*r + 0.587*g + 0.114*b).round() within ±1.
+                    *dst = ((u32::from(rgb[0]) * 77 + u32::from(rgb[1]) * 150 + u32::from(rgb[2]) * 29 + 128) >> 8) as u8;
+                }
+            } else {
+                let chunk = n.div_ceil(threads);
+                std::thread::scope(|s| {
+                    for (dst_chunk, src_chunk) in px.chunks_mut(chunk).zip(raw.chunks(chunk * 3)) {
+                        s.spawn(move || {
+                            for (dst, rgb) in dst_chunk.iter_mut().zip(src_chunk.chunks_exact(3)) {
+                                *dst = ((u32::from(rgb[0]) * 77 + u32::from(rgb[1]) * 150 + u32::from(rgb[2]) * 29 + 128) >> 8) as u8;
+                            }
+                        });
+                    }
+                });
+            }
+            return Some(Grey { w, h, px });
+        }
         let mut px = Vec::with_capacity(n);
         for y in 0..h {
             for x in 0..w {
@@ -112,29 +154,82 @@ pub(crate) fn flatten(g: &mut Grey) {
             }
         }
     }
+    let min_bg = bg.iter().copied().fold(255.0f32, f32::min);
     let mut hist = [0u32; 256];
     let half = block as f32 / 2.0;
-    for y in 0..h {
-        let fy = ((y as f32 + 0.5 - half) / block as f32).max(0.0);
-        let (y0, ty) = (fy.floor() as isize, fy - fy.floor());
-        for x in 0..w {
-            let fx = ((x as f32 + 0.5 - half) / block as f32).max(0.0);
-            let (x0, tx) = (fx.floor() as isize, fx - fx.floor());
-            let top = at(&bg, x0, y0) * (1.0 - tx) + at(&bg, x0 + 1, y0) * tx;
-            let bottom = at(&bg, x0, y0 + 1) * (1.0 - tx) + at(&bg, x0 + 1, y0 + 1) * tx;
-            let b = (top * (1.0 - ty) + bottom * ty).max(1.0);
-            if let Some(p) = g.px.get_mut(y * w + x) {
-                *p = (f32::from(*p) * 255.0 / b).round().clamp(0.0, 255.0) as u8;
-                if let Some(c) = hist.get_mut(usize::from(*p)) {
-                    *c += 1;
-                }
+    let inv_block = 1.0 / block as f32;
+    let threads = worker_count(w.saturating_mul(h));
+    if min_bg >= 254.0 {
+        for &v in &g.px {
+            hist[usize::from(v)] += 1;
+        }
+    } else if threads == 1 {
+        for y in 0..h {
+            let fy = ((y as f32 + 0.5 - half) * inv_block).max(0.0);
+            let (y0, ty) = (fy.floor() as isize, fy - fy.floor());
+            let row = g.px.get_mut(y * w..(y + 1) * w).unwrap_or(&mut []);
+            for (x, p) in row.iter_mut().enumerate() {
+                let fx = ((x as f32 + 0.5 - half) * inv_block).max(0.0);
+                let (x0, tx) = (fx.floor() as isize, fx - fx.floor());
+                let top = at(&bg, x0, y0) * (1.0 - tx) + at(&bg, x0 + 1, y0) * tx;
+                let bottom = at(&bg, x0, y0 + 1) * (1.0 - tx) + at(&bg, x0 + 1, y0 + 1) * tx;
+                let b = (top * (1.0 - ty) + bottom * ty).max(1.0);
+                let v = (f32::from(*p) * 255.0 / b).round().clamp(0.0, 255.0) as u8;
+                *p = v;
+                hist[usize::from(v)] += 1;
+            }
+        }
+    } else {
+        let rows_per = h.div_ceil(threads);
+        let bg_ref = &bg;
+        let partials = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for (stripe_idx, slice) in g.px.chunks_mut(rows_per * w).enumerate() {
+                let y_start = stripe_idx * rows_per;
+                handles.push(s.spawn(move || {
+                    let mut local_hist = [0u32; 256];
+                    for (dy, row) in slice.chunks_exact_mut(w).enumerate() {
+                        let y = y_start + dy;
+                        let fy = ((y as f32 + 0.5 - half) * inv_block).max(0.0);
+                        let (y0, ty) = (fy.floor() as isize, fy - fy.floor());
+                        let cy0 = y0.clamp(0, bh as isize - 1) as usize * bw;
+                        let cy1 = (y0 + 1).clamp(0, bh as isize - 1) as usize * bw;
+                        for (x, p) in row.iter_mut().enumerate() {
+                            let fx = ((x as f32 + 0.5 - half) * inv_block).max(0.0);
+                            let (x0, tx) = (fx.floor() as isize, fx - fx.floor());
+                            let cx0 = x0.clamp(0, bw as isize - 1) as usize;
+                            let cx1 = (x0 + 1).clamp(0, bw as isize - 1) as usize;
+                            let top =
+                                bg_ref.get(cy0 + cx0).copied().unwrap_or(255.0) * (1.0 - tx) + bg_ref.get(cy0 + cx1).copied().unwrap_or(255.0) * tx;
+                            let bottom =
+                                bg_ref.get(cy1 + cx0).copied().unwrap_or(255.0) * (1.0 - tx) + bg_ref.get(cy1 + cx1).copied().unwrap_or(255.0) * tx;
+                            let b = (top * (1.0 - ty) + bottom * ty).max(1.0);
+                            let v = (f32::from(*p) * 255.0 / b).round().clamp(0.0, 255.0) as u8;
+                            *p = v;
+                            local_hist[usize::from(v)] += 1;
+                        }
+                    }
+                    local_hist
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
+        });
+        for lh in partials {
+            for (a, b) in hist.iter_mut().zip(lh) {
+                *a += b;
             }
         }
     }
     let ink = f32::from(percentile(&hist, 0.01));
     if ink > 0.0 && ink < 200.0 {
+        // Precompute 256-entry stretch LUT instead of float division per pixel.
+        let mut lut = [0u8; 256];
+        let denom = 255.0 - ink;
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = ((i as f32 - ink) * 255.0 / denom).round().clamp(0.0, 255.0) as u8;
+        }
         for p in &mut g.px {
-            *p = ((f32::from(*p) - ink) * 255.0 / (255.0 - ink)).round().clamp(0.0, 255.0) as u8;
+            *p = lut[usize::from(*p)];
         }
     }
 }
@@ -222,14 +317,27 @@ pub(crate) fn remove_faint(g: &mut Grey) -> bool {
 /// about 0.005.
 pub(crate) fn noise_level(g: &Grey) -> f32 {
     let (w, h) = (g.w, g.h);
+    if w < 3 || h < 3 || g.px.len() < w.saturating_mul(h) {
+        return 0.0;
+    }
     let mut lone = 0usize;
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
-            if g.get(x, y) >= 128 {
+    for y in 1..h - 1 {
+        let Some(prev) = g.px.get((y - 1) * w..y * w) else { break };
+        let Some(curr) = g.px.get(y * w..(y + 1) * w) else { break };
+        let Some(next) = g.px.get((y + 1) * w..(y + 2) * w) else { break };
+        for x in 1..w - 1 {
+            if curr[x] >= 128 {
                 continue;
             }
-            let dark = NEIGHBOURS.iter().filter(|(dx, dy)| g.get(x + dx - 1, y + dy - 1) < 128).count();
-            lone += usize::from(dark == 0);
+            let has_dark_neighbour = prev[x - 1] < 128
+                || prev[x] < 128
+                || prev[x + 1] < 128
+                || curr[x - 1] < 128
+                || curr[x + 1] < 128
+                || next[x - 1] < 128
+                || next[x] < 128
+                || next[x + 1] < 128;
+            lone += usize::from(!has_dark_neighbour);
         }
     }
     lone as f32 / (w * h).max(1) as f32
@@ -315,15 +423,25 @@ pub(crate) fn skew_angle(g: &Grey) -> f32 {
         bins.iter().map(|&b| f64::from(b) * f64::from(b)).sum()
     };
     let flat = score(0.0);
+    // Two-stage coarse-to-fine search: 1° across ±10° (21 angles), then 0.2° around top-2 peaks
+    // (~20 angles total) — >2x faster than brute-forcing all 81 angles AND finer precision.
+    let mut coarse: [(f32, f64); 21] = [(0.0, 0.0); 21];
+    for (idx, deg_i) in (-10..=10).enumerate() {
+        let deg = deg_i as f32;
+        coarse[idx] = (deg, if deg_i == 0 { flat } else { score(deg) });
+    }
+    coarse.sort_by(|a, b| b.1.total_cmp(&a.1));
     let (mut best, mut best_score) = (0.0f32, flat);
-    for i in -40..=40 {
-        let deg = i as f32 * 0.25;
-        let s = score(deg);
-        if s > best_score {
-            (best, best_score) = (deg, s);
+    for &(center, _) in coarse.iter().take(2) {
+        for k in -5..=5 {
+            let deg = (center + k as f32 * 0.2).clamp(-10.0, 10.0);
+            let s = score(deg);
+            if s > best_score {
+                (best, best_score) = (deg, s);
+            }
         }
     }
-    if best_score > flat * 1.02 && best.abs() >= 0.25 { best } else { 0.0 }
+    if best_score > flat * 1.02 && best.abs() >= 0.2 { best } else { 0.0 }
 }
 
 /// A page turned by an angle, and the way back from its pixels to the original's.
@@ -367,12 +485,32 @@ pub(crate) fn rotate(g: &Grey, deg: f32) -> Option<(Grey, Rotation)> {
     let nh = (w * s.abs() + h * c.abs()).ceil() as usize;
     let n = nw.checked_mul(nh).filter(|n| *n > 0 && *n <= MAX_PIXELS)?;
     let rot = Rotation { cos: c, sin: s, src_centre: (w / 2.0, h / 2.0), dst_centre: (nw as f32 / 2.0, nh as f32 / 2.0) };
-    let mut px = Vec::with_capacity(n);
-    for y in 0..nh {
-        for x in 0..nw {
-            let (sx, sy) = rot.source_point(x as f32 + 0.5, y as f32 + 0.5);
-            px.push(g.sample(sx, sy).round().clamp(0.0, 255.0) as u8);
+    let mut px = vec![255u8; n];
+    let threads = worker_count(n);
+    if threads == 1 {
+        for y in 0..nh {
+            let row = px.get_mut(y * nw..(y + 1) * nw).unwrap_or(&mut []);
+            for (x, p) in row.iter_mut().enumerate() {
+                let (sx, sy) = rot.source_point(x as f32 + 0.5, y as f32 + 0.5);
+                *p = g.sample(sx, sy).round().clamp(0.0, 255.0) as u8;
+            }
         }
+    } else {
+        let rows_per = nh.div_ceil(threads);
+        std::thread::scope(|sc| {
+            for (stripe_idx, slice) in px.chunks_mut(rows_per * nw).enumerate() {
+                let y_start = stripe_idx * rows_per;
+                sc.spawn(move || {
+                    for (dy, row) in slice.chunks_exact_mut(nw).enumerate() {
+                        let y = y_start + dy;
+                        for (x, p) in row.iter_mut().enumerate() {
+                            let (sx, sy) = rot.source_point(x as f32 + 0.5, y as f32 + 0.5);
+                            *p = g.sample(sx, sy).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                });
+            }
+        });
     }
     Some((Grey { w: nw, h: nh, px }, rot))
 }
