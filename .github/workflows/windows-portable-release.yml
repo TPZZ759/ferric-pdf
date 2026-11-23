@@ -128,20 +128,27 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & "target\release\pdfcraft-cli.exe" --help | Select-Object -First 5
+          $helpOut = & "target\release\pdfcraft-cli.exe" --help
           if ($LASTEXITCODE -ne 0) { throw "pdfcraft-cli.exe --help failed with exit code $LASTEXITCODE" }
+          $helpOut | Select-Object -First 5
 
       - name: Scan built binaries with Windows Defender
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $mp = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
-          if (Test-Path $mp) {
-            & $mp -Scan -ScanType 3 -File "target\release\pdfcraft.exe"
-            if ($LASTEXITCODE -ne 0) { throw "Defender flagged pdfcraft.exe" }
-            & $mp -Scan -ScanType 3 -File "target\release\pdfcraft-cli.exe"
-            if ($LASTEXITCODE -ne 0) { throw "Defender flagged pdfcraft-cli.exe" }
+          $svc = Get-Service WinDefend -ErrorAction SilentlyContinue
+          if ((Test-Path $mp) -and $svc -and ($svc.Status -eq 'Running')) {
+            foreach ($rel in @('target\release\pdfcraft.exe', 'target\release\pdfcraft-cli.exe')) {
+              $full = (Resolve-Path $rel).Path
+              & $mp -Scan -ScanType 3 -File $full
+              if ($LASTEXITCODE -eq 2) { throw "Defender detected a threat in $full" }
+              if ($LASTEXITCODE -ne 0) { throw "Defender scan failed on $full (exit code $LASTEXITCODE)" }
+            }
+            "DEFENDER_STATUS=Clean (Windows Defender MpCmdRun exit 0)" | Out-File -FilePath $env:GITHUB_ENV -Append
           } else {
-            Write-Host "MpCmdRun.exe not present on runner; skipping Defender scan."
+            Write-Host "Windows Defender service not active on runner (status: $($svc.Status)); skipping runner scan (install-windows.ps1 scans locally)."
+            "DEFENDER_STATUS=Skipped on runner (WinDefend not running; run locally via install-windows.ps1)" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
 
       - name: Package portable zip and SHA256SUMS.txt
@@ -179,6 +186,9 @@ jobs:
           [IO.File]::WriteAllText("$stage\LAUNCH-PDFCRAFT.cmd", $launchCmd)
 
           $modelCount = (Get-ChildItem "$stage\models" -File).Count
+          if ($modelCount -lt 200) {
+            throw "Expected >=200 model files in $stage\models, found $modelCount"
+          }
           $rustcVer = (& rustc --version)
           $buildInfo = @(
             "PdfCraft Portable Windows x64 Build",
@@ -192,6 +202,7 @@ jobs:
             "Toolchain:    $rustcVer",
             "craft-fonts:  3d9ab3a132ed0eff457e424226a435a901da30d3",
             "Models:       $modelCount SHA-256 verified files",
+            "Defender:     $env:DEFENDER_STATUS",
             "Workflow Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           ) -join "`n"
           [IO.File]::WriteAllText("$stage\BUILD-INFO.txt", $buildInfo + "`n")
@@ -203,8 +214,9 @@ jobs:
           if (Get-Command 7z -ErrorAction SilentlyContinue) {
             Push-Location $stage
             & 7z a -tzip -mx=5 $zipPath *
+            $zipCode = $LASTEXITCODE
             Pop-Location
-            if ($LASTEXITCODE -ne 0) { throw "7z failed" }
+            if ($zipCode -ne 0) { throw "7z failed with exit code $zipCode" }
           } else {
             Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
           }
