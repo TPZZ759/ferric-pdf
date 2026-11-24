@@ -16,7 +16,15 @@
 //! `--control <file>` enables the UI control channel (off by default): the app listens on a random
 //! loopback port and writes `{"port", "token", "pid"}` to `<file>` (owner-only permissions). The
 //! app doesn't start if it can't.
-//! Agents then drive it with `pdfcraft-cli ui --control <file> <method> …`.
+//! `--ai-bridge` enables the same loopback control channel at the canonical default path
+//! (`%LOCALAPPDATA%\PdfCraft\control.json` on Windows, `$XDG_RUNTIME_DIR/pdfcraft-control.json` on
+//! Unix) and removes the control file cleanly on exit.
+//! Agents then drive it with `pdfcraft-cli ui --control <file> <method> …` or `pdfcraft-cli mcp`.
+//!
+//! Explorer shell launch flags:
+//! `--ocr <file>` opens `<file>` and shows the Recognize Text (OCR) dialog.
+//! `--compress-email <file>` opens `<file>` and shows the PDF Optimizer dialog.
+//! `--combine <file1> [file2…]` opens the Combine Files tab pre-loaded with those files.
 
 // Release builds on Windows are GUI-subsystem programs, so launching the app doesn't open a console
 // window next to it (#57). `--version` and diagnostics then go nowhere when started from a terminal
@@ -24,7 +32,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use pdfcraft_ui_egui::PdfCraftApp;
@@ -38,7 +46,7 @@ mod motion;
 mod reopen;
 mod single_instance;
 mod text_scale;
-mod updates;
+mod updater;
 #[cfg(test)]
 #[path = "windows_manifest.rs"]
 mod windows_manifest;
@@ -126,6 +134,141 @@ fn path_from_arg(arg: String) -> String {
     String::from_utf8(out).unwrap_or(arg)
 }
 
+/// Dedicated Explorer shell launch workflows triggered by CLI flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchAction {
+    /// `--ocr <file>`: open the file and launch the Recognize Text (OCR) dialog.
+    Ocr,
+    /// `--compress-email <file>`: open the file and launch the PDF Optimizer dialog.
+    CompressEmail,
+    /// `--combine <file1> [file2…]`: open the Combine Files tab pre-loaded with those files.
+    Combine,
+}
+
+/// Parsed command-line arguments for a PdfCraft launch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ParsedArgs {
+    show_version: bool,
+    files: Vec<String>,
+    combine_files: Vec<String>,
+    options: Vec<(String, String)>,
+    control_file: Option<String>,
+    ai_bridge: bool,
+    create_images: bool,
+    new_window: bool,
+    launch_action: Option<LaunchAction>,
+}
+
+impl ParsedArgs {
+    /// Whether this launch only opens plain files and may hand them off to an already-running
+    /// single-instance window on Windows.
+    fn may_hand_off(&self) -> bool {
+        !self.new_window
+            && !self.files.is_empty()
+            && self.options.is_empty()
+            && self.control_file.is_none()
+            && !self.ai_bridge
+            && !self.create_images
+            && self.launch_action.is_none()
+            && self.combine_files.is_empty()
+    }
+}
+
+fn parse_launch_args<I>(args: I) -> ParsedArgs
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut parsed = ParsedArgs::default();
+    let mut iter = args.into_iter().peekable();
+    while let Some(a) = iter.next() {
+        match a.as_str() {
+            "--version" => {
+                parsed.show_version = true;
+                return parsed;
+            }
+            "--control" => parsed.control_file = iter.next(),
+            "--ai-bridge" => parsed.ai_bridge = true,
+            "--create-images" => parsed.create_images = true,
+            "--new-window" => parsed.new_window = true,
+            "--ocr" => {
+                parsed.launch_action = Some(LaunchAction::Ocr);
+                if let Some(next) = iter.peek()
+                    && !next.starts_with("--")
+                    && let Some(path) = iter.next()
+                {
+                    parsed.files.push(path_from_arg(path));
+                }
+            }
+            "--compress-email" => {
+                parsed.launch_action = Some(LaunchAction::CompressEmail);
+                if let Some(next) = iter.peek()
+                    && !next.starts_with("--")
+                    && let Some(path) = iter.next()
+                {
+                    parsed.files.push(path_from_arg(path));
+                }
+            }
+            "--combine" => {
+                parsed.launch_action = Some(LaunchAction::Combine);
+                if !parsed.files.is_empty() {
+                    parsed.combine_files.append(&mut parsed.files);
+                }
+                while let Some(next) = iter.peek() {
+                    if next.starts_with("--") {
+                        break;
+                    }
+                    if let Some(path) = iter.next() {
+                        parsed.combine_files.push(path_from_arg(path));
+                    }
+                }
+            }
+            flag if flag.starts_with("--") => {
+                let value = iter.next().unwrap_or_default();
+                parsed.options.push((flag.trim_start_matches("--").to_string(), value));
+            }
+            _ => {
+                let decoded = path_from_arg(a);
+                if parsed.launch_action == Some(LaunchAction::Combine) {
+                    parsed.combine_files.push(decoded);
+                } else {
+                    parsed.files.push(decoded);
+                }
+            }
+        }
+    }
+    parsed
+}
+
+/// Removes the published UI control file on clean process exit (only when it still belongs to
+/// this process's PID, so another instance's live control file is never deleted).
+struct ControlFileGuard {
+    path: std::path::PathBuf,
+    pid: u32,
+}
+
+impl Drop for ControlFileGuard {
+    fn drop(&mut self) {
+        cleanup_control_file(&self.path, self.pid);
+    }
+}
+
+fn cleanup_control_file(path: &std::path::Path, owner_pid: u32) {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return;
+    };
+    if json.get("pid").and_then(serde_json::Value::as_u64) != Some(u64::from(owner_pid)) {
+        return;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => log::info!("removed UI control file {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("couldn't remove UI control file {}: {e}", path.display()),
+    }
+}
+
 fn main() -> eframe::Result {
     // First, so the panic hook and every start-up warning are recorded (`logging`).
     let logger = logging::install();
@@ -146,27 +289,10 @@ fn main() -> eframe::Result {
             let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("pdfcraft: {report}\n"));
         }
     }));
-    let mut files = Vec::new();
-    let mut options: Vec<(String, String)> = Vec::new();
-    let mut control_file: Option<String> = None;
-    let mut create_images = false;
-    let mut new_window = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--version" => {
-                println!("pdfcraft {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            "--control" => control_file = args.next(),
-            "--create-images" => create_images = true,
-            "--new-window" => new_window = true,
-            flag if flag.starts_with("--") => {
-                let value = args.next().unwrap_or_default();
-                options.push((flag.trim_start_matches("--").to_string(), value));
-            }
-            _ => files.push(path_from_arg(a)),
-        }
+    let parsed = parse_launch_args(std::env::args().skip(1));
+    if parsed.show_version {
+        println!("pdfcraft {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
     let integrated = cfg!(target_os = "macos");
     migrate_legacy_folders();
@@ -181,22 +307,43 @@ fn main() -> eframe::Result {
         }
     }
     // Windows: a launch that only names files (an Outlook attachment, an Explorer double-click)
-    // hands them to the PdfCraft already running and exits (#282, #317). Any option means the
-    // caller wants this launch's own window.
-    let may_hand_off = !new_window && !files.is_empty() && options.is_empty() && control_file.is_none() && !create_images;
-    let instance = match single_instance::claim(&single_instance::absolute(&files), may_hand_off) {
+    // hands them to the PdfCraft already running and exits (#282, #317). Any option or Explorer
+    // action flag means the caller wants this launch's own window.
+    let may_hand_off = parsed.may_hand_off();
+    let instance = match single_instance::claim(&single_instance::absolute(&parsed.files), may_hand_off) {
         single_instance::Claim::HandedOff => return Ok(()),
         single_instance::Claim::Primary(server) => Some(server),
         single_instance::Claim::Alone => None,
     };
+    let (control_file, control_required, control_create_parent) = if let Some(file) = parsed.control_file {
+        (Some(file), true, false)
+    } else if parsed.ai_bridge {
+        (Some(pdfcraft_ui_egui::ai_bridge_ui::default_control_file_path().to_string_lossy().into_owned()), true, true)
+    } else if pdfcraft_ui_egui::ai_bridge_ui::is_enabled_preference() {
+        (Some(pdfcraft_ui_egui::ai_bridge_ui::default_control_file_path().to_string_lossy().into_owned()), false, true)
+    } else {
+        (None, false, false)
+    };
     let choice = renderer_choice(std::env::var("PDFCRAFT_RENDERER").ok().as_deref());
-    let launch = Launch { files, options, control_file, create_images, integrated };
+    let launch = Launch {
+        files: parsed.files,
+        combine_files: parsed.combine_files,
+        options: parsed.options,
+        control_file,
+        control_required,
+        control_create_parent,
+        create_images: parsed.create_images,
+        launch_action: parsed.launch_action,
+        integrated,
+    };
     // Finder, Open With and the Dock deliver files as Apple events, not arguments; catch the one
     // that launched us as well as later ones. Lives until the event loop returns.
     #[cfg(target_os = "macos")]
     let apple_events = apple_events::AppleEvents::install();
     // Set once the app is created, which is after the renderer has started.
     let started = Rc::new(Cell::new(false));
+    // Cleans up the published control file when `eframe::run_native` returns cleanly.
+    let control_guard: Rc<RefCell<Option<ControlFileGuard>>> = Rc::new(RefCell::new(None));
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
         "PdfCraft",
@@ -204,6 +351,7 @@ fn main() -> eframe::Result {
         app_creator(
             launch.clone(),
             Rc::clone(&started),
+            Rc::clone(&control_guard),
             instance.as_ref(),
             #[cfg(target_os = "macos")]
             &apple_events,
@@ -222,6 +370,7 @@ fn main() -> eframe::Result {
                 app_creator(
                     launch,
                     started,
+                    control_guard,
                     instance.as_ref(),
                     #[cfg(target_os = "macos")]
                     &apple_events,
@@ -295,10 +444,54 @@ fn native_options(integrated: bool, renderer: eframe::Renderer) -> eframe::Nativ
 #[derive(Clone)]
 struct Launch {
     files: Vec<String>,
+    combine_files: Vec<String>,
     options: Vec<(String, String)>,
     control_file: Option<String>,
+    control_required: bool,
+    control_create_parent: bool,
     create_images: bool,
+    launch_action: Option<LaunchAction>,
     integrated: bool,
+}
+
+/// Apply launch files and Explorer shell flags (`--create-images`, `--combine`, `--ocr`,
+/// `--compress-email`) to a freshly initialized `PdfCraftApp`.
+fn apply_launch_files(app: &mut PdfCraftApp, files: &[String], combine_files: &[String], create_images: bool, launch_action: Option<LaunchAction>) {
+    if create_images {
+        if let Err(e) = app.begin_image_import_paths(files) {
+            app.notify(e);
+        }
+        return;
+    }
+    if launch_action == Some(LaunchAction::Combine) {
+        let mut staged = Vec::new();
+        for path in combine_files {
+            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+            match std::fs::read(path) {
+                Ok(bytes) => staged.push((name, bytes)),
+                Err(e) => app.notify(format!("Couldn't read {name}: {e}")),
+            }
+        }
+        if staged.is_empty() {
+            app.open_combine_tab();
+        } else {
+            app.use_files(pdfcraft_ui_egui::FilePurpose::Combine, staged);
+        }
+        return;
+    }
+    // With the preference on, last session's files come back first; files named on
+    // the command line open after them, in front (#442).
+    app.reopen_last_files(files);
+    for f in files {
+        app.open_path(f);
+    }
+    if app.active.is_some() {
+        match launch_action {
+            Some(LaunchAction::Ocr) => app.dialog = Some(pdfcraft_ui_egui::Dialog::RecognizeText),
+            Some(LaunchAction::CompressEmail) => app.dialog = Some(pdfcraft_ui_egui::Dialog::Optimize),
+            Some(LaunchAction::Combine) | None => {}
+        }
+    }
 }
 
 /// Install both Windows window icons before the first frame: full-resolution 256px PNG for
@@ -323,10 +516,12 @@ fn set_taskbar_icon(window: &winit::window::Window) {
 fn app_creator<'a>(
     launch: Launch,
     started: Rc<Cell<bool>>,
+    control_guard: Rc<RefCell<Option<ControlFileGuard>>>,
     instance: Option<&'a single_instance::Server>,
     #[cfg(target_os = "macos")] apple_events: &'a apple_events::AppleEvents,
 ) -> eframe::AppCreator<'a> {
-    let Launch { files, options, control_file, create_images, integrated } = launch;
+    let Launch { files, combine_files, options, control_file, control_required, control_create_parent, create_images, launch_action, integrated } =
+        launch;
     Box::new(move |cc| {
         started.set(true);
         let mut app = PdfCraftApp::new();
@@ -350,7 +545,11 @@ fn app_creator<'a>(
             }
             app.motion.source = Some(motion::source());
         }
-        app.update_source = Some(std::sync::Arc::new(updates::latest_release));
+        if let Some(tag) = updater::current_build_tag() {
+            app.set_current_build_tag(tag);
+        }
+        app.update_source = Some(std::sync::Arc::new(updater::latest_release));
+        app.set_update_installer(std::sync::Arc::new(updater::install_release));
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());
         app.os_key_store_ids = cfg!(any(target_os = "macos", target_os = "windows"));
         #[cfg(target_os = "macos")]
@@ -361,8 +560,24 @@ fn app_creator<'a>(
             app.os_events = Some(server.connect(&cc.egui_ctx));
         }
         if let Some(file) = &control_file {
+            if control_create_parent
+                && let Some(parent) = std::path::Path::new(file).parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let client = app.attach_control(&cc.egui_ctx);
-            open_control_channel(file, pdfcraft_ui_egui::control::serve(client))?;
+            match open_control_channel(file, pdfcraft_ui_egui::control::serve(client)) {
+                Ok(()) => {
+                    *control_guard.borrow_mut() = Some(ControlFileGuard { path: std::path::PathBuf::from(file), pid: std::process::id() });
+                }
+                Err(e) if control_required => return Err(e.into()),
+                Err(e) => {
+                    log::warn!("local AI bridge could not start: {e}");
+                    app.notify(format!("Local AI bridge could not start: {e}"));
+                }
+            }
         }
         // Autosave unsaved changes; offer to recover documents a crashed session left behind.
         if let Some(dir) = pdfcraft_ui_egui::RecoveryStore::default_dir() {
@@ -388,18 +603,7 @@ fn app_creator<'a>(
                 &[("folder", &w.folder.display().to_string()), ("error", &w.error)],
             );
         }
-        if create_images {
-            if let Err(e) = app.begin_image_import_paths(&files) {
-                app.notify(e);
-            }
-        } else {
-            // With the preference on, last session's files come back first; files named on
-            // the command line open after them, in front (#442).
-            app.reopen_last_files(&files);
-            for f in files {
-                app.open_path(&f);
-            }
-        }
+        apply_launch_files(&mut app, &files, &combine_files, create_images, launch_action);
         for (k, v) in options {
             if let Err(e) = app.set_option(&k, &v) {
                 log::warn!("--{k} {v}: {e}");
@@ -1271,5 +1475,127 @@ mod tests {
         let entry = include_str!("../../../packaging/linux/ai.storyteller.pdfcraft.desktop");
         let class = entry.lines().find_map(|line| line.strip_prefix("StartupWMClass="));
         assert_eq!(class, Some(super::APP_ID));
+    }
+
+    fn minimal_pdf() -> Vec<u8> {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        out
+    }
+
+    fn parse(args: &[&str]) -> super::ParsedArgs {
+        super::parse_launch_args(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn cli_launch_args_parse_ai_bridge_and_explorer_flags() {
+        // Plain file double-click may hand off to a running instance.
+        let plain = parse(&["invoice.pdf"]);
+        assert_eq!(plain.files, vec!["invoice.pdf"]);
+        assert!(plain.may_hand_off());
+
+        // --ai-bridge is a boolean flag and does not swallow the following file.
+        let bridge = parse(&["--ai-bridge", "doc.pdf"]);
+        assert!(bridge.ai_bridge);
+        assert_eq!(bridge.files, vec!["doc.pdf"]);
+        assert!(!bridge.may_hand_off());
+
+        // --ocr opens the target file with LaunchAction::Ocr and never swallows another --flag.
+        let ocr = parse(&["--ocr", "scan.pdf", "--theme", "dark"]);
+        assert_eq!(ocr.launch_action, Some(super::LaunchAction::Ocr));
+        assert_eq!(ocr.files, vec!["scan.pdf"]);
+        assert_eq!(ocr.options, vec![("theme".into(), "dark".into())]);
+        assert!(!ocr.may_hand_off());
+
+        let ocr_no_file = parse(&["--ocr", "--theme", "dark"]);
+        assert_eq!(ocr_no_file.launch_action, Some(super::LaunchAction::Ocr));
+        assert!(ocr_no_file.files.is_empty());
+        assert_eq!(ocr_no_file.options, vec![("theme".into(), "dark".into())]);
+
+        // --compress-email opens the target file with LaunchAction::CompressEmail.
+        let compress = parse(&["--compress-email", "large.pdf"]);
+        assert_eq!(compress.launch_action, Some(super::LaunchAction::CompressEmail));
+        assert_eq!(compress.files, vec!["large.pdf"]);
+        assert!(!compress.may_hand_off());
+
+        // --combine collects one or more files (including any file before --combine) until the next flag.
+        let combine = parse(&["cover.pdf", "--combine", "a.pdf", "b.pdf", "--theme", "light"]);
+        assert_eq!(combine.launch_action, Some(super::LaunchAction::Combine));
+        assert!(combine.files.is_empty());
+        assert_eq!(combine.combine_files, vec!["cover.pdf", "a.pdf", "b.pdf"]);
+        assert_eq!(combine.options, vec![("theme".into(), "light".into())]);
+        assert!(!combine.may_hand_off());
+    }
+
+    #[test]
+    fn explorer_launch_flags_open_expected_dialogs_and_combine_tab() {
+        let dir = scratch();
+        let pdf1 = dir.join("one.pdf");
+        let pdf2 = dir.join("two.pdf");
+        std::fs::write(&pdf1, minimal_pdf()).unwrap();
+        std::fs::write(&pdf2, minimal_pdf()).unwrap();
+        let p1 = pdf1.to_string_lossy().into_owned();
+        let p2 = pdf2.to_string_lossy().into_owned();
+
+        // --ocr opens the PDF and activates Dialog::RecognizeText.
+        let mut ocr_app = super::PdfCraftApp::new();
+        super::apply_launch_files(&mut ocr_app, std::slice::from_ref(&p1), &[], false, Some(super::LaunchAction::Ocr));
+        assert_eq!(ocr_app.views.len(), 1);
+        assert_eq!(ocr_app.dialog, Some(pdfcraft_ui_egui::Dialog::RecognizeText));
+
+        // --compress-email opens the PDF and activates Dialog::Optimize.
+        let mut opt_app = super::PdfCraftApp::new();
+        super::apply_launch_files(&mut opt_app, std::slice::from_ref(&p1), &[], false, Some(super::LaunchAction::CompressEmail));
+        assert_eq!(opt_app.views.len(), 1);
+        assert_eq!(opt_app.dialog, Some(pdfcraft_ui_egui::Dialog::Optimize));
+
+        // --combine stages all files and focuses the Combine Files tab.
+        let mut combine_app = super::PdfCraftApp::new();
+        super::apply_launch_files(&mut combine_app, &[], &[p1, p2], false, Some(super::LaunchAction::Combine));
+        assert!(combine_app.combine_showing(), "Combine tab should be active");
+        assert_eq!(combine_app.combine_draft.len(), 2);
+        assert_eq!(combine_app.combine_draft[0].name, "one.pdf");
+        assert_eq!(combine_app.combine_draft[1].name, "two.pdf");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_file_guard_removes_owned_file_on_exit_only() {
+        let dir = scratch();
+        let ctl = dir.join("control.json");
+        let my_pid = std::process::id();
+
+        // Owned by current PID -> removed when guard drops.
+        super::write_control_file(&ctl.to_string_lossy(), 4321, "tok").unwrap();
+        assert!(ctl.exists());
+        {
+            let _guard = super::ControlFileGuard { path: ctl.clone(), pid: my_pid };
+        }
+        assert!(!ctl.exists(), "control.json should be removed on clean exit");
+
+        // Overwritten by another PID -> guard must NOT delete another instance's live control file.
+        let other_pid = my_pid.wrapping_add(999);
+        std::fs::write(&ctl, serde_json::json!({ "port": 5555, "token": "other", "pid": other_pid }).to_string()).unwrap();
+        {
+            let _guard = super::ControlFileGuard { path: ctl.clone(), pid: my_pid };
+        }
+        assert!(ctl.exists(), "control.json belonging to another PID must be left alone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
