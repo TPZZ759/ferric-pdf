@@ -60,6 +60,9 @@ pub struct Workspace {
     pub layout: Layout<Panel>,
     /// Closed panels retain their most recent group, side, size or floating rectangle.
     pub hidden: Vec<(Panel, Location<Panel>)>,
+    /// Persisted document-canvas split preferences (orientation, divider ratio, sync scroll).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<crate::split_view::SplitLayoutPrefs>,
 }
 
 impl Default for Workspace {
@@ -75,11 +78,21 @@ impl Default for Workspace {
                 floating: Vec::new(),
             },
             hidden: Vec::new(),
+            split: None,
         }
     }
 }
 
 impl Workspace {
+    /// Saved split-view preferences (or defaults when never configured).
+    pub fn split_prefs(&self) -> crate::split_view::SplitLayoutPrefs {
+        self.split.map(crate::split_view::SplitLayoutPrefs::sanitized).unwrap_or_default()
+    }
+
+    /// Persist sanitized split-view preferences alongside the docking workspace.
+    pub fn set_split_prefs(&mut self, prefs: crate::split_view::SplitLayoutPrefs) {
+        self.split = Some(prefs.sanitized());
+    }
     /// Side of the Tools panel, including its saved position while closed.
     pub fn tools_on_right(&self) -> bool {
         let location = self
@@ -141,6 +154,9 @@ impl Workspace {
             {
                 return Err(error.to_string());
             }
+        }
+        if let Some(split_prefs) = &self.split {
+            split_prefs.validate()?;
         }
         Ok(())
     }
@@ -447,6 +463,61 @@ fn panel_limits(panel: &Panel) -> PanelLimits {
     PanelLimits { min, max: egui::vec2(max_width, 1_000_000.0) }
 }
 
+/// Partition the `Panel::Canvas` viewport into either a single primary canvas or a split dual-pane
+/// workspace with a draggable divider and secondary header strip.
+///
+/// Designed for Wave-2 wiring inside `Panel::Canvas`: when `split.secondary` is `None`,
+/// `render_primary` receives the full canvas unchanged; when split is active, both panes get
+/// isolated egui ID scopes and clip rects, and any header action is returned for the caller.
+pub fn show_canvas_panes(
+    ui: &mut egui::Ui,
+    t: &crate::theme::Tokens,
+    split: &mut crate::split_view::SplitState,
+    primary_doc: pdfcraft_engine::DocId,
+    open_tabs: &[crate::split_view::SplitTabOption],
+    render_primary: impl FnOnce(&mut egui::Ui),
+    render_secondary: impl FnOnce(&mut egui::Ui, &mut crate::split_view::SplitPane),
+) -> Option<crate::split_view::SplitHeaderAction> {
+    if !split.is_active() {
+        render_primary(ui);
+        return None;
+    }
+
+    let total = ui.available_rect_before_wrap();
+    ui.allocate_rect(total, egui::Sense::hover());
+    let (primary_rect, _, secondary_rect) = split.compute_pane_rects(total);
+
+    ui.scope_builder(egui::UiBuilder::new().id_salt("canvas-split-primary").max_rect(primary_rect), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(primary_rect));
+        render_primary(ui);
+    });
+
+    let _ = crate::split_view::draggable_divider(ui, t, ui.id().with("canvas-split-divider"), total, split.orientation, &mut split.ratio);
+
+    let mut header_action = None;
+    let header_h = crate::split_view::HEADER_HEIGHT.min(secondary_rect.height());
+    let header_rect = egui::Rect::from_min_size(secondary_rect.min, egui::vec2(secondary_rect.width().max(0.0), header_h));
+    let body_rect = egui::Rect::from_min_max(egui::pos2(secondary_rect.left(), header_rect.bottom()), secondary_rect.max);
+
+    ui.scope_builder(egui::UiBuilder::new().id_salt("canvas-split-header").max_rect(header_rect), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(header_rect));
+        header_action = crate::split_view::render_split_header(ui, t, split, primary_doc, open_tabs);
+    });
+
+    if let Some(sec) = split.secondary.as_mut()
+        && body_rect.width() > 1.0
+        && body_rect.height() > 1.0
+    {
+        let salt = sec.scroll_salt;
+        ui.scope_builder(egui::UiBuilder::new().id_salt(("canvas-split-secondary", salt)).max_rect(body_rect), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
+            render_secondary(ui, sec);
+        });
+    }
+
+    header_action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +556,7 @@ mod tests {
                 floating: Vec::new(),
             },
             hidden: Vec::new(),
+            split: None,
         };
         workspace.validate().unwrap();
         assert!(workspace.exposed(Panel::Tools));
@@ -524,6 +596,7 @@ mod tests {
                 floating: Vec::new(),
             },
             hidden: Vec::new(),
+            split: None,
         };
         workspace.validate().unwrap();
         let mut rendered = workspace.layout.clone();
@@ -535,5 +608,80 @@ mod tests {
         let mut resized = workspace.layout.clone();
         resized.apply(Action::Close { panel: Panel::Inspector }).unwrap();
         assert!(matches!(resized.root, Some(Node::Split { size: SplitSize::FixedFirst(290.0), .. })));
+    }
+
+    #[test]
+    fn split_prefs_persist_and_validate_without_breaking_legacy_json() {
+        let mut workspace = Workspace::default();
+        // Legacy settings without a `split` field still deserialize cleanly.
+        let legacy_json = serde_json::to_string(&workspace).unwrap();
+        assert!(!legacy_json.contains("\"split\""));
+        let restored: Workspace = serde_json::from_str(&legacy_json).unwrap();
+        assert!(restored.split.is_none());
+        assert_eq!(restored.split_prefs(), crate::split_view::SplitLayoutPrefs::default());
+
+        workspace.set_split_prefs(crate::split_view::SplitLayoutPrefs {
+            orientation: crate::split_view::SplitOrientation::Vertical,
+            ratio: 0.62,
+            sync_scroll: true,
+        });
+        workspace.validate().unwrap();
+        let roundtrip: Workspace = serde_json::from_str(&serde_json::to_string(&workspace).unwrap()).unwrap();
+        assert_eq!(roundtrip.split_prefs().orientation, crate::split_view::SplitOrientation::Vertical);
+        assert!((roundtrip.split_prefs().ratio - 0.62).abs() < 1e-4);
+        assert!(roundtrip.split_prefs().sync_scroll);
+
+        // Out-of-range split ratio in untrusted JSON is rejected by validate().
+        let mut bad = roundtrip;
+        bad.split = Some(crate::split_view::SplitLayoutPrefs {
+            orientation: crate::split_view::SplitOrientation::Horizontal,
+            ratio: 0.05,
+            sync_scroll: false,
+        });
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn show_canvas_panes_invokes_primary_alone_when_unsplit_and_both_when_split() {
+        let mut session = pdfcraft_engine::Session::new();
+        let bytes = session.create_blank(612.0, 792.0, 6).unwrap();
+        let doc_id = session.open("demo.pdf", None, bytes, None).unwrap();
+        let info = session.get(doc_id).unwrap().info.clone();
+        let tabs = vec![crate::split_view::SplitTabOption { id: doc_id, label: "demo.pdf".into(), page_count: 6 }];
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx, crate::theme::ThemeKind::Light);
+        egui_extras::install_image_loaders(&ctx);
+        let t = crate::theme::Tokens::for_kind(crate::theme::ThemeKind::Light);
+
+        let mut split = crate::split_view::SplitState::default();
+        let mut primary_ran = 0;
+        let mut secondary_ran = 0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_canvas_panes(ui, &t, &mut split, doc_id, &tabs, |_| primary_ran += 1, |_, _| secondary_ran += 1);
+        });
+        out.textures_delta.clear();
+        assert_eq!(primary_ran, 1);
+        assert_eq!(secondary_ran, 0);
+
+        split.open_same_doc(doc_id, &info, crate::canvas::ViewDefaults::default(), 3, crate::split_view::SplitOrientation::Horizontal);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_canvas_panes(
+                ui,
+                &t,
+                &mut split,
+                doc_id,
+                &tabs,
+                |_| primary_ran += 1,
+                |_, pane| {
+                    assert_eq!(pane.view.current, 3);
+                    secondary_ran += 1;
+                },
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(primary_ran, 2);
+        assert_eq!(secondary_ran, 1);
     }
 }

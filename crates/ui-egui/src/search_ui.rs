@@ -97,3 +97,90 @@ pub(crate) fn panel(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, pages: us
         view.go_to_match(i);
     }
 }
+
+/// Advanced Search panel with the 3-scope segmented selector (`This file` | `Open tabs` | `Folder`).
+///
+/// Keeps [`panel`] behavior 100% intact for [`crate::multi_search::SearchScope::CurrentDoc`] and
+/// delegates cross-tab and recursive folder search to [`crate::multi_search`].
+pub fn panel_with_scope(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    view: &mut DocView,
+    pages: usize,
+    state: &mut crate::multi_search::MultiSearchState,
+    open_tabs: &[crate::multi_search::OpenTabSource],
+) -> Option<crate::multi_search::SearchAction> {
+    use crate::multi_search::SearchScope;
+
+    let prev_scope = state.scope;
+    let changed = crate::multi_search::scope_bar(ui, t, &mut state.scope);
+    if changed {
+        if prev_scope == SearchScope::CurrentDoc {
+            if let Some(find) = view.find.as_ref()
+                && state.query.trim().is_empty()
+                && !find.query.trim().is_empty()
+            {
+                state.query = find.query.clone();
+            }
+            state.focus_input = true;
+        } else if state.scope == SearchScope::CurrentDoc {
+            let find = view.find.get_or_insert_with(Default::default);
+            if find.query.trim().is_empty() && !state.query.trim().is_empty() {
+                find.query = state.query.clone();
+                find.case_query.clear();
+            }
+            find.focus = true;
+        } else {
+            state.focus_input = true;
+        }
+    }
+    ui.add_space(8.0);
+    match state.scope {
+        SearchScope::CurrentDoc => {
+            if view.find.is_none() {
+                view.open_find();
+            }
+            panel(ui, t, view, pages);
+            None
+        }
+        SearchScope::AllOpenTabs => crate::multi_search::all_tabs_panel(ui, t, state, open_tabs),
+        SearchScope::Folder => crate::multi_search::folder_panel(ui, t, state),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::ViewDefaults;
+    use crate::multi_search::{MultiSearchState, SearchScope, snapshot_open_tabs};
+    use pdfcraft_engine::Session;
+
+    #[test]
+    fn panel_and_panel_with_scope_render_cleanly_across_all_three_scopes() {
+        let mut session = Session::new();
+        let bytes = session.create_from_text("Memo", "Quarterly Meridian milestone achieved.").unwrap();
+        let id = session.open("memo.pdf", None, bytes, None).unwrap();
+        let info = session.get(id).unwrap().info.clone();
+        let mut view = DocView::new(id, &info, ViewDefaults::default());
+        view.open_find();
+        let open_tabs = snapshot_open_tabs(&session, &[DocView::new(id, &info, ViewDefaults::default())]);
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx, crate::theme::ThemeKind::Light);
+        egui_extras::install_image_loaders(&ctx);
+        let t = Tokens::for_kind(crate::theme::ThemeKind::Light);
+
+        let mut state = MultiSearchState::default();
+        for scope in SearchScope::ALL {
+            state.scope = scope;
+            state.query = "Meridian".into();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = panel_with_scope(ui, &t, &mut view, info.pages.len(), &mut state, &open_tabs);
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.tab_groups.len(), 1);
+        assert_eq!(state.tab_groups[0].hits.len(), 1);
+    }
+}

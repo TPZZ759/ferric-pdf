@@ -123,10 +123,13 @@ pub(crate) fn date_text_for_pdf(session: &Session) -> Result<String, String> {
 /// The longest author name kept (Preferences ▸ Identity, restored settings).
 pub(crate) const MAX_AUTHOR_CHARS: usize = 200;
 
+pub mod multi_search;
+pub mod page_dnd;
 pub mod portable;
 mod protect;
 mod recovery;
 pub mod scroll_speed;
+pub mod split_view;
 #[cfg(not(target_arch = "wasm32"))]
 mod system_fonts;
 mod tab_context;
