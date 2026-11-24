@@ -1,42 +1,145 @@
 //! Scan & OCR ▸ Correct recognized text: the words text recognition was unsure of (Acrobat's
-//! suspects), listed worst first across the whole document, one at a time beside the scan.
+//! suspects), listed worst first across the whole document, with an ABBYY-style 2.5× zoomed scan
+//! crop directly above the editable text field.
 //!
 //! The panel is a floating window over the page. It lists the suspects under a confidence you
-//! choose; selecting one scrolls and zooms the page to it and shows the scan next to the
-//! recognised text to fix. *Accept* keeps the word as it is (it is right, recognition just wasn't
+//! choose; selecting one scrolls and zooms the page to it and shows a crisp 2.5× raster crop of
+//! the original scan right above the editable text box, along with a suspect progress bar
+//! (`Suspect 3 of 12`). *Accept* keeps the word as it is (it is right, recognition just wasn't
 //! sure), *Correct* writes the typed text into the invisible text layer in the word's place (the
 //! picture already shows the right word), optionally painting it into the scan as well. Both are
-//! one undo step, and both move on to the next suspect. Enter accepts or corrects, Tab goes on.
+//! one undo step, and both move on to the next suspect. `Enter` accepts or corrects & moves on,
+//! `Tab` moves to the next suspect, and `Shift+Tab` moves to the previous suspect.
 //!
 //! "Show suspects" (Edit panel) underlines the same words on the page.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Rect, Sense, Stroke, vec2};
+use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Rect, Sense, Stroke, pos2, vec2};
 use pdfcraft_engine::{DocId, Document, Edit, RecognizedWord};
 
-use crate::canvas::PageXform;
+use crate::canvas::{PT, PageXform};
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, icons, widgets};
 
 /// Recognition's own threshold for a doubtful word (Scan & OCR counts these in its summary).
 pub const DEFAULT_THRESHOLD: f32 = pdfcraft_engine::ocr::LOW_CONFIDENCE;
 
+/// Target optical magnification of the ABBYY-style zoomed raster crop around the suspect word.
+pub const SUSPECT_ZOOM: f32 = 2.5;
+
 /// Pages read for suspects per frame while the list fills.
 const PAGES_PER_FRAME: usize = 3;
 /// The list shows at most this many rows at a time.
 const LIST_ROWS: usize = 5;
 const ROW_HEIGHT: f32 = 26.0;
-const WIDTH: f32 = 340.0;
-/// The picture of the word: its size on screen.
-const CROP_SIZE: egui::Vec2 = vec2(WIDTH, 84.0);
+const WIDTH: f32 = 348.0;
+/// The zoomed scan strip directly above the editable text box.
+const CROP_SIZE: egui::Vec2 = vec2(WIDTH, 104.0);
 
 /// A page and a box on it (user space).
 pub type Spot = (usize, [f64; 4]);
 
 /// The mark under a suspected word.
 const MARK: Color32 = Color32::from_rgb(0xE8, 0x7A, 0x00);
+
+/// Computed view-space crop rectangle and raster render scale for the zoomed suspect strip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CropGeometry {
+    /// Clamped view-space area `[x0, y0, x1, y1]` (points, y down) rendered from the page.
+    pub view_area: [f32; 4],
+    /// Pixel render scale passed to `pdfcraft_render::PageRenderer`.
+    pub render_scale: f32,
+    /// Actual screen magnification achieved (normally [`SUSPECT_ZOOM`] = `2.5×`, gracefully
+    /// reduced only when a very large word/heading needs wider context to fit inside the strip).
+    pub effective_zoom: f32,
+}
+
+/// Compute a crisp `zoom`× view-space raster crop centred on `word_box` and clamped to `page_size`.
+pub fn compute_zoomed_crop(word_box: [f32; 4], page_size: [f32; 2], strip_size: egui::Vec2, zoom: f32, pixels_per_point: f32) -> CropGeometry {
+    let pw = page_size[0].max(1.0);
+    let ph = page_size[1].max(1.0);
+    let sw = strip_size.x.max(1.0);
+    let sh = strip_size.y.max(1.0);
+    let aspect = sw / sh;
+    let target_zoom = if zoom.is_finite() && zoom > 0.1 { zoom } else { SUSPECT_ZOOM };
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 { pixels_per_point.max(1.0) } else { 1.0 };
+
+    let x0 = word_box[0].min(word_box[2]);
+    let y0 = word_box[1].min(word_box[3]);
+    let x1 = word_box[0].max(word_box[2]);
+    let y1 = word_box[1].max(word_box[3]);
+    let ww = (x1 - x0).max(1.0);
+    let wh = (y1 - y0).max(1.0);
+
+    // At 1.0× screen zoom, 1 PDF point = PT logical pixels; at `target_zoom`× it is `target_zoom * PT`.
+    let px_per_pt = target_zoom * PT;
+    let base_w = sw / px_per_pt;
+
+    // Ensure the full suspect word plus comfortable context around it stays inside the crop.
+    let need_w = ww * 1.35 + 8.0;
+    let need_h = wh * 1.9 + 6.0;
+    let mut w = base_w.max(need_w).max(need_h * aspect);
+    let mut h = w / aspect;
+    if h < need_h {
+        h = need_h;
+        w = h * aspect;
+    }
+    w = w.min(pw);
+    h = h.min(ph);
+
+    // Centre on the suspect word and shift cleanly inside page boundaries without shrinking.
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let ax0 = (cx - w * 0.5).clamp(0.0, (pw - w).max(0.0));
+    let ay0 = (cy - h * 0.5).clamp(0.0, (ph - h).max(0.0));
+    let ax1 = (ax0 + w).min(pw);
+    let ay1 = (ay0 + h).min(ph);
+
+    let aw = (ax1 - ax0).max(1.0);
+    let ah = (ay1 - ay0).max(1.0);
+    let render_scale = ((sw * ppp) / aw).min((sh * ppp) / ah).clamp(0.25, 24.0);
+    let effective_zoom = (render_scale / (ppp * PT)).max(0.1);
+
+    CropGeometry { view_area: [ax0, ay0, ax1, ay1], render_scale, effective_zoom }
+}
+
+/// Progress snapshot displayed in the suspect strip header (`Suspect 3 of 12`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuspectProgress {
+    /// 1-based index of the active suspect (`0` when the list is empty).
+    pub current: usize,
+    /// Remaining suspects in the active list.
+    pub total: usize,
+    /// Number of suspects accepted or corrected during this review session.
+    pub resolved: usize,
+    /// Normalized fill fraction (`0.0..=1.0`) for the progress bar.
+    pub fraction: f32,
+    /// Primary readout text (e.g. `"Suspect 3 of 12"`).
+    pub label: String,
+}
+
+/// Keyboard navigation intent inside the OCR suspect editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewKeyAction {
+    AcceptOrCorrect,
+    NextSuspect,
+    PrevSuspect,
+}
+
+/// Classify `Enter`, `Tab`, and `Shift+Tab` inside the OCR review text field.
+pub fn classify_review_key(enter: bool, tab: bool, shift: bool) -> Option<ReviewKeyAction> {
+    if enter {
+        Some(ReviewKeyAction::AcceptOrCorrect)
+    } else if tab && shift {
+        Some(ReviewKeyAction::PrevSuspect)
+    } else if tab {
+        Some(ReviewKeyAction::NextSuspect)
+    } else {
+        None
+    }
+}
 
 /// The doubtful words of each page that has been read, valid for one state of the document.
 /// Edit mode's underlines and the review window read the same cache.
@@ -81,13 +184,15 @@ struct Item {
     word: RecognizedWord,
 }
 
-/// The scan of the selected word.
+/// The zoomed scan crop of the selected word.
 struct Crop {
     /// What it shows: page, word, and the document state it was drawn from.
     key: (usize, usize, u64),
     texture: egui::TextureHandle,
     /// The word's box inside the picture, in 0..1 of its width and height.
     word: Rect,
+    /// Effective optical zoom shown on the badge (e.g. `2.5`).
+    effective_zoom: f32,
 }
 
 /// The Correct recognized text window.
@@ -104,6 +209,8 @@ pub struct OcrReview {
     list_key: Option<(u64, usize, u32)>,
     /// Where in the list the selection last was, to land on the next word when it goes.
     cursor: usize,
+    /// Number of suspects accepted or corrected in this review session.
+    resolved_count: usize,
     /// The selected suspect: its page and its place among the page's recognised words.
     pub selected: Option<(usize, usize)>,
     /// The text field, and what it was filled with.
@@ -127,6 +234,7 @@ impl OcrReview {
             list: Vec::new(),
             list_key: None,
             cursor: 0,
+            resolved_count: 0,
             selected: None,
             text: String::new(),
             original: String::new(),
@@ -151,6 +259,15 @@ impl OcrReview {
     /// How many suspects are listed.
     pub fn count(&self) -> usize {
         self.list.len()
+    }
+
+    /// Current suspect index, total remaining, resolved count, and progress bar readout.
+    pub fn progress(&self) -> SuspectProgress {
+        let total = self.list.len();
+        let current = if total == 0 { 0 } else { self.position().map_or(1, |p| p + 1) };
+        let fraction = if total == 0 { 1.0 } else { (current as f32 / total as f32).clamp(0.0, 1.0) };
+        let label = if total == 0 { "All suspects reviewed".to_owned() } else { format!("Suspect {current} of {total}") };
+        SuspectProgress { current, total, resolved: self.resolved_count, fraction, label }
     }
 
     /// The listed suspects' texts, worst first (tests).
@@ -264,22 +381,16 @@ enum Action {
     Close,
 }
 
-/// The scan around a suspect, drawn from the document's pixels at the window's resolution.
+/// The 2.5× zoomed scan around a suspect, rendered directly from the document's pixels.
 fn crop_of(ctx: &egui::Context, doc: &Document, page: usize, word: &RecognizedWord) -> Option<Crop> {
     let info = doc.info.pages.get(page)?;
     let [x0, y0, x1, y1] = word.rect;
     let (u, v) = (info.user_to_view(x0 as f32, y0 as f32), info.user_to_view(x1 as f32, y1 as f32));
     let wb = [u[0].min(v[0]), u[1].min(v[1]), u[0].max(v[0]), u[1].max(v[1])];
-    let (ww, wh) = ((wb[2] - wb[0]).max(1.0), (wb[3] - wb[1]).max(1.0));
-    // Room around the word in the picture's own proportions: its neighbours show.
-    let aspect = CROP_SIZE.x / CROP_SIZE.y;
-    let h = (wh * 2.4).max(ww / aspect * 1.5).max(8.0);
-    let w = h * aspect;
-    let (cx, cy) = ((wb[0] + wb[2]) / 2.0, (wb[1] + wb[3]) / 2.0);
-    let area = [(cx - w / 2.0).max(0.0), (cy - h / 2.0).max(0.0), (cx + w / 2.0).min(info.width), (cy + h / 2.0).min(info.height)];
+    let geom = compute_zoomed_crop(wb, [info.width, info.height], CROP_SIZE, SUSPECT_ZOOM, ctx.pixels_per_point());
+    let area = geom.view_area;
     let (aw, ah) = ((area[2] - area[0]).max(1.0), (area[3] - area[1]).max(1.0));
-    let ppp = ctx.pixels_per_point().max(1.0);
-    let scale = ((CROP_SIZE.x * ppp) / aw).min((CROP_SIZE.y * ppp) / ah).clamp(0.05, 24.0);
+    let scale = geom.render_scale;
     let tile = pdfcraft_render::Tile {
         x: (area[0] * scale).floor().max(0.0) as u32,
         y: (area[1] * scale).floor().max(0.0) as u32,
@@ -304,14 +415,14 @@ fn crop_of(ctx: &egui::Context, doc: &Document, page: usize, word: &RecognizedWo
     }
     let img = egui::ColorImage::from_rgba_premultiplied([out.width as usize, out.height as usize], &out.rgba);
     let texture = ctx.load_texture("ocr-review-crop", img, egui::TextureOptions::LINEAR);
-    // The picture is the tile; where the word sits in it.
+    // The picture is the tile; compute where the exact word sits inside it.
     let (tw, th) = (out.width as f32 / scale, out.height as f32 / scale);
     let (ox, oy) = (tile.x as f32 / scale, tile.y as f32 / scale);
     let word_in = Rect::from_min_max(
-        egui::pos2(((wb[0] - ox) / tw).clamp(0.0, 1.0), ((wb[1] - oy) / th).clamp(0.0, 1.0)),
-        egui::pos2(((wb[2] - ox) / tw).clamp(0.0, 1.0), ((wb[3] - oy) / th).clamp(0.0, 1.0)),
+        pos2(((wb[0] - ox) / tw).clamp(0.0, 1.0), ((wb[1] - oy) / th).clamp(0.0, 1.0)),
+        pos2(((wb[2] - ox) / tw).clamp(0.0, 1.0), ((wb[3] - oy) / th).clamp(0.0, 1.0)),
     );
-    Some(Crop { key: (page, word.index, doc.edit_generation()), texture, word: word_in })
+    Some(Crop { key: (page, word.index, doc.edit_generation()), texture, word: word_in, effective_zoom: geom.effective_zoom })
 }
 
 impl PdfCraftApp {
@@ -354,7 +465,7 @@ pub(crate) fn show(app: &mut PdfCraftApp, ctx: &egui::Context) {
         {
             view.reveal_user_rect(item.page, item.word.rect, &doc.info);
         }
-        // The scan of the selected word.
+        // The 2.5× zoomed scan crop of the selected word.
         let wanted = st.position().and_then(|p| st.list.get(p)).map(|i| (i.page, i.word.index, doc.edit_generation()));
         if wanted != st.crop.as_ref().map(|c| c.key) {
             st.crop = st.position().and_then(|p| st.list.get(p)).and_then(|i| crop_of(ctx, doc, i.page, &i.word));
@@ -412,13 +523,37 @@ fn body(ui: &mut egui::Ui, t: &Tokens, st: &mut OcrReview, doc: &Document, pages
         st.threshold = value / 100.0;
     }
     ui.add_space(4.0);
-    let status = if st.done(pages) {
-        crate::i18n::fmt(tl!("Suspects: {n}"), &[("n", &st.count().to_string())])
+
+    // Suspect progress bar & status header ("Suspect 3 of 12").
+    let prog = st.progress();
+    if st.done(pages) && prog.total > 0 {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&prog.label).font(theme::semibold(12.5)).color(t.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(item) = st.position().and_then(|p| st.list.get(p)) {
+                    let conf = (item.word.confidence * 100.0).round() as i32;
+                    ui.label(egui::RichText::new(format!("{conf}% confidence")).font(theme::regular(11.5)).color(MARK));
+                }
+                if prog.resolved > 0 {
+                    ui.label(egui::RichText::new(format!("{} reviewed ·", prog.resolved)).font(theme::regular(11.5)).color(t.text_muted));
+                }
+            });
+        });
+        let (bar_rect, _) = ui.allocate_exact_size(vec2(WIDTH, 6.0), Sense::hover());
+        ui.painter().rect_filled(bar_rect, CornerRadius::same(3), t.hover);
+        let fill_w = (bar_rect.width() * prog.fraction).max(6.0).min(bar_rect.width());
+        let fill_rect = Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height()));
+        ui.painter().rect_filled(fill_rect, CornerRadius::same(3), t.accent);
     } else {
-        crate::i18n::fmt(tl!("Checking page {done} of {total}…"), &[("done", &(st.scanned + 1).to_string()), ("total", &pages.to_string())])
-    };
-    ui.label(egui::RichText::new(status).font(theme::semibold(12.5)));
-    ui.add_space(4.0);
+        let status = if st.done(pages) {
+            crate::i18n::fmt(tl!("Suspects: {n}"), &[("n", &st.count().to_string())])
+        } else {
+            crate::i18n::fmt(tl!("Checking page {done} of {total}…"), &[("done", &(st.scanned + 1).to_string()), ("total", &pages.to_string())])
+        };
+        ui.label(egui::RichText::new(status).font(theme::semibold(12.5)));
+    }
+
+    ui.add_space(6.0);
     list(ui, t, st, doc, action);
     if st.selected.is_some() {
         ui.add_space(8.0);
@@ -479,34 +614,38 @@ fn list(ui: &mut egui::Ui, t: &Tokens, st: &OcrReview, doc: &Document, action: &
 }
 
 fn detail(ui: &mut egui::Ui, t: &Tokens, st: &mut OcrReview, action: &mut Option<Action>) {
-    // The scan, and where recognition thought the word was.
+    // ABBYY-style crisp 2.5× zoomed raster crop directly above the editable text box.
     let (area, _) = ui.allocate_exact_size(CROP_SIZE, Sense::hover());
-    ui.painter().rect_filled(area, CornerRadius::same(6), t.hover);
+    ui.painter().rect(area, CornerRadius::same(6), Color32::WHITE, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     match &st.crop {
         Some(c) => {
+            let inner = area.shrink(1.0);
             let s = c.texture.size_vec2();
-            let k = (area.width() / s.x).min(area.height() / s.y);
-            let fit = Rect::from_center_size(area.center(), s * k);
-            ui.painter().image(c.texture.id(), fit, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-            let w = Rect::from_min_max(fit.min + c.word.min.to_vec2() * fit.size(), fit.min + c.word.max.to_vec2() * fit.size()).expand(2.0);
-            ui.painter().rect_stroke(w, CornerRadius::same(3), Stroke::new(1.5, MARK), egui::StrokeKind::Outside);
+            let k = (inner.width() / s.x).min(inner.height() / s.y);
+            let fit = Rect::from_center_size(inner.center(), s * k);
+            let clipped = ui.painter().with_clip_rect(inner);
+            clipped.image(c.texture.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            let w = Rect::from_min_max(fit.min + c.word.min.to_vec2() * fit.size(), fit.min + c.word.max.to_vec2() * fit.size()).expand(2.5);
+            clipped.rect_filled(w, CornerRadius::same(3), MARK.gamma_multiply(0.11));
+            clipped.rect_stroke(w, CornerRadius::same(3), Stroke::new(1.75, MARK), egui::StrokeKind::Outside);
+
+            // Subtle corner magnification badge ("2.5×").
+            let badge_text = format!("{:.1}×", c.effective_zoom);
+            let badge_font = theme::semibold(10.5);
+            let bw = widgets::text_width(ui, &badge_text, &badge_font) + 12.0;
+            let badge = Rect::from_min_size(pos2(area.right() - bw - 6.0, area.top() + 6.0), vec2(bw, 18.0));
+            ui.painter().rect_filled(badge, CornerRadius::same(9), Color32::from_black_alpha(168));
+            ui.painter().text(badge.center(), Align2::CENTER_CENTER, badge_text, badge_font, Color32::WHITE);
         }
         None => {
             ui.painter().text(area.center(), Align2::CENTER_CENTER, tl!("No preview"), theme::regular(13.0), t.text_faint);
         }
     }
-    ui.add_space(6.0);
-    if let Some(item) = st.position().and_then(|p| st.list.get(p)) {
-        let pct = ((item.word.confidence * 100.0).round() as i32).to_string();
-        ui.label(
-            egui::RichText::new(crate::i18n::fmt(tl!("Recognized with {pct}% confidence"), &[("pct", &pct)]))
-                .font(theme::regular(12.0))
-                .color(t.text_muted),
-        );
-    }
-    let l = ui.label(tl!("Correct text"));
+
+    // Editable text box positioned directly underneath the 2.5× scan strip for zero-eye-travel verification.
+    ui.add_space(4.0);
     let field = egui::Id::new("ocr-review-field");
-    let resp = ui.add(widgets::line(&mut st.text).id(field).desired_width(f32::INFINITY).lock_focus(true)).labelled_by(l.id);
+    let resp = ui.add(widgets::line(&mut st.text).id(field).desired_width(f32::INFINITY).lock_focus(true));
     if std::mem::take(&mut st.focus) {
         resp.request_focus();
         // Typing replaces the recognised text unless the caret is moved first.
@@ -517,17 +656,26 @@ fn detail(ui: &mut egui::Ui, t: &Tokens, st: &mut OcrReview, action: &mut Option
         }
     }
     let typed = st.text != st.original && !st.text.trim().is_empty();
-    // Enter accepts the word as it is, or corrects it once its text was changed; Tab goes on.
+    // Enter accepts or corrects & moves on; Tab moves to the next suspect; Shift+Tab moves back.
     if resp.has_focus() || resp.lost_focus() {
-        let (enter, tab, back) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Tab), i.modifiers.shift));
-        if enter {
-            *action = Some(if typed { Action::Correct } else { Action::Accept });
-            st.focus = true;
-        } else if tab {
-            *action = Some(Action::Step(!back));
-            st.focus = true;
+        let (enter, tab, shift) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Tab), i.modifiers.shift));
+        match classify_review_key(enter, tab, shift) {
+            Some(ReviewKeyAction::AcceptOrCorrect) => {
+                *action = Some(if typed { Action::Correct } else { Action::Accept });
+                st.focus = true;
+            }
+            Some(ReviewKeyAction::NextSuspect) => {
+                *action = Some(Action::Step(true));
+                st.focus = true;
+            }
+            Some(ReviewKeyAction::PrevSuspect) => {
+                *action = Some(Action::Step(false));
+                st.focus = true;
+            }
+            None => {}
         }
     }
+
     ui.add_space(4.0);
     let tip = tl!("Draw the corrected word into the scan too. Leave this off when the picture already shows the right word.");
     ui.add(widgets::checkbox(&mut st.repaint, tl!("Also repaint the scan"))).on_hover_text(tip);
@@ -552,13 +700,17 @@ fn detail(ui: &mut egui::Ui, t: &Tokens, st: &mut OcrReview, action: &mut Option
         });
     });
     ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new(tl!("Enter accepts or corrects the word. Tab goes to the next suspect.")).font(theme::regular(11.5)).color(t.text_faint),
-    );
+    let enter_hint = if typed { "Enter: Correct & Next" } else { "Enter: Accept & Next" };
+    ui.label(egui::RichText::new(format!("{enter_hint}  ·  Tab: Next  ·  Shift+Tab: Previous")).font(theme::regular(11.0)).color(t.text_faint));
 }
 
 /// Carry out what the window asked for.
 fn run(app: &mut PdfCraftApp, st: &mut OcrReview, vi: usize, id: DocId, action: Action) {
+    let resolved_delta = match action {
+        Action::Accept | Action::Correct => 1,
+        Action::AcceptAll => st.list.len(),
+        _ => 0,
+    };
     let edit = match action {
         Action::Select(pos) => {
             st.select(pos);
@@ -609,6 +761,7 @@ fn run(app: &mut PdfCraftApp, st: &mut OcrReview, vi: usize, id: DocId, action: 
                 view.suspects.page(doc, *p);
             }
         }
+        st.resolved_count = st.resolved_count.saturating_add(resolved_delta);
         st.generation = new;
         st.list_key = None;
         st.crop = None;
@@ -640,7 +793,7 @@ pub(crate) fn paint_marks(
         }
         painter.rect_filled(r, CornerRadius::same(2), MARK.gamma_multiply(0.10));
         let y = r.bottom() - 0.5;
-        painter.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], Stroke::new(1.5, MARK));
+        painter.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.5, MARK));
     }
     if let Some((p, r)) = selected
         && p == page
@@ -664,4 +817,59 @@ pub(crate) fn marks_for(app: &PdfCraftApp, editing: bool) -> Option<(f32, Option
     let review = app.ocr_review.as_ref().filter(|r| r.open);
     (review.is_some() || (app.show_suspects && editing))
         .then(|| (review.map_or(DEFAULT_THRESHOLD, |r| r.threshold), review.and_then(OcrReview::highlight)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoomed_crop_hits_2_5x_magnification_and_clamps_to_page_edges() {
+        // Normal 12pt word near centre of a US Letter page.
+        let g = compute_zoomed_crop([200.0, 300.0, 250.0, 312.0], [612.0, 792.0], CROP_SIZE, SUSPECT_ZOOM, 1.0);
+        assert!((g.effective_zoom - 2.5).abs() < 0.05, "expected ~2.5x zoom, got {}", g.effective_zoom);
+        assert!(g.view_area[0] <= 200.0 && g.view_area[2] >= 250.0);
+        assert!(g.view_area[1] <= 300.0 && g.view_area[3] >= 312.0);
+
+        // Word flush against the top-left corner still clamps cleanly inside [0..page].
+        let corner = compute_zoomed_crop([2.0, 2.0, 36.0, 14.0], [612.0, 792.0], CROP_SIZE, SUSPECT_ZOOM, 2.0);
+        assert!(corner.view_area[0] >= 0.0 && corner.view_area[1] >= 0.0);
+        assert!(corner.view_area[2] <= 612.0 && corner.view_area[3] <= 792.0);
+        assert!((corner.effective_zoom - 2.5).abs() < 0.05);
+
+        // Very wide heading scales out smoothly so the entire word remains visible.
+        let wide = compute_zoomed_crop([50.0, 100.0, 450.0, 130.0], [612.0, 792.0], CROP_SIZE, SUSPECT_ZOOM, 1.0);
+        assert!(wide.view_area[0] <= 50.0 && wide.view_area[2] >= 450.0);
+        assert!(wide.effective_zoom < 2.5 && wide.effective_zoom > 0.2);
+    }
+
+    #[test]
+    fn keyboard_classification_maps_enter_tab_and_shift_tab() {
+        assert_eq!(classify_review_key(true, false, false), Some(ReviewKeyAction::AcceptOrCorrect));
+        assert_eq!(classify_review_key(false, true, false), Some(ReviewKeyAction::NextSuspect));
+        assert_eq!(classify_review_key(false, true, true), Some(ReviewKeyAction::PrevSuspect));
+        assert_eq!(classify_review_key(false, false, false), None);
+    }
+
+    #[test]
+    fn suspect_progress_reports_index_fraction_and_label() {
+        let mut r = OcrReview::new(DocId(1), DEFAULT_THRESHOLD, false);
+        let mk = |idx: usize, text: &str| Item {
+            page: 0,
+            word: RecognizedWord { index: idx, text: text.into(), confidence: 0.4, rect: [10.0, 10.0, 40.0, 22.0] },
+        };
+        r.list = vec![mk(0, "a"), mk(1, "b"), mk(2, "c"), mk(3, "d")];
+        r.select(2);
+
+        let p = r.progress();
+        assert_eq!(p.current, 3);
+        assert_eq!(p.total, 4);
+        assert_eq!(p.label, "Suspect 3 of 4");
+        assert!((p.fraction - 0.75).abs() < 1e-4);
+
+        r.step(true);
+        assert_eq!(r.progress().label, "Suspect 4 of 4");
+        r.step(false);
+        assert_eq!(r.progress().label, "Suspect 3 of 4");
+    }
 }

@@ -1,5 +1,7 @@
-//! Optimize PDF ▸ Advanced optimization (Acrobat's PDF Optimizer): Images, Discard Objects,
-//! Discard User Data and Clean Up panels. The result is saved as a copy, like Reduce File Size.
+//! Optimize PDF ▸ Advanced optimization (Acrobat's PDF Optimizer): Quick Presets
+//! (**Email (≤ 5 MB)**, **Balanced (150 DPI)**, **Print (300 DPI)**) with live estimated output
+//! size, plus Images, Discard Objects, Discard User Data and Clean Up panels. The result is saved
+//! as a copy, like Reduce File Size.
 //!
 //! The optimization (this dialog's, or Reduce File Size's fixed choices) runs on a worker thread
 //! and shows its progress in a notice with a bar and a Cancel button; the copy is saved once it
@@ -7,13 +9,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use egui::{Align, Layout};
+use egui::{Align, Color32, CornerRadius, Layout, Rect, Sense, Stroke, pos2, vec2};
 use pdfcraft_engine::optimize::{Compression, ImageSettings, QUALITIES, Settings};
 use pdfcraft_engine::optimizer::{OptimizeStage, Optimized};
 use pdfcraft_engine::{DocId, EditError, Hidden, OptimizeReport};
 
 use crate::theme::{self, Tokens};
-use crate::{PdfCraftApp, widgets};
+use crate::{PdfCraftApp, icons, widgets};
+
+/// Common corporate email attachment ceiling targeted by the **Email (≤ 5 MB)** preset.
+pub const EMAIL_LIMIT_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizeTab {
@@ -21,6 +26,166 @@ pub enum OptimizeTab {
     DiscardObjects,
     DiscardUserData,
     CleanUp,
+}
+
+/// 1-click optimization preset shown in the Quick Presets card row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimizePreset {
+    /// Aggressive web/email compression aimed at staying under 5 MB.
+    Email,
+    /// Everyday 150 DPI sharing (matches Acrobat's Reduce File Size balance).
+    Balanced,
+    /// High-fidelity 300 DPI output for print and archival review.
+    Print,
+}
+
+impl OptimizePreset {
+    pub const ALL: [Self; 3] = [Self::Email, Self::Balanced, Self::Print];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Email => "Email (≤ 5 MB)",
+            Self::Balanced => "Balanced (150 DPI)",
+            Self::Print => "Print (300 DPI)",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Email => "96 DPI · Compact JPEG",
+            Self::Balanced => "150 DPI · Everyday share",
+            Self::Print => "300 DPI · High quality",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Email => "send",
+            Self::Balanced => "sliders-horizontal",
+            Self::Print => "printer",
+        }
+    }
+
+    /// Exact [`Settings`] and [`Hidden`] discard categories configured by this preset.
+    pub fn config(self) -> (Settings, Vec<Hidden>) {
+        match self {
+            Self::Email => {
+                let img = ImageSettings { downsample: true, target_ppi: 96.0, above_ppi: 120.0, compression: Compression::Jpeg(45) };
+                let settings = Settings {
+                    color: img,
+                    gray: img,
+                    discard_thumbnails: true,
+                    discard_alternate_images: true,
+                    discard_tags: false,
+                    discard_print_settings: true,
+                    flate_unencoded: true,
+                    remove_invalid_links: true,
+                    remove_unreferenced_dests: true,
+                };
+                (settings, vec![Hidden::Metadata, Hidden::PrivateData])
+            }
+            Self::Balanced => (Settings::default(), Vec::new()),
+            Self::Print => {
+                let img = ImageSettings { downsample: true, target_ppi: 300.0, above_ppi: 450.0, compression: Compression::Jpeg(80) };
+                let settings = Settings {
+                    color: img,
+                    gray: img,
+                    discard_thumbnails: true,
+                    discard_alternate_images: false,
+                    discard_tags: false,
+                    discard_print_settings: false,
+                    flate_unencoded: true,
+                    remove_invalid_links: true,
+                    remove_unreferenced_dests: false,
+                };
+                (settings, Vec::new())
+            }
+        }
+    }
+
+    /// Configure `draft` in one click.
+    pub fn apply(self, draft: &mut OptimizeDraft) {
+        let (settings, discard) = self.config();
+        draft.settings = settings;
+        draft.discard = discard;
+    }
+
+    /// Return whichever preset matches `draft`'s current settings, or `None` if customized.
+    pub fn matches(draft: &OptimizeDraft) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| {
+            let (settings, discard) = p.config();
+            draft.settings == settings && draft.discard.len() == discard.len() && discard.iter().all(|h| draft.discard.contains(h))
+        })
+    }
+}
+
+/// Live estimated output size displayed beneath the Quick Presets card row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SizeEstimate {
+    pub source_bytes: usize,
+    pub estimated_bytes: usize,
+    /// Estimated percentage reduction (`0.0..=95.0`).
+    pub reduction_percent: f32,
+    /// Whether `estimated_bytes <= EMAIL_LIMIT_BYTES` (5 MB).
+    pub fits_email_limit: bool,
+}
+
+fn image_retention_factor(img: &ImageSettings) -> f64 {
+    let ppi_factor = if img.downsample {
+        let ppi = img.target_ppi.clamp(36.0, 600.0);
+        // Relative to a typical 300 ppi source scan; capped at 1.0 so high targets never inflate estimates.
+        (ppi / 300.0).powf(1.15).clamp(0.16, 1.0)
+    } else {
+        1.0
+    };
+    let codec_factor = match img.compression {
+        Compression::Jpeg(q) => {
+            let norm = f64::from(q.clamp(1, 100)) / 100.0;
+            0.28 + 0.67 * norm.powf(1.25)
+        }
+        Compression::Flate => 0.88,
+        Compression::Retain => 1.0,
+    };
+    (ppi_factor * codec_factor).clamp(0.14, 1.0)
+}
+
+/// Compute the estimated retention ratio (`0.12..=1.0`) for the current `OptimizeDraft`.
+pub fn estimate_retention_ratio(draft: &OptimizeDraft) -> f64 {
+    let s = &draft.settings;
+    // Assume typical office/scanned PDF payload mix: ~72% image streams, ~28% structure/text/overhead.
+    let img_ratio = 0.65 * image_retention_factor(&s.color) + 0.35 * image_retention_factor(&s.gray);
+    let mut overhead = 0.28;
+    if s.discard_thumbnails {
+        overhead -= 0.03;
+    }
+    if s.discard_alternate_images {
+        overhead -= 0.02;
+    }
+    if s.discard_tags {
+        overhead -= 0.02;
+    }
+    if s.discard_print_settings {
+        overhead -= 0.01;
+    }
+    if s.flate_unencoded {
+        overhead -= 0.04;
+    }
+    if s.remove_invalid_links || s.remove_unreferenced_dests {
+        overhead -= 0.01;
+    }
+    let discard_bonus = (draft.discard.len().min(6) as f64) * 0.02;
+    (0.72 * img_ratio + overhead - discard_bonus).clamp(0.12, 1.0)
+}
+
+/// Estimate the output size in bytes for a PDF of `source_bytes` using `draft`'s settings.
+pub fn estimate_output_size(source_bytes: usize, draft: &OptimizeDraft) -> SizeEstimate {
+    if source_bytes == 0 {
+        return SizeEstimate { source_bytes: 0, estimated_bytes: 0, reduction_percent: 0.0, fits_email_limit: true };
+    }
+    let ratio = estimate_retention_ratio(draft);
+    let estimated_bytes = ((source_bytes as f64) * ratio).round().clamp(1.0, source_bytes as f64) as usize;
+    let reduction_percent = ((1.0 - (estimated_bytes as f64 / source_bytes as f64)) * 100.0).clamp(0.0, 95.0) as f32;
+    SizeEstimate { source_bytes, estimated_bytes, reduction_percent, fits_email_limit: estimated_bytes <= EMAIL_LIMIT_BYTES }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -31,11 +196,14 @@ pub struct OptimizeDraft {
     pub discard: Vec<Hidden>,
     /// "Audit space usage…" was pressed.
     pub audit: bool,
+    /// Active document's current file size in bytes (optional; populated when available for live
+    /// output size estimation).
+    pub source_bytes: Option<usize>,
 }
 
 impl Default for OptimizeDraft {
     fn default() -> Self {
-        Self { tab: OptimizeTab::Images, settings: Settings::default(), discard: Vec::new(), audit: false }
+        Self { tab: OptimizeTab::Images, settings: Settings::default(), discard: Vec::new(), audit: false, source_bytes: None }
     }
 }
 
@@ -104,6 +272,98 @@ fn summary(r: &OptimizeReport) -> String {
     if parts.is_empty() { String::new() } else { format!("; {}", parts.join(", ")) }
 }
 
+fn preset_cards(ui: &mut egui::Ui, d: &mut OptimizeDraft, source_bytes: Option<usize>, t: &Tokens) {
+    ui.label(egui::RichText::new("Quick Presets").font(theme::semibold(12.5)).color(t.text_muted));
+    ui.add_space(4.0);
+    let active_preset = OptimizePreset::matches(d);
+    let mut clicked_preset: Option<OptimizePreset> = None;
+
+    let card_w = ((ui.available_width() - 16.0) / 3.0).clamp(132.0, 178.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        for preset in OptimizePreset::ALL {
+            let selected = active_preset == Some(preset);
+            let (rect, resp) = ui.allocate_exact_size(vec2(card_w, 56.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, preset.title()));
+            let press = theme::Press::track(ui, &resp);
+            let fill = if selected { t.accent_soft } else { press.fill(t.card, t.hover, t.pressed) };
+            let stroke = if selected {
+                Stroke::new(1.75, t.accent)
+            } else if resp.hovered() {
+                Stroke::new(1.0, t.text_muted)
+            } else {
+                Stroke::new(1.0, t.border)
+            };
+            let body = rect.translate(press.offset());
+            ui.painter().rect(body, CornerRadius::same(8), fill, stroke, egui::StrokeKind::Inside);
+
+            let icon_col = if selected { t.accent_text } else { t.icon };
+            icons::paint(ui, Rect::from_min_size(pos2(body.left() + 9.0, body.top() + 10.0), vec2(15.0, 15.0)), preset.icon(), 14.0, icon_col);
+            let max_title_w = (body.width() - 34.0).max(40.0);
+            widgets::paint_left(
+                ui,
+                pos2(body.left() + 28.0, body.top() + 17.5),
+                preset.title(),
+                theme::semibold(12.0),
+                if selected { t.accent_text } else { t.text },
+                max_title_w,
+            );
+            widgets::paint_left(
+                ui,
+                pos2(body.left() + 10.0, body.top() + 39.0),
+                preset.subtitle(),
+                theme::regular(10.5),
+                t.text_muted,
+                (body.width() - 18.0).max(40.0),
+            );
+            if theme::hand(resp).clicked() {
+                clicked_preset = Some(preset);
+            }
+        }
+    });
+
+    if let Some(preset) = clicked_preset {
+        preset.apply(d);
+    }
+
+    // Live estimated output size strip.
+    ui.add_space(6.0);
+    let est_fill = t.hover.gamma_multiply(0.7);
+    egui::Frame::new()
+        .fill(est_fill)
+        .stroke(Stroke::new(1.0, t.divider))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| match source_bytes.filter(|&b| b > 0) {
+                Some(bytes) => {
+                    let est = estimate_output_size(bytes, d);
+                    let src_str = crate::panels::human_size(est.source_bytes);
+                    let out_str = crate::panels::human_size(est.estimated_bytes);
+                    let pct = est.reduction_percent.round() as i32;
+                    ui.label(
+                        egui::RichText::new(format!("Estimated output: ~{out_str} (from {src_str}, -{pct}%)"))
+                            .font(theme::medium(12.0))
+                            .color(t.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (badge_text, badge_col) = if est.fits_email_limit {
+                            ("Email-ready (≤ 5 MB)", Color32::from_rgb(0x15, 0x7A, 0x3B))
+                        } else {
+                            ("Over 5 MB email limit", Color32::from_rgb(0xB4, 0x53, 0x09))
+                        };
+                        ui.label(egui::RichText::new(badge_text).font(theme::semibold(11.5)).color(badge_col));
+                    });
+                }
+                None => {
+                    let pct = ((1.0 - estimate_retention_ratio(d)) * 100.0).round().clamp(0.0, 95.0) as i32;
+                    let mode_name = OptimizePreset::matches(d).map_or("Custom settings", OptimizePreset::title);
+                    ui.label(egui::RichText::new(format!("Estimated size reduction: ~{pct}% ({mode_name})")).font(theme::medium(12.0)).color(t.text));
+                }
+            });
+        });
+}
+
 fn image_row(ui: &mut egui::Ui, id: &str, title: &str, s: &mut ImageSettings) {
     ui.label(egui::RichText::new(tl!(title)).font(theme::semibold(13.0)));
     ui.horizontal(|ui| {
@@ -153,10 +413,13 @@ fn discard_box(ui: &mut egui::Ui, list: &mut Vec<Hidden>, h: Hidden, label: &str
     }
 }
 
-/// Draw the dialog; returns (ok, cancel).
-pub(crate) fn body(ui: &mut egui::Ui, d: &mut OptimizeDraft, t: &Tokens) -> (bool, bool) {
+/// Draw the PDF Optimizer dialog, optionally passing the active document's current byte size for
+/// the live output size estimator; returns `(ok, cancel)`.
+pub fn body_with_size(ui: &mut egui::Ui, d: &mut OptimizeDraft, source_bytes: Option<usize>, t: &Tokens) -> (bool, bool) {
     ui.label(egui::RichText::new(tl!("PDF Optimizer")).font(theme::semibold(18.0)));
-    ui.add_space(6.0);
+    ui.add_space(8.0);
+    preset_cards(ui, d, source_bytes, t);
+    ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         for (tab, label) in [
             (OptimizeTab::Images, tl!("Images")),
@@ -223,6 +486,11 @@ pub(crate) fn body(ui: &mut egui::Ui, d: &mut OptimizeDraft, t: &Tokens) -> (boo
         });
     });
     (ok, cancel)
+}
+
+/// Draw the dialog; returns (ok, cancel).
+pub(crate) fn body(ui: &mut egui::Ui, d: &mut OptimizeDraft, t: &Tokens) -> (bool, bool) {
+    body_with_size(ui, d, d.source_bytes, t)
 }
 
 /// Audit Space Usage: bytes and share of the file per kind of content.
@@ -362,6 +630,68 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     use super::*;
+
+    #[test]
+    fn quick_presets_configure_draft_and_estimate_monotonically() {
+        let mut draft = OptimizeDraft::default();
+        assert_eq!(OptimizePreset::matches(&draft), Some(OptimizePreset::Balanced));
+
+        let src = 12 * 1024 * 1024; // 12 MB scan
+
+        OptimizePreset::Email.apply(&mut draft);
+        assert_eq!(OptimizePreset::matches(&draft), Some(OptimizePreset::Email));
+        assert_eq!(draft.settings.color.target_ppi, 96.0);
+        assert!(draft.discard.contains(&Hidden::Metadata));
+        let est_email = estimate_output_size(src, &draft);
+        assert!(est_email.fits_email_limit, "12 MB scan under Email preset should estimate <= 5 MB: {est_email:?}");
+
+        OptimizePreset::Balanced.apply(&mut draft);
+        assert_eq!(OptimizePreset::matches(&draft), Some(OptimizePreset::Balanced));
+        assert_eq!(draft.settings.color.target_ppi, 150.0);
+        let est_balanced = estimate_output_size(src, &draft);
+
+        OptimizePreset::Print.apply(&mut draft);
+        assert_eq!(OptimizePreset::matches(&draft), Some(OptimizePreset::Print));
+        assert_eq!(draft.settings.color.target_ppi, 300.0);
+        let est_print = estimate_output_size(src, &draft);
+
+        assert!(est_email.estimated_bytes < est_balanced.estimated_bytes);
+        assert!(est_balanced.estimated_bytes < est_print.estimated_bytes);
+        assert!(est_print.estimated_bytes <= src);
+
+        // Manual tweak transitions out of exact preset match.
+        draft.settings.color.target_ppi = 200.0;
+        assert_eq!(OptimizePreset::matches(&draft), None);
+    }
+
+    #[test]
+    fn clicking_preset_cards_updates_draft_and_live_estimate_in_ui() {
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(vec2(640.0, 520.0)).build_ui_state(
+            move |ui, draft: &mut OptimizeDraft| {
+                if !ready {
+                    ready = true;
+                    ui.ctx().set_fonts(theme::font_definitions());
+                    egui_extras::install_image_loaders(ui.ctx());
+                    theme::apply(ui.ctx(), theme::ThemeKind::Light);
+                    return;
+                }
+                let t = Tokens::get(ui.ctx());
+                let _ = body_with_size(ui, draft, Some(10 * 1024 * 1024), &t);
+            },
+            OptimizeDraft::default(),
+        );
+        h.run_steps(3);
+
+        h.get_by_label("Email (≤ 5 MB)").click();
+        h.run_steps(1);
+        assert_eq!(OptimizePreset::matches(h.state()), Some(OptimizePreset::Email));
+        h.get_by_label("Email-ready (≤ 5 MB)");
+
+        h.get_by_label("Print (300 DPI)").click();
+        h.run_steps(1);
+        assert_eq!(OptimizePreset::matches(h.state()), Some(OptimizePreset::Print));
+    }
 
     #[test]
     fn the_progress_card_shows_the_stage_and_cancels() {
