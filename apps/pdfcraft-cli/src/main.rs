@@ -33,6 +33,9 @@ macro_rules! mcp_usage {
         "\
 pdfcraft-cli mcp    [--root DIR] [--compact]              MCP server on stdin/stdout (opt-in)
                                                            --compact lists a core set of tools plus tool_search and tool_call
+pdfcraft-cli install-mcp [--target claude-desktop|claude-code|antigravity|print]
+                      [--dry-run] [--config PATH] [--root DIR] [--full]
+                                                           print or merge the PdfCraft MCP server config
 "
     };
 }
@@ -49,6 +52,10 @@ const USAGE: &str = concat!(
 pdfcraft-cli info   <file.pdf> [--password PW]            document summary as JSON
 pdfcraft-cli render <file.pdf> --page N [--dpi 96] --out x.png   (.png, .jpg, .tif or .pam)
 pdfcraft-cli text   <file.pdf> [--page N]                  extracted text (pages separated by form feeds)
+pdfcraft-cli search-folder <dir> <query> [--json] [--case-sensitive] [--whole-word]
+                      [--max-matches N] [--max-files N] [--max-depth N] [--glob PATTERN]
+pdfcraft-cli extract-tables <file.pdf> [--pages 1-3] [--format json|csv|markdown] [--password PW]
+pdfcraft-cli batch-scan <input-dir> <output-dir> [--ocr] [--lang auto] [--bw] [--deskew] [--json]
 pdfcraft-cli edit   <in.pdf> --out out.pdf [--rotate 1,3:90] [--delete 2,4] [--move 5:1]
                       [--insert-blank 1] [--title T] [--author A] [--full]
 pdfcraft-cli combine <a.pdf> <b.pdf> … --out combined.pdf
@@ -80,6 +87,9 @@ fn main() -> ExitCode {
         Some("info") => info(&args[1..]),
         Some("render") => render(&args[1..]),
         Some("text") => text(&args[1..]),
+        Some("search-folder") => search_folder_cmd(&args[1..]),
+        Some("extract-tables") => extract_tables_cmd(&args[1..]),
+        Some("batch-scan") => batch_scan_cmd(&args[1..]),
         Some("edit") => edit(&args[1..]),
         Some("combine") => combine(&args[1..]),
         Some("extract") => extract(&args[1..]),
@@ -90,6 +100,7 @@ fn main() -> ExitCode {
         Some("tools") => tools(),
         Some("run") => run(&args[1..]),
         Some("ui") => ui(&args[1..]),
+        Some("install-mcp") => install_mcp_cmd(&args[1..]),
         #[cfg(feature = "mcp")]
         Some("mcp") => mcp(&args[1..]),
         #[cfg(not(feature = "mcp"))]
@@ -244,9 +255,58 @@ const RUN_OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--out", takes_value: true },
 ];
 const UI_OPTIONS: &[OptionSpec] = &[OptionSpec { name: "--control", takes_value: true }, OptionSpec { name: "--out", takes_value: true }];
+const SEARCH_FOLDER_OPTIONS: &[OptionSpec] = &[
+    OptionSpec { name: "--json", takes_value: false },
+    OptionSpec { name: "--case-sensitive", takes_value: false },
+    OptionSpec { name: "--whole-word", takes_value: false },
+    OptionSpec { name: "--max-matches", takes_value: true },
+    OptionSpec { name: "--max-files", takes_value: true },
+    OptionSpec { name: "--max-depth", takes_value: true },
+    OptionSpec { name: "--glob", takes_value: true },
+];
+const EXTRACT_TABLES_OPTIONS: &[OptionSpec] = &[
+    OptionSpec { name: "--pages", takes_value: true },
+    OptionSpec { name: "--format", takes_value: true },
+    OptionSpec { name: "--password", takes_value: true },
+    OptionSpec { name: "--min-rows", takes_value: true },
+    OptionSpec { name: "--min-cols", takes_value: true },
+];
+const BATCH_SCAN_OPTIONS: &[OptionSpec] = &[
+    OptionSpec { name: "--ocr", takes_value: false },
+    OptionSpec { name: "--lang", takes_value: true },
+    OptionSpec { name: "--bw", takes_value: false },
+    OptionSpec { name: "--deskew", takes_value: false },
+    OptionSpec { name: "--json", takes_value: false },
+];
+const INSTALL_MCP_OPTIONS: &[OptionSpec] = &[
+    OptionSpec { name: "--target", takes_value: true },
+    OptionSpec { name: "--dry-run", takes_value: false },
+    OptionSpec { name: "--config", takes_value: true },
+    OptionSpec { name: "--root", takes_value: true },
+    OptionSpec { name: "--full", takes_value: false },
+];
 
 #[cfg(feature = "mcp")]
 const MCP_OPTIONS: &[OptionSpec] = &[OptionSpec { name: "--root", takes_value: true }, OptionSpec { name: "--compact", takes_value: false }];
+
+fn positional_with_specs<'a>(args: &'a [String], specs: &[OptionSpec]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a.starts_with("--") {
+            let takes_value = specs.iter().find(|s| s.name == a).is_some_and(|s| s.takes_value);
+            i += if takes_value { 2 } else { 1 };
+            continue;
+        }
+        out.push(a.as_str());
+        i += 1;
+    }
+    out
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
 
 fn positional(args: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
@@ -866,9 +926,483 @@ fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+// ---- AI Interop & Batch CLI subcommands --------------------------------------------------------
+
+/// Parse a 1-based page specification like `"1-3"`, `"1,3,5-7"`, or `"2"` into 0-based indices.
+fn parse_page_spec(spec: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(format!("bad --pages {spec:?}: empty item"));
+        }
+        if let Some((a_str, b_str)) = part.split_once('-') {
+            let a: usize = a_str.trim().parse().ok().filter(|&n| n >= 1).ok_or_else(|| format!("bad page number {a_str:?}"))?;
+            let b: usize = b_str.trim().parse().ok().filter(|&n| n >= 1).ok_or_else(|| format!("bad page number {b_str:?}"))?;
+            if b < a {
+                return Err(format!("bad page range {part:?}: end precedes start"));
+            }
+            if b.saturating_sub(a) > 100_000 {
+                return Err(format!("page range {part:?} is too large"));
+            }
+            for p in a..=b {
+                if seen.insert(p - 1) {
+                    out.push(p - 1);
+                }
+            }
+        } else {
+            let p: usize = part.parse().ok().filter(|&n| n >= 1).ok_or_else(|| format!("bad page number {part:?}"))?;
+            if seen.insert(p - 1) {
+                out.push(p - 1);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("bad --pages {spec:?}: no pages specified"));
+    }
+    Ok(out)
+}
+
+/// `pdfcraft-cli search-folder <dir> <query> [--json] [--case-sensitive] [--whole-word] [--max-matches N] [--max-files N] [--max-depth N] [--glob PATTERN]`
+fn search_folder_cmd(args: &[String]) -> Result<(), CliError> {
+    validate_options("search-folder", args, SEARCH_FOLDER_OPTIONS)?;
+    let pos = positional_with_specs(args, SEARCH_FOLDER_OPTIONS);
+    let dir = *pos.first().ok_or("search-folder: missing <dir>")?;
+    let query = *pos.get(1).ok_or("search-folder: missing <query>")?;
+    if pos.len() > 2 {
+        return Err(format!("search-folder: unexpected argument {:?}", pos[2]).into());
+    }
+    let mut opts = pdfcraft_automation::folder_search::FolderSearchOptions::new(query);
+    opts.case_sensitive = has_flag(args, "--case-sensitive");
+    opts.whole_word = has_flag(args, "--whole-word");
+    if let Some(v) = flag(args, "--max-matches") {
+        let n: usize = v.parse().map_err(|_| format!("bad --max-matches {v:?}"))?;
+        if n == 0 || n > pdfcraft_automation::folder_search::MAX_ALLOWED_MATCHES {
+            return Err(format!("--max-matches must be between 1 and {}", pdfcraft_automation::folder_search::MAX_ALLOWED_MATCHES).into());
+        }
+        opts.max_matches = n;
+    }
+    if let Some(v) = flag(args, "--max-files") {
+        let n: usize = v.parse().map_err(|_| format!("bad --max-files {v:?}"))?;
+        if n == 0 || n > pdfcraft_automation::folder_search::MAX_ALLOWED_FILES {
+            return Err(format!("--max-files must be between 1 and {}", pdfcraft_automation::folder_search::MAX_ALLOWED_FILES).into());
+        }
+        opts.max_files = n;
+    }
+    if let Some(v) = flag(args, "--max-depth") {
+        let n: usize = v.parse().map_err(|_| format!("bad --max-depth {v:?}"))?;
+        if n > pdfcraft_automation::folder_search::MAX_ALLOWED_DEPTH {
+            return Err(format!("--max-depth must be at most {}", pdfcraft_automation::folder_search::MAX_ALLOWED_DEPTH).into());
+        }
+        opts.max_depth = n;
+    }
+    if let Some(g) = flag(args, "--glob") {
+        opts.glob = Some(g.to_owned());
+    }
+    let res = pdfcraft_automation::folder_search::search_folder(Path::new(dir), &opts).map_err(CliError::Message)?;
+    if has_flag(args, "--json") {
+        stdout_line(format_args!("{}", serde_json::to_string_pretty(&res.to_json()).unwrap_or_default()))?;
+    } else {
+        for m in &res.matches {
+            stdout_line(format_args!(
+                "{}:{} ({} match{}): {}",
+                m.path,
+                m.page,
+                m.match_count,
+                if m.match_count == 1 { "" } else { "es" },
+                m.snippet
+            ))?;
+        }
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "searched {}/{} PDF(s): {} total match(es) across {} page(s){}",
+            res.files_searched,
+            res.files_discovered,
+            res.total_matches,
+            res.matches.len(),
+            if res.truncated { " (truncated)" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+/// `pdfcraft-cli extract-tables <file.pdf> [--pages 1-3] [--format json|csv|markdown] [--password PW]`
+fn extract_tables_cmd(args: &[String]) -> Result<(), CliError> {
+    validate_options("extract-tables", args, EXTRACT_TABLES_OPTIONS)?;
+    let pos = positional_with_specs(args, EXTRACT_TABLES_OPTIONS);
+    let path = *pos.first().ok_or("extract-tables: missing <file.pdf>")?;
+    if pos.len() > 1 {
+        return Err(format!("extract-tables: unexpected argument {:?}", pos[1]).into());
+    }
+    let pages = match flag(args, "--pages") {
+        Some(spec) => Some(parse_page_spec(spec)?),
+        None => None,
+    };
+    let format = match flag(args, "--format") {
+        None => pdfcraft_automation::table_extract::TableFormat::Json,
+        Some(f) => pdfcraft_automation::table_extract::TableFormat::parse(f)
+            .ok_or_else(|| format!("extract-tables: unknown --format {f:?} (json, csv, markdown)"))?,
+    };
+    let mut opts = pdfcraft_automation::table_extract::TableExtractOptions::default();
+    if let Some(v) = flag(args, "--min-rows") {
+        opts.min_rows = v.parse::<usize>().ok().filter(|&n| (1..=100).contains(&n)).ok_or("bad --min-rows (1..=100)")?;
+    }
+    if let Some(v) = flag(args, "--min-cols") {
+        opts.min_cols = v.parse::<usize>().ok().filter(|&n| (2..=50).contains(&n)).ok_or("bad --min-cols (2..=50)")?;
+    }
+    let bytes = read(path)?;
+    let password = flag(args, "--password");
+    let res = pdfcraft_automation::table_extract::extract_tables_from_bytes(bytes, password, pages.as_deref(), &opts).map_err(CliError::Message)?;
+    match format {
+        pdfcraft_automation::table_extract::TableFormat::Json => {
+            stdout_line(format_args!("{}", serde_json::to_string_pretty(&res.to_json()).unwrap_or_default()))?;
+        }
+        pdfcraft_automation::table_extract::TableFormat::Csv => {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(res.to_csv().as_bytes()).and_then(|()| stdout.flush()).map_err(CliError::Stdout)?;
+        }
+        pdfcraft_automation::table_extract::TableFormat::Markdown => {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(res.to_markdown().as_bytes()).and_then(|()| stdout.flush()).map_err(CliError::Stdout)?;
+        }
+    }
+    Ok(())
+}
+
+/// Collect PDFs and convertible images recursively under `root`, skipping symbolic links.
+fn collect_scan_inputs(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        let mut subdirs = Vec::new();
+        for p in children {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                subdirs.push(p);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            let supported = matches!(ext.as_deref(), Some("pdf" | "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "gif"));
+            if supported {
+                let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+                out.push((p, rel));
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+    out
+}
+
+/// Write `bytes` to `target` via a staging file in the same directory so partial writes never appear.
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "output".into());
+    let tmp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", target.display())
+    })
+}
+
+/// `pdfcraft-cli batch-scan <input-dir> <output-dir> [--ocr] [--lang auto] [--bw] [--deskew] [--json]`
+fn batch_scan_cmd(args: &[String]) -> Result<(), CliError> {
+    validate_options("batch-scan", args, BATCH_SCAN_OPTIONS)?;
+    let pos = positional_with_specs(args, BATCH_SCAN_OPTIONS);
+    let in_dir_arg = *pos.first().ok_or("batch-scan: missing <input-dir>")?;
+    let out_dir_arg = *pos.get(1).ok_or("batch-scan: missing <output-dir>")?;
+    if pos.len() > 2 {
+        return Err(format!("batch-scan: unexpected argument {:?}", pos[2]).into());
+    }
+    let in_dir = Path::new(in_dir_arg);
+    if !in_dir.is_dir() {
+        return Err(format!("batch-scan: {in_dir_arg}: not a directory").into());
+    }
+    let out_dir = Path::new(out_dir_arg);
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("batch-scan: {out_dir_arg}: {e}"))?;
+    let in_canon = in_dir.canonicalize().map_err(|e| format!("batch-scan: {in_dir_arg}: {e}"))?;
+    let out_canon = out_dir.canonicalize().map_err(|e| format!("batch-scan: {out_dir_arg}: {e}"))?;
+    if in_canon == out_canon {
+        return Err("batch-scan: <output-dir> must be different from <input-dir> to protect originals".into());
+    }
+
+    let run_ocr = has_flag(args, "--ocr");
+    let bw = has_flag(args, "--bw");
+    let deskew = has_flag(args, "--deskew");
+    let json_out = has_flag(args, "--json");
+    let lang = flag(args, "--lang").unwrap_or("auto");
+    let normalized_lang = if lang.eq_ignore_ascii_case("auto") {
+        pdfcraft_engine::ocr::AUTO.to_owned()
+    } else {
+        pdfcraft_engine::ocr::language_code(lang)
+            .ok_or_else(|| format!("batch-scan: unknown --lang {lang:?} (use `auto` or an ISO code like en, de, fr, ja, zh)"))?
+            .to_owned()
+    };
+
+    if run_ocr && !pdfcraft_engine::ocr::available() {
+        return Err("batch-scan: --ocr requested, but OCR models are not installed (run `cargo xtask models` or use a release package)".into());
+    }
+
+    let inputs = collect_scan_inputs(&in_canon);
+    let scan_settings = pdfcraft_engine::scan_clean::ScanCleanSettings {
+        look: if bw { pdfcraft_engine::camera_clean::Look::BlackWhite } else { pdfcraft_engine::camera_clean::Look::Colour },
+        level: if bw { 55 } else { 50 },
+        remove_edge_shadows: true,
+        sharpen: true,
+        despeckle: true,
+        deskew,
+    };
+    let ocr_settings = pdfcraft_engine::ocr::OcrSettings { language: normalized_lang, ..Default::default() };
+
+    let mut succeeded = 0usize;
+    let mut failed_count = 0usize;
+    let mut report_rows = Vec::with_capacity(inputs.len());
+
+    for (src_path, rel_path) in &inputs {
+        let mut out_rel = rel_path.clone();
+        out_rel.set_extension("pdf");
+        let dst_path = out_canon.join(&out_rel);
+        let name = src_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "scan.pdf".into());
+
+        let outcome: Result<(usize, usize, usize, usize), String> = (|| {
+            let raw = Arc::new(std::fs::read(src_path).map_err(|e| format!("{}: {e}", src_path.display()))?);
+            let mut session = pdfcraft_engine::Session::new();
+            let (_, pdf_bytes) = session.convert_to_pdf(&name, &raw).map_err(|e| e.to_string())?;
+            let id = session.open(&name, None, pdf_bytes, None).map_err(|e| e.to_string())?;
+            let pages = session.get(id).map_or(0, |d| d.info.pages.len());
+
+            let job = session.scan_clean_job(id, &[], scan_settings).map_err(|e| e.to_string())?;
+            let cleaned = job.run(|_, _| true).map_err(|e| e.to_string())?;
+            let report = session.apply_scan_clean(id, cleaned).map_err(|e| e.to_string())?;
+
+            let mut ocr_words = 0usize;
+            if run_ocr {
+                let ocr_pages = session.recognize_text(id, &[], ocr_settings.clone())?;
+                ocr_words = ocr_pages.iter().map(|p| p.words.len()).sum();
+            }
+
+            let saved = session.save_full_bytes(id).map_err(|e| e.to_string())?;
+            write_file_atomic(&dst_path, &saved)?;
+            Ok((pages, report.pages_cleaned, report.images_cleaned, ocr_words))
+        })();
+
+        match outcome {
+            Ok((pages, pages_cleaned, images_cleaned, ocr_words)) => {
+                succeeded += 1;
+                if !json_out {
+                    stdout_line(format_args!(
+                        "ok  {} -> {} ({pages}p, cleaned {pages_cleaned}p/{images_cleaned}img{})",
+                        src_path.display(),
+                        dst_path.display(),
+                        if run_ocr { format!(", ocr {ocr_words} words") } else { String::new() }
+                    ))?;
+                }
+                report_rows.push(serde_json::json!({
+                    "input": src_path.to_string_lossy(),
+                    "output": dst_path.to_string_lossy(),
+                    "ok": true,
+                    "pages": pages,
+                    "pages_cleaned": pages_cleaned,
+                    "images_cleaned": images_cleaned,
+                    "ocr_words": ocr_words,
+                }));
+            }
+            Err(err) => {
+                failed_count += 1;
+                if !json_out {
+                    let _ = writeln!(std::io::stderr().lock(), "err {}: {err}", src_path.display());
+                }
+                report_rows.push(serde_json::json!({
+                    "input": src_path.to_string_lossy(),
+                    "ok": false,
+                    "error": err,
+                }));
+            }
+        }
+    }
+
+    if json_out {
+        let summary = serde_json::json!({
+            "input_dir": in_canon.to_string_lossy(),
+            "output_dir": out_canon.to_string_lossy(),
+            "total": inputs.len(),
+            "succeeded": succeeded,
+            "failed": failed_count,
+            "ocr": run_ocr,
+            "bw": bw,
+            "deskew": deskew,
+            "files": report_rows,
+        });
+        stdout_line(format_args!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default()))?;
+    } else {
+        let _ = writeln!(std::io::stderr().lock(), "batch-scan complete: {succeeded}/{} succeeded, {failed_count} failed", inputs.len());
+    }
+
+    if failed_count == 0 { Ok(()) } else { Err(format!("batch-scan: {failed_count} file(s) failed").into()) }
+}
+
+/// Build the `mcpServers.pdfcraft` entry pointing to `cli_path`.
+fn build_mcp_server_entry(cli_path: &str, compact: bool, root: Option<&str>) -> serde_json::Value {
+    let mut mcp_args: Vec<String> = vec!["mcp".into()];
+    if compact {
+        mcp_args.push("--compact".into());
+    }
+    if let Some(dir) = root {
+        mcp_args.push("--root".into());
+        mcp_args.push(dir.to_owned());
+    }
+    serde_json::json!({
+        "command": cli_path,
+        "args": mcp_args,
+    })
+}
+
+/// Resolve the default MCP client config path for `target`.
+fn mcp_config_path_for_target(target: &str) -> Result<PathBuf, String> {
+    let home = || -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()).map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+        }
+    };
+    match target {
+        "claude-desktop" => {
+            #[cfg(windows)]
+            {
+                if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+                    return Ok(PathBuf::from(appdata).join("Claude").join("claude_desktop_config.json"));
+                }
+                home()
+                    .map(|h| h.join("AppData").join("Roaming").join("Claude").join("claude_desktop_config.json"))
+                    .ok_or_else(|| "could not determine APPDATA or USERPROFILE for claude-desktop".into())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                home()
+                    .map(|h| h.join("Library").join("Application Support").join("Claude").join("claude_desktop_config.json"))
+                    .ok_or_else(|| "could not determine HOME for claude-desktop".into())
+            }
+            #[cfg(all(not(windows), not(target_os = "macos")))]
+            {
+                if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                    return Ok(PathBuf::from(xdg).join("Claude").join("claude_desktop_config.json"));
+                }
+                home()
+                    .map(|h| h.join(".config").join("Claude").join("claude_desktop_config.json"))
+                    .ok_or_else(|| "could not determine HOME for claude-desktop".into())
+            }
+        }
+        "claude-code" => home().map(|h| h.join(".claude.json")).ok_or_else(|| "could not determine HOME for claude-code".into()),
+        "antigravity" => home()
+            .map(|h| h.join(".gemini").join("antigravity").join("mcp_config.json"))
+            .ok_or_else(|| "could not determine HOME for antigravity".into()),
+        other => Err(format!("unknown --target {other:?} (expected: claude-desktop, claude-code, antigravity, print)")),
+    }
+}
+
+/// Safely merge the `pdfcraft` entry into an existing MCP client JSON config without disturbing
+/// any other top-level keys or MCP servers. Refuses malformed JSON or wrong root/container types.
+fn merge_mcp_config(existing: Option<&str>, server_entry: serde_json::Value) -> Result<String, String> {
+    let mut root: serde_json::Value = match existing {
+        None => serde_json::json!({}),
+        Some(raw) if raw.trim().is_empty() => serde_json::json!({}),
+        Some(raw) => serde_json::from_str(raw).map_err(|e| format!("existing config is not valid JSON (refusing to overwrite): {e}"))?,
+    };
+    let root_obj = root.as_object_mut().ok_or_else(|| "existing config root must be a JSON object (refusing to overwrite)".to_string())?;
+    let servers = root_obj.entry("mcpServers").or_insert_with(|| serde_json::json!({}));
+    let servers_obj =
+        servers.as_object_mut().ok_or_else(|| "existing \"mcpServers\" field is not a JSON object (refusing to overwrite)".to_string())?;
+    servers_obj.insert("pdfcraft".to_owned(), server_entry);
+    let mut rendered = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+/// Clean executable path string (stripping Windows `\\?\` verbatim prefix if present).
+fn clean_exe_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with("UNC\\")
+            && stripped.as_bytes().get(1) == Some(&b':')
+        {
+            return stripped.to_owned();
+        }
+    }
+    s.into_owned()
+}
+
+/// `pdfcraft-cli install-mcp [--target claude-desktop|claude-code|antigravity|print] [--dry-run] [--config PATH] [--root DIR] [--full]`
+fn install_mcp_cmd(args: &[String]) -> Result<(), CliError> {
+    validate_options("install-mcp", args, INSTALL_MCP_OPTIONS)?;
+    let pos = positional_with_specs(args, INSTALL_MCP_OPTIONS);
+    if let Some(extra) = pos.first() {
+        return Err(format!("install-mcp: unexpected argument {extra:?}").into());
+    }
+    let target = flag(args, "--target").unwrap_or("print");
+    let dry_run = has_flag(args, "--dry-run");
+    let compact = !has_flag(args, "--full");
+    let root = flag(args, "--root");
+    let config_override = flag(args, "--config");
+
+    let exe_str = std::env::current_exe().ok().map(|p| clean_exe_path(&p.canonicalize().unwrap_or(p))).unwrap_or_else(|| "pdfcraft-cli".to_owned());
+    let entry = build_mcp_server_entry(&exe_str, compact, root);
+
+    if target == "print" && config_override.is_none() {
+        let snippet = merge_mcp_config(None, entry)?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(snippet.as_bytes()).and_then(|()| stdout.flush()).map_err(CliError::Stdout)?;
+        return Ok(());
+    }
+
+    let config_path = match config_override {
+        Some(p) => PathBuf::from(p),
+        None => mcp_config_path_for_target(target)?,
+    };
+    let existing =
+        if config_path.exists() { Some(std::fs::read_to_string(&config_path).map_err(|e| format!("{}: {e}", config_path.display()))?) } else { None };
+    let merged = merge_mcp_config(existing.as_deref(), entry)?;
+    if dry_run {
+        let _ = writeln!(std::io::stderr().lock(), "dry-run: would write {}", config_path.display());
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(merged.as_bytes()).and_then(|()| stdout.flush()).map_err(CliError::Stdout)?;
+        return Ok(());
+    }
+    write_file_atomic(&config_path, merged.as_bytes())?;
+    stdout_line(format_args!(
+        "{}",
+        serde_json::json!({
+            "installed": true,
+            "target": target,
+            "config_path": config_path.to_string_lossy(),
+            "compact": compact,
+        })
+    ))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::control_file_problem;
+    use super::{build_mcp_server_entry, control_file_problem, merge_mcp_config, parse_page_spec};
 
     #[test]
     fn a_control_file_must_be_yours_and_private() {
@@ -885,5 +1419,38 @@ mod tests {
             assert!(open.contains("other users"), "{mode:o}: {open}");
         }
         assert!(control_file_problem(1000, 0o100644, 1000).unwrap_or_default().contains("mode 644"));
+    }
+
+    #[test]
+    fn page_spec_parses_single_pages_and_ranges() {
+        assert_eq!(parse_page_spec("1-3").unwrap(), vec![0, 1, 2]);
+        assert_eq!(parse_page_spec("1, 3, 5-7, 3").unwrap(), vec![0, 2, 4, 5, 6]);
+        assert!(parse_page_spec("0").is_err());
+        assert!(parse_page_spec("5-2").is_err());
+        assert!(parse_page_spec("").is_err());
+    }
+
+    #[test]
+    fn merge_mcp_config_preserves_existing_servers_and_refuses_corrupt_json() {
+        let entry = build_mcp_server_entry("/usr/bin/pdfcraft-cli", true, Some("/docs"));
+        assert_eq!(entry["command"], "/usr/bin/pdfcraft-cli");
+        assert_eq!(entry["args"], serde_json::json!(["mcp", "--compact", "--root", "/docs"]));
+
+        // Fresh config
+        let fresh = merge_mcp_config(None, entry.clone()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(parsed["mcpServers"]["pdfcraft"], entry);
+
+        // Existing config with another server & custom keys stays intact
+        let existing = r#"{ "theme": "dark", "mcpServers": { "github": { "command": "gh-mcp" } } }"#;
+        let merged = merge_mcp_config(Some(existing), entry.clone()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["mcpServers"]["github"]["command"], "gh-mcp");
+        assert_eq!(parsed["mcpServers"]["pdfcraft"], entry);
+
+        // Malformed JSON or non-object mcpServers is refused safely
+        assert!(merge_mcp_config(Some("{ invalid json"), entry.clone()).is_err());
+        assert!(merge_mcp_config(Some(r#"{ "mcpServers": [] }"#), entry).is_err());
     }
 }

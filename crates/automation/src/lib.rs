@@ -15,7 +15,9 @@ mod a11y;
 mod comments;
 mod content;
 mod conventions;
+pub mod folder_search;
 mod forms;
+pub mod gui_bridge;
 mod links;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -25,6 +27,7 @@ mod reading;
 mod redact;
 mod shapes;
 mod signing;
+pub mod table_extract;
 mod tools;
 
 use std::collections::HashMap;
@@ -855,6 +858,17 @@ impl Automation {
             "comments_summarize" => self.comments_summarize(&a)?,
             "comment_edit" => self.comment_edit(&a)?,
             "comment_delete" => self.comment_delete(&a)?,
+            "gui_status" => self.gui_status(&a)?,
+            "gui_open" => self.gui_open(&a)?,
+            "gui_navigate" => self.gui_navigate(&a)?,
+            "gui_command" => self.gui_command(&a)?,
+            "gui_screenshot" => return self.gui_screenshot(&a),
+            "gui_inspect" => self.gui_inspect(&a)?,
+            "gui_click" => self.gui_click(&a)?,
+            "gui_type" => self.gui_type(&a)?,
+            "gui_reload_active" => self.gui_reload_active(&a)?,
+            "folder_search" => self.folder_search(&a)?,
+            "table_extract" => self.table_extract(&a)?,
             other => return Err(ToolError::UnknownTool(other.into())),
         };
         Ok(vec![Content::Json(out)])
