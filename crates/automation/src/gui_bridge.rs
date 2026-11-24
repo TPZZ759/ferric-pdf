@@ -1184,9 +1184,7 @@ mod tests {
         MockGuiServer { port, state, _handle: handle }
     }
 
-    fn write_control(dir: &Path, port: u16, token: &str) -> PathBuf {
-        let path = dir.join("control.json");
-        let body = json!({ "port": port, "token": token, "pid": std::process::id() }).to_string();
+    fn write_private_file(path: &Path, body: &str) {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -1194,7 +1192,13 @@ mod tests {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        opts.open(&path).unwrap().write_all(body.as_bytes()).unwrap();
+        opts.open(path).unwrap().write_all(body.as_bytes()).unwrap();
+    }
+
+    fn write_control(dir: &Path, port: u16, token: &str) -> PathBuf {
+        let path = dir.join("control.json");
+        let body = json!({ "port": port, "token": token, "pid": std::process::id() }).to_string();
+        write_private_file(&path, &body);
         path
     }
 
@@ -1209,15 +1213,15 @@ mod tests {
     fn control_file_validation_rejects_bad_ports_and_oversized_files() {
         let dir = temp_dir("validate");
         let bad_port = dir.join("bad_port.json");
-        std::fs::write(&bad_port, json!({ "port": 70000, "token": TEST_TOKEN }).to_string()).unwrap();
+        write_private_file(&bad_port, &json!({ "port": 70000, "token": TEST_TOKEN }).to_string());
         assert!(read_control_endpoint(&bad_port).unwrap_err().contains("not a valid TCP port"));
 
         let zero_port = dir.join("zero_port.json");
-        std::fs::write(&zero_port, json!({ "port": 0, "token": TEST_TOKEN }).to_string()).unwrap();
+        write_private_file(&zero_port, &json!({ "port": 0, "token": TEST_TOKEN }).to_string());
         assert!(read_control_endpoint(&zero_port).unwrap_err().contains("not a valid TCP port"));
 
         let huge = dir.join("huge.json");
-        std::fs::write(&huge, " ".repeat((CONTROL_FILE_MAX as usize) + 10)).unwrap();
+        write_private_file(&huge, &" ".repeat((CONTROL_FILE_MAX as usize) + 10));
         assert!(read_control_endpoint(&huge).unwrap_err().contains("exceeds"));
 
         let _ = std::fs::remove_dir_all(&dir);
