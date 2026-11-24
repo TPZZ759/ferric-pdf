@@ -1,21 +1,152 @@
 ﻿# Per-user Windows installer for PdfCraft (dev) — no admin rights required.
 # Installs pdfcraft.exe, pdfcraft-cli.exe, pdfcraft-preview.dll (native 64-bit
-# Outlook & File Explorer PDF Preview Handler), and offline OCR/font models.
+# Outlook & File Explorer PDF Preview Handler + PDF Cover Thumbnail Provider),
+# Explorer right-click PDF actions, and offline OCR/font models.
 # Works either from an extracted GitHub Release zip (binaries beside this script)
 # or from a local source checkout (pass -SourceDir and -ModelsDir if needed).
+# Pass -Uninstall to cleanly remove all HKCU registrations, shell menus, shortcut, and binaries.
 param(
     [string]$SourceDir = '',
     [string]$ModelsDir = '',
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\PdfCraftDev'),
-    [switch]$SkipDefender
+    [switch]$SkipDefender,
+    [switch]$Uninstall
 )
 
 $ErrorActionPreference = 'Stop'
 
-# Canonical COM CLSID matching apps/pdfcraft-preview/src/lib.rs & win32.rs
+# Canonical COM CLSIDs matching apps/pdfcraft-preview/src/lib.rs & win32.rs
 $PreviewClsid = '{FC89FAF2-5C5A-4206-9E63-6DD2DDAD732F}'
 $PreviewHandlerGuid = '{8895b1c6-b41f-4c1c-a562-0d564250836f}'
 $PrevHost64AppId = '{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}'
+$ThumbnailClsid = '{A8F3D4B1-9E2C-4A7F-8B51-3E6D4C2A9F10}'
+$ThumbnailProviderGuid = '{e357fccd-a995-4576-b01f-234630154e96}'
+
+$prog = 'PdfCraftDev.Document'
+$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\PdfCraft (dev).lnk'
+$shellMenuBase = 'Classes\SystemFileAssociations\.pdf\shell'
+$shellMenuKeys = @('PdfCraftCombine', 'PdfCraftOcr', 'PdfCraftCompressEmail')
+
+function Set-Key($path, $name, $value, [string]$root = 'HKCU:\Software') {
+    $k = Join-Path $root $path
+    if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+    if ($name -eq '') {
+        Set-Item -Path $k -Value $value
+    } else {
+        New-ItemProperty -Path $k -Name $name -Value $value -PropertyType String -Force | Out-Null
+    }
+}
+
+function Set-DwordKey($path, $name, [int]$value, [string]$root = 'HKCU:\Software') {
+    $k = Join-Path $root $path
+    if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+    New-ItemProperty -Path $k -Name $name -Value $value -PropertyType DWord -Force | Out-Null
+}
+
+function Remove-KeyIfExists($path, [string]$root = 'HKCU:\Software') {
+    $k = Join-Path $root $path
+    if (Test-Path $k) {
+        Remove-Item -Path $k -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Remove-ValueIfExists($path, $name, [string]$root = 'HKCU:\Software') {
+    $k = Join-Path $root $path
+    if (Test-Path $k) {
+        Remove-ItemProperty -Path $k -Name $name -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Remove-ShellExIfMatch($path, $expectedClsid, [string]$root = 'HKCU:\Software') {
+    $k = Join-Path $root $path
+    if (Test-Path $k) {
+        $current = (Get-ItemProperty -Path $k -ErrorAction SilentlyContinue).'(default)'
+        if ($current -and $current.Equals($expectedClsid, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -Path $k -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Notify-ShellChanged {
+    if (-not ([System.Management.Automation.PSTypeName]'Win.ShellNotify').Type) {
+        Add-Type -Namespace Win -Name ShellNotify -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, System.IntPtr a, System.IntPtr b);'
+    }
+    [Win.ShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+}
+
+function Test-IsAdministrator {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator
+    )
+}
+
+if ($Uninstall) {
+    Write-Host "Uninstalling PdfCraft (dev)..."
+
+    # Remove Preview Handler COM registrations
+    Remove-KeyIfExists "Classes\CLSID\$PreviewClsid"
+    Remove-ValueIfExists 'Microsoft\Windows\CurrentVersion\PreviewHandlers' $PreviewClsid
+    Remove-ShellExIfMatch "Classes\.pdf\shellex\$PreviewHandlerGuid" $PreviewClsid
+    Remove-KeyIfExists "Classes\$prog\shellex\$PreviewHandlerGuid"
+    Remove-KeyIfExists "Classes\Applications\pdfcraft.exe\shellex\$PreviewHandlerGuid"
+    if (Test-IsAdministrator) {
+        Remove-ValueIfExists 'Microsoft\Windows\CurrentVersion\PreviewHandlers' $PreviewClsid 'HKLM:\SOFTWARE'
+    }
+
+    # Remove File Explorer PDF Cover Thumbnail Provider COM registrations
+    Remove-KeyIfExists "Classes\CLSID\$ThumbnailClsid"
+    Remove-ShellExIfMatch "Classes\.pdf\ShellEx\$ThumbnailProviderGuid" $ThumbnailClsid
+    Remove-KeyIfExists "Classes\$prog\ShellEx\$ThumbnailProviderGuid"
+    Remove-KeyIfExists "Classes\Applications\pdfcraft.exe\ShellEx\$ThumbnailProviderGuid"
+
+    # Remove Windows Explorer Right-Click Shell Menu entries
+    foreach ($menuKey in $shellMenuKeys) {
+        Remove-KeyIfExists "$shellMenuBase\$menuKey"
+    }
+
+    # Remove per-user file association and capabilities
+    Remove-KeyIfExists "Classes\$prog"
+    Remove-ValueIfExists 'Classes\.pdf\OpenWithProgids' $prog
+    Remove-KeyIfExists 'Classes\Applications\pdfcraft.exe'
+    Remove-KeyIfExists 'PdfCraftDev'
+    Remove-ValueIfExists 'RegisteredApplications' 'PdfCraft (dev)'
+
+    # Remove Start Menu shortcut
+    if (Test-Path $startMenu) {
+        Remove-Item $startMenu -Force -ErrorAction SilentlyContinue
+    }
+
+    # Remove installed binaries and models (best-effort if preview/thumbnail surrogate still holds DLL)
+    if (Test-Path $InstallDir) {
+        foreach ($rel in @('pdfcraft.exe', 'pdfcraft-cli.exe', 'pdfcraft-preview.dll', 'pdfcraft-preview.dll.old')) {
+            $p = Join-Path $InstallDir $rel
+            if (Test-Path $p) {
+                try {
+                    Remove-Item $p -Force
+                } catch {
+                    Write-Warning "Could not remove $p (it may still be loaded by Explorer/Outlook; sign out or restart Explorer to delete it)."
+                }
+            }
+        }
+        $dstModels = Join-Path $InstallDir 'models'
+        if (Test-Path $dstModels) {
+            $item = Get-Item $dstModels -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                cmd /c rmdir "$dstModels" | Out-Null
+            } else {
+                Remove-Item -Recurse -Force $dstModels -ErrorAction SilentlyContinue
+            }
+        }
+        $remaining = Get-ChildItem $InstallDir -Force -ErrorAction SilentlyContinue
+        if (-not $remaining) {
+            Remove-Item $InstallDir -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Notify-ShellChanged
+    Write-Host "Uninstalled PdfCraft (dev) registrations, thumbnail provider ($ThumbnailClsid), preview handler ($PreviewClsid), and context menus."
+    return
+}
 
 # Resolve source binaries directory
 if (-not $SourceDir) {
@@ -90,7 +221,7 @@ if (Test-Path $srcCli) {
     Copy-Item $srcCli $dstCli -Force
 }
 
-# Install native Outlook & File Explorer Preview Handler DLL (safe live-replace if prevhost.exe holds it)
+# Install native Outlook & File Explorer Preview Handler + Thumbnail Provider DLL (safe live-replace if prevhost.exe/dllhost.exe holds it)
 $previewInstalled = $false
 if (Test-Path $srcPreview) {
     $staleOld = "$dstPreview.old"
@@ -99,7 +230,7 @@ if (Test-Path $srcPreview) {
         try {
             Copy-Item $srcPreview $dstPreview -Force
         } catch {
-            # Windows allows renaming a DLL currently mapped into prevhost.exe so the new copy lands cleanly.
+            # Windows allows renaming a DLL currently mapped into prevhost.exe/dllhost.exe so the new copy lands cleanly.
             Move-Item $dstPreview $staleOld -Force
             Copy-Item $srcPreview $dstPreview -Force
         }
@@ -108,7 +239,7 @@ if (Test-Path $srcPreview) {
     }
     $previewInstalled = $true
 } else {
-    Write-Warning "pdfcraft-preview.dll not found in $SourceDir; Outlook/Explorer PDF preview handler was not installed."
+    Write-Warning "pdfcraft-preview.dll not found in $SourceDir; Outlook/Explorer PDF preview handler and thumbnail provider were not installed."
 }
 
 # Install models beside pdfcraft.exe so the app is fully self-contained and offline-ready
@@ -133,26 +264,9 @@ if ($ModelsDir -and (Test-Path $ModelsDir)) {
 }
 
 # Register per-user .pdf association in HKCU (no admin rights required)
-$prog = 'PdfCraftDev.Document'
 $cmd  = "`"$dstApp`" `"%1`""
 $icon = "`"$dstApp`",0"
 $docIcon = "`"$dstApp`",-2"
-
-function Set-Key($path, $name, $value, [string]$root = 'HKCU:\Software') {
-    $k = Join-Path $root $path
-    if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
-    if ($name -eq '') {
-        Set-Item -Path $k -Value $value
-    } else {
-        New-ItemProperty -Path $k -Name $name -Value $value -PropertyType String -Force | Out-Null
-    }
-}
-
-function Set-DwordKey($path, $name, [int]$value, [string]$root = 'HKCU:\Software') {
-    $k = Join-Path $root $path
-    if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
-    New-ItemProperty -Path $k -Name $name -Value $value -PropertyType DWord -Force | Out-Null
-}
 
 Set-Key "Classes\$prog" '' 'PDF Document'
 Set-Key "Classes\$prog\DefaultIcon" '' $docIcon
@@ -168,9 +282,23 @@ Set-Key 'PdfCraftDev\Capabilities' 'ApplicationIcon' $icon
 Set-Key 'PdfCraftDev\Capabilities\FileAssociations' '.pdf' $prog
 Set-Key 'RegisteredApplications' 'PdfCraft (dev)' 'Software\PdfCraftDev\Capabilities'
 
-# Register native 64-bit PdfCraft COM Preview Handler (Outlook Classic & File Explorer)
+# Register Windows Explorer Right-Click Shell Menu entries for .pdf (HKCU, zero admin required)
+Set-Key "$shellMenuBase\PdfCraftCombine" '' 'Combine in PdfCraft'
+Set-Key "$shellMenuBase\PdfCraftCombine" 'Icon' $icon
+Set-Key "$shellMenuBase\PdfCraftCombine\command" '' "`"$dstApp`" --combine `"%1`""
+
+Set-Key "$shellMenuBase\PdfCraftOcr" '' 'Make Searchable (OCR) in PdfCraft'
+Set-Key "$shellMenuBase\PdfCraftOcr" 'Icon' $icon
+Set-Key "$shellMenuBase\PdfCraftOcr\command" '' "`"$dstApp`" --ocr `"%1`""
+
+Set-Key "$shellMenuBase\PdfCraftCompressEmail" '' 'Compress for Email in PdfCraft'
+Set-Key "$shellMenuBase\PdfCraftCompressEmail" 'Icon' $icon
+Set-Key "$shellMenuBase\PdfCraftCompressEmail\command" '' "`"$dstApp`" --compress-email `"%1`""
+
+# Register native 64-bit PdfCraft COM Preview Handler + PDF Cover Thumbnail Provider
 $hklmRegistered = $false
 if ($previewInstalled) {
+    # 1. Outlook Classic & File Explorer Preview Handler (`IPreviewHandler`)
     Set-Key "Classes\CLSID\$PreviewClsid" '' 'PdfCraft PDF Previewer'
     Set-Key "Classes\CLSID\$PreviewClsid" 'DisplayName' 'PdfCraft PDF Previewer'
     Set-Key "Classes\CLSID\$PreviewClsid" 'AppID' $PrevHost64AppId
@@ -184,17 +312,22 @@ if ($previewInstalled) {
     Set-Key "Classes\Applications\pdfcraft.exe\shellex\$PreviewHandlerGuid" '' $PreviewClsid
 
     # Some Classic Outlook builds also check HKLM\...\PreviewHandlers; register there automatically if elevated.
-    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-        [Security.Principal.WindowsBuiltInRole]::Administrator
-    )
-    if ($isAdmin) {
+    if (Test-IsAdministrator) {
         Set-Key 'Microsoft\Windows\CurrentVersion\PreviewHandlers' $PreviewClsid 'PdfCraft PDF Previewer' 'HKLM:\SOFTWARE'
         $hklmRegistered = $true
     }
+
+    # 2. Windows File Explorer PDF Cover Thumbnail Provider (`IThumbnailProvider`)
+    Set-Key "Classes\CLSID\$ThumbnailClsid" '' 'PdfCraft PDF Thumbnail Provider'
+    Set-Key "Classes\CLSID\$ThumbnailClsid\InprocServer32" '' $dstPreview
+    Set-Key "Classes\CLSID\$ThumbnailClsid\InprocServer32" 'ThreadingModel' 'Apartment'
+
+    Set-Key "Classes\.pdf\ShellEx\$ThumbnailProviderGuid" '' $ThumbnailClsid
+    Set-Key "Classes\$prog\ShellEx\$ThumbnailProviderGuid" '' $ThumbnailClsid
+    Set-Key "Classes\Applications\pdfcraft.exe\ShellEx\$ThumbnailProviderGuid" '' $ThumbnailClsid
 }
 
 # Create Start Menu shortcut
-$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\PdfCraft (dev).lnk'
 try {
     $shell = New-Object -ComObject WScript.Shell
     $sc = $shell.CreateShortcut($startMenu)
@@ -208,9 +341,8 @@ try {
     Write-Warning "Could not create Start Menu shortcut: $_"
 }
 
-# Notify Explorer that file associations and preview handlers changed
-Add-Type -Namespace Win -Name ShellNotify -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, System.IntPtr a, System.IntPtr b);'
-[Win.ShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+# Notify Explorer that file associations, thumbnails, context menus, and preview handlers changed
+Notify-ShellChanged
 
 # Verify HKCU registration actually persisted
 $regCheck = & reg.exe query 'HKCU\Software\RegisteredApplications' /v 'PdfCraft (dev)' 2>&1
@@ -221,6 +353,10 @@ if ($previewInstalled) {
     $prevCheck = & reg.exe query "HKCU\Software\Classes\CLSID\$PreviewClsid\InprocServer32" /ve 2>&1
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "Registry verification did not find PdfCraft preview handler COM registration."
+    }
+    $thumbCheck = & reg.exe query "HKCU\Software\Classes\CLSID\$ThumbnailClsid\InprocServer32" /ve 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Registry verification did not find PdfCraft thumbnail provider COM registration."
     }
 }
 
@@ -233,6 +369,7 @@ Write-Host "SHA-256:     $hash"
 if ($previewInstalled) {
     $prevHash = (Get-FileHash $dstPreview -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "Previewer:   $dstPreview ($PreviewClsid)"
+    Write-Host "Thumbnailer: $dstPreview ($ThumbnailClsid)"
     Write-Host "Prev SHA256: $prevHash"
     if ($hklmRegistered) {
         Write-Host "Outlook Reg: HKCU + HKLM PreviewHandlers registered (restart Outlook if open)"
@@ -242,6 +379,7 @@ if ($previewInstalled) {
         Write-Host "             reg add `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PreviewHandlers`" /v `"$PreviewClsid`" /t REG_SZ /d `"PdfCraft PDF Previewer`" /f"
     }
 }
+Write-Host "Shell Menu:  Combine, Make Searchable (OCR), Compress for Email (HKCU .pdf right-click)"
 Write-Host "Models:      $modelCount files in $dstModels"
 Write-Host "Start Menu:  $startMenu"
 Write-Host "Association: Registered 'PdfCraft (dev)' for .pdf (Settings -> Default apps to make it default)"

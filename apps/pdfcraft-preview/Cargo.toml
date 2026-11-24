@@ -1,6 +1,6 @@
 [package]
 name = "pdfcraft-preview"
-description = "Windows COM PDF preview handler (Outlook and File Explorer preview pane) powered by pdfcraft-render"
+description = "Windows COM PDF preview handler and thumbnail provider (Outlook and File Explorer) powered by pdfcraft-render"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,9 +20,12 @@ windows = { version = "0.62", default-features = false, features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
