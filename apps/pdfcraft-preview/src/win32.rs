@@ -2137,16 +2137,13 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::COM_TEST_LOCK;
     use crate::viewer::{minimal_test_pdf, minimal_text_test_pdf};
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW};
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PM_REMOVE, PeekMessageW, SendMessageW, WS_OVERLAPPEDWINDOW};
-
-    /// Serialize COM lifecycle tests so `DllCanUnloadNow()` checks are deterministic under parallel test execution.
-    static COM_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn normalize_clipboard_crlf_handles_mixed_endings() {

@@ -9,8 +9,16 @@ fn main() {
     }
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rerun-if-changed=exports.def");
+        println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-        let def = std::path::Path::new(&manifest_dir).join("exports.def");
+        let src_def = std::path::Path::new(&manifest_dir).join("exports.def");
+        let def = match std::env::var("OUT_DIR") {
+            Ok(out_dir) => {
+                let staged = std::path::Path::new(&out_dir).join("exports.def");
+                if std::fs::copy(&src_def, &staged).is_ok() { staged } else { src_def }
+            }
+            Err(_) => src_def,
+        };
         println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def.display());
     }
     let mut res = winresource::WindowsResource::new();

@@ -26,3 +26,7 @@ pub const CLSID_STR: &str = "{FC89FAF2-5C5A-4206-9E63-6DD2DDAD732F}";
 ///
 /// Must match `scripts/install-windows.ps1`.
 pub const THUMBNAIL_CLSID_STR: &str = "{A8F3D4B1-9E2C-4A7F-8B51-3E6D4C2A9F10}";
+
+/// Serializes tests that touch global COM lifecycle / worker-thread counters (`DllCanUnloadNow`).
+#[cfg(test)]
+pub(crate) static COM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

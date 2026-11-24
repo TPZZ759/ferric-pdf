@@ -1960,6 +1960,7 @@ mod tests {
 
     #[test]
     fn async_background_worker_renders_and_invokes_wakeup() {
+        let _guard = crate::COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let woken = Arc::new(AtomicBool::new(false));
         let woken_flag = Arc::clone(&woken);
         let wakeup: RenderWakeup = Arc::new(move || {
