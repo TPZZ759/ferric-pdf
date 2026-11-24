@@ -699,3 +699,66 @@ fn form_tags_are_cleaned_and_surviving_references_point_at_the_copy() {
     assert!(String::from_utf8(s.decoded().unwrap()).unwrap().contains("Public"));
     assert!(doc.get(ObjRef::new(11, 0)).as_dict().unwrap().contains(b"ActualText"));
 }
+
+#[test]
+fn verify_redaction_receipt_confirms_clean_pdf_and_detects_residuals_and_metadata() {
+    // Build a PDF containing an ABN, email, custom invoice code, Document Info, and Catalog XMP metadata.
+    let mut doc = one_page(
+        b"BT /F1 10 Tf 10 200 Td (ABN 51 824 753 556) Tj 0 -20 Td (user@example.com) Tj 0 -20 Td (Public Summary) Tj ET",
+        "",
+        vec![
+            b"<< /Author (Jane Secret) /Subject (ABN 51 824 753 556) >>".to_vec(),
+            stream("/Type /Metadata /Subtype /XML", b"<x:xmpmeta>user@example.com</x:xmpmeta>"),
+        ],
+    );
+    doc.trailer_mut().set(b"Info".to_vec(), Object::Ref(ObjRef::new(7, 0)));
+    doc.update_dict(doc.root().unwrap(), |d| {
+        d.set(b"Metadata".to_vec(), Object::Ref(ObjRef::new(8, 0)));
+    })
+    .unwrap();
+
+    let targets = vec![
+        patterns::RedactionTarget::Preset(patterns::Pattern::AustralianAbnAcn),
+        patterns::RedactionTarget::Preset(patterns::Pattern::Email),
+        patterns::RedactionTarget::CustomRegex(r"Jane\s+Secret".into()),
+    ];
+
+    // Before redaction: residual matches exist in page_text, info_metadata, and xmp_metadata.
+    let before_bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    let before = verify_redaction(&before_bytes, &targets, true).unwrap();
+    assert!(!before.verified);
+    assert!(!before.metadata_cleaned);
+    assert!(before.residual_matches.iter().any(|m| m.location == "page_text" && m.snippet == "51 824 753 556"));
+    assert!(before.residual_matches.iter().any(|m| m.location == "page_text" && m.snippet == "user@example.com"));
+    assert!(before.residual_matches.iter().any(|m| m.location == "info_metadata" && m.snippet == "Jane Secret"));
+    assert!(before.residual_matches.iter().any(|m| m.location == "xmp_metadata" && m.snippet == "user@example.com"));
+
+    // Mark and apply redactions over lines 1 and 2, leaving "Public Summary" intact.
+    mark(&mut doc, 0, &[[5.0, 194.0, 160.0, 212.0], [5.0, 174.0, 160.0, 192.0]], "REDACTED");
+    apply(&mut doc, None).unwrap();
+
+    // Without stripping metadata yet, metadata_cleaned is false and metadata residuals fail verification.
+    let mid_bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    let mid = verify_redaction(&mid_bytes, &targets, true).unwrap();
+    assert!(!mid.verified);
+    assert!(!mid.metadata_cleaned);
+    assert_eq!(mid.applied_marks, 2);
+    assert_eq!(mid.pages_touched, vec![0]);
+    assert!(!mid.residual_matches.iter().any(|m| m.location == "page_text"), "page text must be clean: {:?}", mid.residual_matches);
+
+    // Now strip metadata and re-save full.
+    sanitize::remove_hidden(&mut doc, &[sanitize::Hidden::Metadata]).unwrap();
+    let clean_bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+    let receipt = verify_redaction(&clean_bytes, &targets, true).unwrap();
+    assert!(receipt.verified, "expected verified receipt, got: {receipt:?}");
+    assert!(receipt.metadata_cleaned);
+    assert!(receipt.residual_matches.is_empty());
+    assert_eq!(receipt.remaining_redact_marks, 0);
+    assert_eq!(receipt.applied_marks, 2);
+    assert_eq!(receipt.pages_touched, vec![0]);
+    assert_eq!(receipt.pages_checked, 1);
+
+    // Invalid custom regex returns an error instead of falsely reporting verified.
+    let bad = verify_redaction(&clean_bytes, &[patterns::RedactionTarget::CustomRegex("[broken".into())], true);
+    assert!(matches!(bad, Err(RedactError::InvalidPattern(_))));
+}

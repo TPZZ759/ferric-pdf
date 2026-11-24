@@ -1,28 +1,49 @@
-//! Search & Redact patterns (Acrobat's Find Text ▸ Patterns): phone numbers, email addresses,
-//! credit card numbers, US Social Security numbers and dates. Each matcher works on a page's
-//! text as characters and returns character ranges; callers map them to glyphs and areas.
+//! Search & Redact patterns (Acrobat's Find Text ▸ Patterns + Australian & custom rules):
+//! phone numbers (international + Australian mobile/landline), email addresses, credit card
+//! numbers (with Luhn validation), Australian ABN/ACN (ATO mod-89 & ASIC mod-10), Australian TFN
+//! (ATO mod-11), US Social Security numbers, dates, Australian BSB & account numbers, plus
+//! literal search and a ReDoS-safe linear-time custom regex engine.
 
 use std::ops::Range;
 
+/// Built-in smart redaction presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pattern {
     Phone,
     Email,
     CreditCard,
+    AustralianAbnAcn,
+    AustralianTfn,
     Ssn,
     Date,
+    BsbAccount,
 }
 
-pub const PATTERNS: [Pattern; 5] = [Pattern::Phone, Pattern::Email, Pattern::CreditCard, Pattern::Ssn, Pattern::Date];
+pub const PATTERNS: [Pattern; 8] = [
+    Pattern::Phone,
+    Pattern::Email,
+    Pattern::CreditCard,
+    Pattern::AustralianAbnAcn,
+    Pattern::AustralianTfn,
+    Pattern::Ssn,
+    Pattern::Date,
+    Pattern::BsbAccount,
+];
 
 impl Pattern {
+    /// Alias for US Social Security Numbers ([`Pattern::Ssn`]).
+    pub const US_SSN: Pattern = Pattern::Ssn;
+
     pub fn label(self) -> &'static str {
         match self {
             Pattern::Phone => "Phone Numbers",
             Pattern::Email => "Email Addresses",
             Pattern::CreditCard => "Credit Cards",
+            Pattern::AustralianAbnAcn => "Australian ABN / ACN",
+            Pattern::AustralianTfn => "Australian Tax File Numbers",
             Pattern::Ssn => "Social Security Numbers",
             Pattern::Date => "Dates",
+            Pattern::BsbAccount => "Australian BSB & Account Numbers",
         }
     }
 
@@ -31,14 +52,54 @@ impl Pattern {
             Pattern::Phone => "phone",
             Pattern::Email => "email",
             Pattern::CreditCard => "credit-card",
+            Pattern::AustralianAbnAcn => "au-abn-acn",
+            Pattern::AustralianTfn => "au-tfn",
             Pattern::Ssn => "ssn",
             Pattern::Date => "date",
+            Pattern::BsbAccount => "bsb-account",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        PATTERNS.into_iter().find(|p| p.id() == id)
+        let lower = id.trim().to_ascii_lowercase();
+        if let Some(p) = PATTERNS.into_iter().find(|p| p.id() == lower) {
+            return Some(p);
+        }
+        match lower.as_str() {
+            "us-ssn" | "us_ssn" => Some(Pattern::Ssn),
+            "abn" | "acn" | "abn-acn" | "au-abn" | "australian-abn-acn" => Some(Pattern::AustralianAbnAcn),
+            "tfn" | "australian-tfn" => Some(Pattern::AustralianTfn),
+            "bsb" | "au-bsb" | "bsb-account-number" => Some(Pattern::BsbAccount),
+            _ => None,
+        }
     }
+}
+
+/// A search or verification target applied during redaction: either a built-in smart preset,
+/// a literal text query, or a custom regular expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedactionTarget {
+    Preset(Pattern),
+    Literal { query: String, case_sensitive: bool, whole_words: bool },
+    CustomRegex(String),
+}
+
+impl RedactionTarget {
+    /// Human-readable description of this target for receipts and diagnostics.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Preset(p) => format!("preset:{}", p.id()),
+            Self::Literal { query, .. } => format!("literal:{query:?}"),
+            Self::CustomRegex(rx) => format!("regex:{rx:?}"),
+        }
+    }
+}
+
+/// Error returned when a custom regular expression is invalid or exceeds safety bounds.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PatternError {
+    #[error("invalid custom regex: {0}")]
+    InvalidRegex(String),
 }
 
 fn digit(c: Option<&char>) -> bool {
@@ -83,19 +144,19 @@ fn phone(s: &[char], i: usize) -> Option<usize> {
         return None;
     }
     let ok = if plus {
-        // E.164: a `+` country code and up to 15 digits in all ("+49 2151 123456").
+        // E.164: a `+` country code and up to 15 digits in all ("+49 2151 123456", "+61 412 345 678").
         (8..=15).contains(&n)
     } else {
-        // North American: 10 digits, 11 with a country code ("(555) 123-4567").
-        let nanp = (10..=11).contains(&n);
-        // National with a trunk 0 and 6–14 more digits ("0211 123456", "01 23 45 67 89").
+        // North American & Australian 10-digit formats: "(555) 123-4567", "0412 345 678", "(02) 9876 5432", "1300 123 456".
+        let ten_or_eleven = (10..=11).contains(&n) && date(s, i).is_none();
+        // National with a trunk 0 and 6–14 more digits ("0211 123456", "01 23 45 67 89", "02 9876 5432").
         // The first group needs two digits so decimals ("0.1234567") don't match, and
         // day-first dates ("01.10.2026") are left to the date pattern.
         let mut digits = run.iter().skip_while(|c| !c.is_ascii_digit());
         let trunk_zero = digits.clone().next() == Some(&'0');
         let lead = digits.by_ref().take_while(|c| c.is_ascii_digit()).count();
         let trunk = trunk_zero && (7..=15).contains(&n) && lead >= 2 && date(s, i).is_none();
-        nanp || trunk
+        ten_or_eleven || trunk
     };
     ok.then_some(end - i)
 }
@@ -137,7 +198,11 @@ fn email(s: &[char], i: usize) -> Option<usize> {
     (domain.contains('.') && tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)).then_some(k - i)
 }
 
-fn luhn(digits: &[u32]) -> bool {
+/// Validate a sequence of decimal digits with the Luhn checksum (ISO/IEC 7812-1).
+pub fn is_valid_luhn(digits: &[u32]) -> bool {
+    if digits.len() < 2 || digits.iter().any(|&d| d > 9) || digits.iter().all(|&d| d == 0) {
+        return false;
+    }
     let sum: u32 = digits
         .iter()
         .rev()
@@ -163,7 +228,240 @@ fn credit_card(s: &[char], i: usize) -> Option<usize> {
         return None;
     }
     let digits: Vec<u32> = s[i..end].iter().filter_map(|c| c.to_digit(10)).collect();
-    luhn(&digits).then_some(end - i)
+    if digits.first().copied().unwrap_or(0) == 0 {
+        return None;
+    }
+    is_valid_luhn(&digits).then_some(end - i)
+}
+
+/// Validate an 11-digit Australian Business Number (ABN) using the official ATO modulus-89 check.
+///
+/// Algorithm: subtract 1 from the first digit (must be 1..=9), multiply each digit by
+/// `[10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19]`, sum, and verify `sum % 89 == 0`.
+pub fn is_valid_abn(digits: &[u32]) -> bool {
+    const WEIGHTS: [u32; 11] = [10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+    if digits.len() != 11 || digits[0] == 0 || digits.iter().any(|&d| d > 9) {
+        return false;
+    }
+    let sum: u32 = digits
+        .iter()
+        .enumerate()
+        .map(|(idx, &d)| {
+            let adjusted = if idx == 0 { d - 1 } else { d };
+            adjusted * WEIGHTS[idx]
+        })
+        .sum();
+    sum.is_multiple_of(89)
+}
+
+/// Validate a 9-digit Australian Company Number (ACN) using the official ASIC modulus-10 check.
+///
+/// Algorithm: multiply the first 8 digits by `[8, 7, 6, 5, 4, 3, 2, 1]`, compute
+/// `check = (10 - (sum % 10)) % 10`, and verify `check == digits[8]`.
+pub fn is_valid_acn(digits: &[u32]) -> bool {
+    const WEIGHTS: [u32; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+    if digits.len() != 9 || digits.iter().any(|&d| d > 9) || digits.iter().all(|&d| d == 0) {
+        return false;
+    }
+    let sum: u32 = digits[..8].iter().zip(WEIGHTS).map(|(&d, w)| d * w).sum();
+    let expected = (10 - (sum % 10)) % 10;
+    digits[8] == expected
+}
+
+/// Validate an 8- or 9-digit Australian Tax File Number (TFN) using the official ATO modulus-11 check.
+pub fn is_valid_tfn(digits: &[u32]) -> bool {
+    if digits.iter().any(|&d| d > 9) || digits.iter().all(|&d| d == 0) {
+        return false;
+    }
+    match digits.len() {
+        9 => {
+            const W9: [u32; 9] = [1, 4, 3, 7, 5, 8, 6, 9, 10];
+            let sum: u32 = digits.iter().zip(W9).map(|(&d, w)| d * w).sum();
+            sum.is_multiple_of(11)
+        }
+        8 => {
+            const W8: [u32; 8] = [10, 7, 8, 4, 6, 3, 5, 1];
+            let sum: u32 = digits.iter().zip(W8).map(|(&d, w)| d * w).sum();
+            sum.is_multiple_of(11)
+        }
+        _ => false,
+    }
+}
+
+/// Collect digit-group lengths (e.g. `"51 824 753 556"` -> `[2, 3, 3, 3]`) for a span of digits and separators.
+fn group_lengths(slice: &[char]) -> Vec<usize> {
+    let mut groups = Vec::new();
+    let mut cur = 0_usize;
+    for &c in slice {
+        if c.is_ascii_digit() {
+            cur += 1;
+        } else if cur > 0 {
+            groups.push(cur);
+            cur = 0;
+        }
+    }
+    if cur > 0 {
+        groups.push(cur);
+    }
+    groups
+}
+
+fn australian_abn_acn(s: &[char], i: usize) -> Option<usize> {
+    if !s[i].is_ascii_digit() || word(i.checked_sub(1).and_then(|p| s.get(p))) {
+        return None;
+    }
+    // Reject numbers prefixed by `+` (international phone numbers).
+    if i.checked_sub(1).and_then(|p| s.get(p)) == Some(&'+') {
+        return None;
+    }
+    let (end, n) = digit_run(s, i, &[' ', '-'], 15);
+    if word(s.get(end)) {
+        return None;
+    }
+    let span = s.get(i..end)?;
+    let digits: Vec<u32> = span.iter().filter_map(|c| c.to_digit(10)).collect();
+    let groups = group_lengths(span);
+    // 11-digit ABN: `XX XXX XXX XXX` (spaces/hyphens) or unseparated `XXXXXXXXXXX`.
+    if n == 11 && (groups == [11] || groups == [2, 3, 3, 3]) && is_valid_abn(&digits) {
+        return Some(end - i);
+    }
+    // 9-digit ACN: `XXX XXX XXX` (spaces/hyphens) or unseparated `XXXXXXXXX`.
+    if n == 9 && (groups == [9] || groups == [3, 3, 3]) && is_valid_acn(&digits) {
+        return Some(end - i);
+    }
+    None
+}
+
+fn australian_tfn(s: &[char], i: usize) -> Option<usize> {
+    if !s[i].is_ascii_digit() || word(i.checked_sub(1).and_then(|p| s.get(p))) {
+        return None;
+    }
+    let (end, n) = digit_run(s, i, &[' ', '-'], 13);
+    if word(s.get(end)) {
+        return None;
+    }
+    let span = s.get(i..end)?;
+    let digits: Vec<u32> = span.iter().filter_map(|c| c.to_digit(10)).collect();
+    let groups = group_lengths(span);
+    // 9-digit TFN: `XXX XXX XXX`, `XXX-XXX-XXX`, or unseparated 9 digits.
+    if n == 9 && (groups == [9] || groups == [3, 3, 3]) && is_valid_tfn(&digits) {
+        return Some(end - i);
+    }
+    // 8-digit legacy TFN: require standard grouping (`XXX XXX XX` or `XX XXX XXX`) to avoid dates/IDs.
+    if n == 8 && (groups == [3, 3, 2] || groups == [2, 3, 3]) && is_valid_tfn(&digits) {
+        return Some(end - i);
+    }
+    None
+}
+
+fn match_ascii_keyword_ci(s: &[char], i: usize, kw: &str) -> Option<usize> {
+    let mut k = i;
+    for expected in kw.chars() {
+        let actual = s.get(k)?.to_ascii_lowercase();
+        if actual != expected {
+            return None;
+        }
+        k += 1;
+    }
+    if word(s.get(k)) {
+        return None;
+    }
+    Some(k)
+}
+
+fn skip_label_sep(s: &[char], mut k: usize) -> usize {
+    while let Some(&c) = s.get(k) {
+        if matches!(c, ' ' | '\t' | ':' | '#' | '.' | '/' | ',') {
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    k
+}
+
+fn parse_account_after(s: &[char], start: usize) -> Option<usize> {
+    let mut k = start;
+    // Skip separator tokens between BSB and account number.
+    let mut saw_sep = false;
+    while let Some(&c) = s.get(k) {
+        if matches!(c, ' ' | '\t' | ',' | '/' | ';' | '|') {
+            saw_sep = true;
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_sep {
+        return None;
+    }
+    // Optional account label: "Account", "Acct", "Acc", optionally followed by "No"/"Number".
+    let mut labelled = false;
+    for kw in ["account", "acct", "acc"] {
+        if let Some(after) = match_ascii_keyword_ci(s, k, kw) {
+            labelled = true;
+            k = skip_label_sep(s, after);
+            for sub in ["number", "no"] {
+                if let Some(after_sub) = match_ascii_keyword_ci(s, k, sub) {
+                    k = skip_label_sep(s, after_sub);
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if !digit(s.get(k)) {
+        return None;
+    }
+    let (end, n) = digit_run(s, k, &[' ', '-'], 14);
+    if word(s.get(end)) {
+        return None;
+    }
+    // Australian bank account numbers are typically 6–10 digits (5–10 when explicitly labelled).
+    let min_digits = if labelled { 5 } else { 6 };
+    if (min_digits..=10).contains(&n) { Some(end) } else { None }
+}
+
+fn bsb_account(s: &[char], i: usize) -> Option<usize> {
+    if word(i.checked_sub(1).and_then(|p| s.get(p))) {
+        return None;
+    }
+    // Form 1: explicitly labelled `BSB[:] DDD-DDD` / `BSB DDD DDD` / `BSB DDDDDD` (+ optional account number).
+    if let Some(after_bsb) = match_ascii_keyword_ci(s, i, "bsb") {
+        let mut k = skip_label_sep(s, after_bsb);
+        for sub in ["number", "no"] {
+            if let Some(after_sub) = match_ascii_keyword_ci(s, k, sub) {
+                k = skip_label_sep(s, after_sub);
+                break;
+            }
+        }
+        if digit(s.get(k)) {
+            let (bsb_end, n) = digit_run(s, k, &['-', ' '], 7);
+            let span = s.get(k..bsb_end)?;
+            let groups = group_lengths(span);
+            if n == 6 && (groups == [3, 3] || groups == [6]) && !word(s.get(bsb_end)) {
+                let final_end = parse_account_after(s, bsb_end).unwrap_or(bsb_end);
+                return Some(final_end - i);
+            }
+        }
+        return None;
+    }
+    // Form 2: standalone Australian BSB `DDD-DDD` (not `00x-xxx`, not part of SSN/phone), plus optional account number.
+    let g3 = |from: usize| (from..from + 3).all(|k| digit(s.get(k)));
+    if g3(i) && s.get(i + 3) == Some(&'-') && g3(i + 4) && !word(s.get(i + 7)) {
+        // Reject when part of a longer hyphenated number like `123-456-7890` or preceded by `-`.
+        if i.checked_sub(1).and_then(|p| s.get(p)) == Some(&'-') || s.get(i + 7) == Some(&'-') {
+            return None;
+        }
+        // Australian BSB bank prefix (first two digits) is 01..=99 (never 00).
+        if s[i] == '0' && s[i + 1] == '0' {
+            return None;
+        }
+        let bsb_end = i + 7;
+        let final_end = parse_account_after(s, bsb_end).unwrap_or(bsb_end);
+        return Some(final_end - i);
+    }
+    None
 }
 
 fn ssn(s: &[char], i: usize) -> Option<usize> {
@@ -283,8 +581,11 @@ pub fn find(pattern: Pattern, text: &[char]) -> Vec<Range<usize>> {
         Pattern::Phone => phone,
         Pattern::Email => email,
         Pattern::CreditCard => credit_card,
+        Pattern::AustralianAbnAcn => australian_abn_acn,
+        Pattern::AustralianTfn => australian_tfn,
         Pattern::Ssn => ssn,
         Pattern::Date => date,
+        Pattern::BsbAccount => bsb_account,
     };
     let mut out = Vec::new();
     let mut i = 0;
@@ -298,6 +599,576 @@ pub fn find(pattern: Pattern, text: &[char]) -> Vec<Range<usize>> {
         }
     }
     out
+}
+
+/// Character ranges of `text` matching literal `query`.
+pub fn find_literal(query: &str, text: &[char], case_sensitive: bool, whole_words: bool) -> Vec<Range<usize>> {
+    let needle: Vec<char> = query.chars().collect();
+    if needle.is_empty() || needle.len() > text.len() {
+        return Vec::new();
+    }
+    let eq = |a: char, b: char| if case_sensitive { a == b } else { fold(a) == fold(b) };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= text.len() {
+        let matched = needle.iter().enumerate().all(|(k, &nc)| eq(text[i + k], nc));
+        if matched {
+            let boundary_ok = !whole_words || (!word(i.checked_sub(1).and_then(|p| text.get(p))) && !word(text.get(i + needle.len())));
+            if boundary_ok {
+                out.push(i..i + needle.len());
+                i += needle.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Character ranges of `text` matching `target` (preset, literal, or custom regex).
+pub fn find_target(target: &RedactionTarget, text: &[char]) -> Result<Vec<Range<usize>>, PatternError> {
+    match target {
+        RedactionTarget::Preset(p) => Ok(find(*p, text)),
+        RedactionTarget::Literal { query, case_sensitive, whole_words } => Ok(find_literal(query, text, *case_sensitive, *whole_words)),
+        RedactionTarget::CustomRegex(pattern) => find_regex(pattern, text),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded linear-time Thompson NFA regex engine (ReDoS-proof, zero dependencies)
+// ---------------------------------------------------------------------------
+
+const MAX_REGEX_CHARS: usize = 4096;
+const MAX_NFA_STATES: usize = 4096;
+const MAX_REPEAT_BOUND: usize = 256;
+
+#[derive(Clone, Debug)]
+enum CharPred {
+    Literal(char, bool), // (char, case_insensitive)
+    Any,
+    Digit(bool), // true = \d, false = \D
+    Word(bool),  // true = \w, false = \W
+    Space(bool), // true = \s, false = \S
+    Class { negated: bool, items: Vec<ClassItem>, case_insensitive: bool },
+}
+
+#[derive(Clone, Debug)]
+enum ClassItem {
+    Single(char),
+    Range(char, char),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+}
+
+impl CharPred {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            Self::Literal(target, ci) => {
+                if *ci {
+                    fold(c) == fold(*target)
+                } else {
+                    c == *target
+                }
+            }
+            Self::Any => c != '\n',
+            Self::Digit(pos) => c.is_ascii_digit() == *pos,
+            Self::Word(pos) => (c.is_alphanumeric() || c == '_') == *pos,
+            Self::Space(pos) => c.is_whitespace() == *pos,
+            Self::Class { negated, items, case_insensitive } => {
+                let hit = items.iter().any(|item| match item {
+                    ClassItem::Single(t) => {
+                        if *case_insensitive {
+                            fold(c) == fold(*t)
+                        } else {
+                            c == *t
+                        }
+                    }
+                    ClassItem::Range(lo, hi) => {
+                        if *case_insensitive {
+                            let fc = fold(c);
+                            fc >= fold(*lo) && fc <= fold(*hi)
+                        } else {
+                            c >= *lo && c <= *hi
+                        }
+                    }
+                    ClassItem::Digit(p) => c.is_ascii_digit() == *p,
+                    ClassItem::Word(p) => (c.is_alphanumeric() || c == '_') == *p,
+                    ClassItem::Space(p) => c.is_whitespace() == *p,
+                });
+                hit != *negated
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Anchor {
+    Start,
+    End,
+    WordBoundary,
+    NonWordBoundary,
+}
+
+impl Anchor {
+    fn matches(self, text: &[char], pos: usize) -> bool {
+        let is_w = |idx: Option<usize>| idx.and_then(|i| text.get(i)).is_some_and(|c| c.is_alphanumeric() || *c == '_');
+        match self {
+            Self::Start => pos == 0 || text.get(pos.wrapping_sub(1)) == Some(&'\n'),
+            Self::End => pos == text.len() || text.get(pos) == Some(&'\n'),
+            Self::WordBoundary => is_w(pos.checked_sub(1)) != is_w(Some(pos)),
+            Self::NonWordBoundary => is_w(pos.checked_sub(1)) == is_w(Some(pos)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Expr {
+    Empty,
+    Char(CharPred),
+    Anchor(Anchor),
+    Seq(Vec<Expr>),
+    Alt(Vec<Expr>),
+    Repeat { inner: Box<Expr>, min: usize, max: Option<usize> },
+}
+
+struct RegexParser<'a> {
+    src: &'a [char],
+    pos: usize,
+    case_insensitive: bool,
+}
+
+impl<'a> RegexParser<'a> {
+    fn peek(&self) -> Option<char> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn parse_alt(&mut self) -> Result<Expr, PatternError> {
+        let mut branches = vec![self.parse_seq()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.parse_seq()?);
+        }
+        if branches.len() == 1 { Ok(branches.pop().unwrap_or(Expr::Empty)) } else { Ok(Expr::Alt(branches)) }
+    }
+
+    fn parse_seq(&mut self) -> Result<Expr, PatternError> {
+        let mut items = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == ')' || c == '|' {
+                break;
+            }
+            if let Some(atom) = self.parse_atom()? {
+                let quantified = self.parse_quantifier(atom)?;
+                items.push(quantified);
+            }
+        }
+        match items.len() {
+            0 => Ok(Expr::Empty),
+            1 => Ok(items.pop().unwrap_or(Expr::Empty)),
+            _ => Ok(Expr::Seq(items)),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<Option<Expr>, PatternError> {
+        let Some(c) = self.next() else { return Ok(None) };
+        match c {
+            '*' | '+' | '?' => Err(PatternError::InvalidRegex(format!("unexpected quantifier '{c}'"))),
+            '.' => Ok(Some(Expr::Char(CharPred::Any))),
+            '^' => Ok(Some(Expr::Anchor(Anchor::Start))),
+            '$' => Ok(Some(Expr::Anchor(Anchor::End))),
+            '\\' => Ok(Some(self.parse_escape()?)),
+            '[' => Ok(Some(self.parse_class()?)),
+            '(' => {
+                let saved_ci = self.case_insensitive;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                    match self.peek() {
+                        Some(':') => {
+                            self.pos += 1;
+                        }
+                        Some('i') => {
+                            self.pos += 1;
+                            if self.peek() == Some(')') {
+                                self.pos += 1;
+                                self.case_insensitive = true;
+                                return Ok(None);
+                            }
+                            if self.peek() == Some(':') {
+                                self.pos += 1;
+                                self.case_insensitive = true;
+                            } else {
+                                return Err(PatternError::InvalidRegex("unsupported group flag".into()));
+                            }
+                        }
+                        Some('-') if self.src.get(self.pos + 1) == Some(&'i') => {
+                            self.pos += 2;
+                            if self.peek() == Some(')') {
+                                self.pos += 1;
+                                self.case_insensitive = false;
+                                return Ok(None);
+                            }
+                            if self.peek() == Some(':') {
+                                self.pos += 1;
+                                self.case_insensitive = false;
+                            } else {
+                                return Err(PatternError::InvalidRegex("unsupported group flag".into()));
+                            }
+                        }
+                        _ => return Err(PatternError::InvalidRegex("unsupported '(?...)' group".into())),
+                    }
+                }
+                let inner = self.parse_alt()?;
+                if self.next() != Some(')') {
+                    return Err(PatternError::InvalidRegex("unclosed '('".into()));
+                }
+                self.case_insensitive = saved_ci;
+                Ok(Some(inner))
+            }
+            lit => Ok(Some(Expr::Char(CharPred::Literal(lit, self.case_insensitive)))),
+        }
+    }
+
+    fn parse_escape(&mut self) -> Result<Expr, PatternError> {
+        let Some(c) = self.next() else {
+            return Err(PatternError::InvalidRegex("trailing backslash".into()));
+        };
+        Ok(match c {
+            'd' => Expr::Char(CharPred::Digit(true)),
+            'D' => Expr::Char(CharPred::Digit(false)),
+            'w' => Expr::Char(CharPred::Word(true)),
+            'W' => Expr::Char(CharPred::Word(false)),
+            's' => Expr::Char(CharPred::Space(true)),
+            'S' => Expr::Char(CharPred::Space(false)),
+            'b' => Expr::Anchor(Anchor::WordBoundary),
+            'B' => Expr::Anchor(Anchor::NonWordBoundary),
+            'n' => Expr::Char(CharPred::Literal('\n', false)),
+            'r' => Expr::Char(CharPred::Literal('\r', false)),
+            't' => Expr::Char(CharPred::Literal('\t', false)),
+            other => Expr::Char(CharPred::Literal(other, self.case_insensitive)),
+        })
+    }
+
+    fn parse_class(&mut self) -> Result<Expr, PatternError> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut items = Vec::new();
+        let mut first = true;
+        while let Some(c) = self.next() {
+            if c == ']' && !first {
+                return Ok(Expr::Char(CharPred::Class { negated, items, case_insensitive: self.case_insensitive }));
+            }
+            first = false;
+            let item = if c == '\\' {
+                let Some(esc) = self.next() else {
+                    return Err(PatternError::InvalidRegex("trailing backslash in character class".into()));
+                };
+                match esc {
+                    'd' => ClassItem::Digit(true),
+                    'D' => ClassItem::Digit(false),
+                    'w' => ClassItem::Word(true),
+                    'W' => ClassItem::Word(false),
+                    's' => ClassItem::Space(true),
+                    'S' => ClassItem::Space(false),
+                    'n' => ClassItem::Single('\n'),
+                    'r' => ClassItem::Single('\r'),
+                    't' => ClassItem::Single('\t'),
+                    other => ClassItem::Single(other),
+                }
+            } else {
+                ClassItem::Single(c)
+            };
+            if let ClassItem::Single(lo) = item
+                && self.peek() == Some('-')
+                && self.src.get(self.pos + 1).is_some_and(|&hi| hi != ']')
+            {
+                self.pos += 1; // consume '-'
+                let Some(raw_hi) = self.next() else {
+                    return Err(PatternError::InvalidRegex("unclosed character class".into()));
+                };
+                let hi = if raw_hi == '\\' {
+                    self.next().ok_or_else(|| PatternError::InvalidRegex("trailing backslash in range".into()))?
+                } else {
+                    raw_hi
+                };
+                if lo > hi {
+                    return Err(PatternError::InvalidRegex(format!("invalid character range '{lo}-{hi}'")));
+                }
+                items.push(ClassItem::Range(lo, hi));
+            } else {
+                items.push(item);
+            }
+        }
+        Err(PatternError::InvalidRegex("unclosed '['".into()))
+    }
+
+    fn parse_quantifier(&mut self, atom: Expr) -> Result<Expr, PatternError> {
+        let quant = match self.peek() {
+            Some('*') => {
+                self.pos += 1;
+                Some((0, None))
+            }
+            Some('+') => {
+                self.pos += 1;
+                Some((1, None))
+            }
+            Some('?') => {
+                self.pos += 1;
+                Some((0, Some(1)))
+            }
+            Some('{') => self.parse_brace_quantifier()?,
+            _ => None,
+        };
+        let Some((min, max)) = quant else { return Ok(atom) };
+        // Optional non-greedy `?` modifier accepted without error.
+        if self.peek() == Some('?') {
+            self.pos += 1;
+        }
+        if min > MAX_REPEAT_BOUND || max.is_some_and(|m| m > MAX_REPEAT_BOUND || m < min) {
+            return Err(PatternError::InvalidRegex("quantifier bounds invalid or too large".into()));
+        }
+        Ok(Expr::Repeat { inner: Box::new(atom), min, max })
+    }
+
+    fn parse_brace_quantifier(&mut self) -> Result<Option<(usize, Option<usize>)>, PatternError> {
+        let save = self.pos;
+        self.pos += 1; // '{'
+        let min_start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == min_start {
+            self.pos = save;
+            return Ok(None);
+        }
+        let min_str: String = self.src[min_start..self.pos].iter().collect();
+        let Ok(min) = min_str.parse::<usize>() else {
+            return Err(PatternError::InvalidRegex("quantifier count overflow".into()));
+        };
+        let max = match self.peek() {
+            Some('}') => {
+                self.pos += 1;
+                Some(min)
+            }
+            Some(',') => {
+                self.pos += 1;
+                if self.peek() == Some('}') {
+                    self.pos += 1;
+                    None
+                } else {
+                    let max_start = self.pos;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                    if self.pos == max_start || self.next() != Some('}') {
+                        self.pos = save;
+                        return Ok(None);
+                    }
+                    let max_str: String = self.src[max_start..self.pos - 1].iter().collect();
+                    let Ok(m) = max_str.parse::<usize>() else {
+                        return Err(PatternError::InvalidRegex("quantifier max overflow".into()));
+                    };
+                    Some(m)
+                }
+            }
+            _ => {
+                self.pos = save;
+                return Ok(None);
+            }
+        };
+        Ok(Some((min, max)))
+    }
+}
+
+enum NfaState {
+    Char(CharPred, usize),
+    Anchor(Anchor, usize),
+    Split(usize, usize),
+    Jump(usize),
+    Match,
+}
+
+struct NfaBuilder {
+    states: Vec<NfaState>,
+}
+
+impl NfaBuilder {
+    fn push(&mut self, state: NfaState) -> Result<usize, PatternError> {
+        if self.states.len() >= MAX_NFA_STATES {
+            return Err(PatternError::InvalidRegex("regex exceeds maximum NFA state limit".into()));
+        }
+        let id = self.states.len();
+        self.states.push(state);
+        Ok(id)
+    }
+
+    /// Compile `expr` into an NFA fragment `(entry, exit_jump_placeholder)` where the exit jumps to `next`.
+    fn compile(&mut self, expr: &Expr, next: usize) -> Result<usize, PatternError> {
+        match expr {
+            Expr::Empty => Ok(next),
+            Expr::Char(pred) => self.push(NfaState::Char(pred.clone(), next)),
+            Expr::Anchor(a) => self.push(NfaState::Anchor(*a, next)),
+            Expr::Seq(items) => {
+                let mut cur = next;
+                for item in items.iter().rev() {
+                    cur = self.compile(item, cur)?;
+                }
+                Ok(cur)
+            }
+            Expr::Alt(branches) => {
+                let mut iter = branches.iter().rev();
+                let Some(last) = iter.next() else { return Ok(next) };
+                let mut cur = self.compile(last, next)?;
+                for branch in iter {
+                    let left = self.compile(branch, next)?;
+                    cur = self.push(NfaState::Split(left, cur))?;
+                }
+                Ok(cur)
+            }
+            Expr::Repeat { inner, min, max } => {
+                // Build tail first: either unbounded loop (`*`) or `max - min` optional copies.
+                let mut tail = match max {
+                    None => {
+                        let split_id = self.push(NfaState::Jump(next))?;
+                        let body = self.compile(inner, split_id)?;
+                        self.states[split_id] = NfaState::Split(body, next);
+                        split_id
+                    }
+                    Some(m) => {
+                        let mut cur = next;
+                        for _ in 0..m.saturating_sub(*min) {
+                            let body = self.compile(inner, cur)?;
+                            cur = self.push(NfaState::Split(body, cur))?;
+                        }
+                        cur
+                    }
+                };
+                for _ in 0..*min {
+                    tail = self.compile(inner, tail)?;
+                }
+                Ok(tail)
+            }
+        }
+    }
+}
+
+struct CompiledRegex {
+    states: Vec<NfaState>,
+    start: usize,
+}
+
+impl CompiledRegex {
+    fn compile(pattern: &str) -> Result<Self, PatternError> {
+        let chars: Vec<char> = pattern.chars().collect();
+        if chars.is_empty() {
+            return Err(PatternError::InvalidRegex("pattern must not be empty".into()));
+        }
+        if chars.len() > MAX_REGEX_CHARS {
+            return Err(PatternError::InvalidRegex(format!("pattern exceeds {MAX_REGEX_CHARS} characters")));
+        }
+        let mut parser = RegexParser { src: &chars, pos: 0, case_insensitive: false };
+        let expr = parser.parse_alt()?;
+        if parser.pos != chars.len() {
+            return Err(PatternError::InvalidRegex(format!("unexpected '{}' at position {}", chars[parser.pos], parser.pos)));
+        }
+        let mut builder = NfaBuilder { states: Vec::new() };
+        let accept = builder.push(NfaState::Match)?;
+        let start = builder.compile(&expr, accept)?;
+        Ok(Self { states: builder.states, start })
+    }
+
+    /// Run Thompson NFA simulation starting at `start_pos`, returning the longest match end index.
+    fn longest_match_at(&self, text: &[char], start_pos: usize) -> Option<usize> {
+        let n = self.states.len();
+        let mut gen_mark = vec![0_u32; n];
+        let mut gen_id = 1_u32;
+        let mut current: Vec<usize> = Vec::new();
+        let mut next: Vec<usize> = Vec::new();
+
+        let add_closure = |seed: usize, pos: usize, gen_id: u32, gen_mark: &mut [u32], out: &mut Vec<usize>| {
+            let mut stack = vec![seed];
+            while let Some(s) = stack.pop() {
+                if gen_mark[s] == gen_id {
+                    continue;
+                }
+                gen_mark[s] = gen_id;
+                match &self.states[s] {
+                    NfaState::Split(a, b) => {
+                        stack.push(*b);
+                        stack.push(*a);
+                    }
+                    NfaState::Jump(target) => stack.push(*target),
+                    NfaState::Anchor(anchor, target) => {
+                        if anchor.matches(text, pos) {
+                            stack.push(*target);
+                        }
+                    }
+                    NfaState::Char(_, _) | NfaState::Match => out.push(s),
+                }
+            }
+        };
+
+        add_closure(self.start, start_pos, gen_id, &mut gen_mark, &mut current);
+        let mut best_end: Option<usize> = if current.iter().any(|&s| matches!(self.states[s], NfaState::Match)) { Some(start_pos) } else { None };
+
+        for pos in start_pos..text.len() {
+            if current.is_empty() {
+                break;
+            }
+            let ch = text[pos];
+            gen_id = gen_id.wrapping_add(1);
+            if gen_id == 0 {
+                gen_mark.fill(0);
+                gen_id = 1;
+            }
+            next.clear();
+            for &s in &current {
+                if let NfaState::Char(pred, target) = &self.states[s]
+                    && pred.matches(ch)
+                {
+                    add_closure(*target, pos + 1, gen_id, &mut gen_mark, &mut next);
+                }
+            }
+            if next.iter().any(|&s| matches!(self.states[s], NfaState::Match)) {
+                best_end = Some(pos + 1);
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        best_end
+    }
+
+    fn find_all(&self, text: &[char]) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < text.len() {
+            match self.longest_match_at(text, i) {
+                Some(end) if end > i => {
+                    out.push(i..end);
+                    i = end;
+                }
+                _ => i += 1,
+            }
+        }
+        out
+    }
+}
+
+/// Find non-overlapping character ranges in `text` matching a custom regular expression.
+///
+/// Uses a bounded linear-time Thompson NFA engine (guaranteed free of catastrophic backtracking).
+pub fn find_regex(regex: &str, text: &[char]) -> Result<Vec<Range<usize>>, PatternError> {
+    let compiled = CompiledRegex::compile(regex)?;
+    Ok(compiled.find_all(text))
 }
 
 /// The most entries a word list keeps (Find Text ▸ Multiple words or phrases).
@@ -348,6 +1219,14 @@ mod tests {
             found(Pattern::Phone, "+44 20 7946 0018, +33 1 23 45 67 89, +49 (0) 2151 123456, (0211) 123456, 030 12345678, 01 23 45 67 89"),
             ["+44 20 7946 0018", "+33 1 23 45 67 89", "+49 (0) 2151 123456", "(0211) 123456", "030 12345678", "01 23 45 67 89"]
         );
+        // Australian mobile (`04xx xxx xxx`, `+61 4xx xxx xxx`), landlines (`(02) xxxx xxxx`, `03 xxxx xxxx`), and 1300/1800.
+        assert_eq!(
+            found(
+                Pattern::Phone,
+                "Mob 0412 345 678, alt 0499-888-777, intl +61 412 345 678, Syd (02) 9876 5432, Melb (03) 9012-3456, Bris 07 3123 4567, support 1300 650 123"
+            ),
+            ["0412 345 678", "0499-888-777", "+61 412 345 678", "(02) 9876 5432", "(03) 9012-3456", "07 3123 4567", "1300 650 123"]
+        );
         // Not phone numbers: day-first dates, decimals, unseparated, too short or too long.
         assert_eq!(
             found(
@@ -381,8 +1260,58 @@ mod tests {
     #[test]
     fn credit_cards_need_a_valid_checksum() {
         assert_eq!(
-            found(Pattern::CreditCard, "Visa 4111 1111 1111 1111, bad 4111 1111 1111 1112, amex 3782-822463-10005"),
+            found(
+                Pattern::CreditCard,
+                "Visa 4111 1111 1111 1111, bad 4111 1111 1111 1112, amex 3782-822463-10005, zeroes 0000 0000 0000 0000, invoice 9876 5432 1098 7654"
+            ),
             ["4111 1111 1111 1111", "3782-822463-10005"]
+        );
+        assert!(is_valid_luhn(&[4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]));
+        assert!(!is_valid_luhn(&[4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2]));
+        assert!(!is_valid_luhn(&[0; 16]));
+    }
+
+    #[test]
+    fn australian_abn_and_acn_use_real_checksums() {
+        // Official ATO example ABNs: 51 824 753 556 and 53 004 085 616.
+        // Official ASIC example ACNs: 004 085 616 and 005 749 986.
+        // Invalid ABNs/ACNs differ by 1 in the check digit and must be rejected.
+        assert_eq!(
+            found(
+                Pattern::AustralianAbnAcn,
+                "ABN 51 824 753 556, invalid ABN 51 824 753 557, compact 53004085616, ACN 004 085 616, bad ACN 004 085 615, dashed 005-749-986, zeros 000 000 000"
+            ),
+            ["51 824 753 556", "53004085616", "004 085 616", "005-749-986"]
+        );
+        assert!(is_valid_abn(&[5, 1, 8, 2, 4, 7, 5, 3, 5, 5, 6]));
+        assert!(!is_valid_abn(&[5, 1, 8, 2, 4, 7, 5, 3, 5, 5, 5]));
+        assert!(!is_valid_abn(&[0, 1, 8, 2, 4, 7, 5, 3, 5, 5, 6]));
+        assert!(is_valid_acn(&[0, 0, 4, 0, 8, 5, 6, 1, 6]));
+        assert!(!is_valid_acn(&[0, 0, 4, 0, 8, 5, 6, 1, 7]));
+        assert!(!is_valid_acn(&[0; 9]));
+    }
+
+    #[test]
+    fn australian_tfn_uses_ato_mod11_checksum() {
+        // Valid 9-digit TFN: 865 414 088 (sum = 264 = 11 * 24).
+        // Valid 8-digit legacy TFN: 371 186 29 (sum = 176 = 11 * 16).
+        assert_eq!(
+            found(Pattern::AustralianTfn, "TFN 865 414 088, invalid 865 414 089, legacy 371 186 29, plain8 37118629, compact 865414088"),
+            ["865 414 088", "371 186 29", "865414088"]
+        );
+        assert!(is_valid_tfn(&[8, 6, 5, 4, 1, 4, 0, 8, 8]));
+        assert!(!is_valid_tfn(&[8, 6, 5, 4, 1, 4, 0, 8, 7]));
+        assert!(is_valid_tfn(&[3, 7, 1, 1, 8, 6, 2, 9]));
+    }
+
+    #[test]
+    fn australian_bsb_and_account_numbers() {
+        assert_eq!(
+            found(
+                Pattern::BsbAccount,
+                "Pay to BSB: 062-000 Acc: 1234 5678 or standalone 082-057 98765432, branch 012-345; not SSN 123-45-6789 or 001-234 or 555-123-4567"
+            ),
+            ["BSB: 062-000 Acc: 1234 5678", "082-057 98765432", "012-345"]
         );
     }
 
@@ -392,6 +1321,10 @@ mod tests {
             found(Pattern::Ssn, "SSN 123-45-6789 and 123 45 6789; invalid 000-12-3456, 666-12-3456, 912-12-3456, 1234-56-7890"),
             ["123-45-6789", "123 45 6789"]
         );
+        assert_eq!(Pattern::from_id("us-ssn"), Some(Pattern::US_SSN));
+        assert_eq!(Pattern::from_id("abn"), Some(Pattern::AustralianAbnAcn));
+        assert_eq!(Pattern::from_id("tfn"), Some(Pattern::AustralianTfn));
+        assert_eq!(Pattern::from_id("bsb"), Some(Pattern::BsbAccount));
     }
 
     #[test]
@@ -427,6 +1360,29 @@ mod tests {
         );
         // "Mai" alone, a dotted day without a month and an unknown word are not dates.
         assert_eq!(found(Pattern::Date, "Mai 2024, Kapitel 5. Absatz 2024, 5 Oktoberfest 2024"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn custom_regex_and_literal_search_work_and_resist_redos() {
+        let chars: Vec<char> = "Invoice INV-2026-0042 and inv-2026-9999; ClientID: ABC_123".chars().collect();
+        let rx_hits: Vec<String> = find_regex(r"(?i)\bINV-\d{4}-\d{4}\b", &chars).unwrap().into_iter().map(|r| chars[r].iter().collect()).collect();
+        assert_eq!(rx_hits, ["INV-2026-0042", "inv-2026-9999"]);
+
+        let lit_hits: Vec<String> = find_literal("inv-2026", &chars, false, false).into_iter().map(|r| chars[r].iter().collect()).collect();
+        assert_eq!(lit_hits, ["INV-2026", "inv-2026"]);
+
+        let whole_hits: Vec<String> = find_literal("INV", &chars, true, true).into_iter().map(|r| chars[r].iter().collect()).collect();
+        assert_eq!(whole_hits, ["INV"]);
+
+        // Classic ReDoS pattern runs in linear time without stalling.
+        let evil: Vec<char> = format!("{}!", "a".repeat(60)).chars().collect();
+        assert!(find_regex("(a+)+b", &evil).unwrap().is_empty());
+
+        // Malformed regexes return clean errors instead of panicking.
+        assert!(find_regex("", &chars).is_err());
+        assert!(find_regex("[unclosed", &chars).is_err());
+        assert!(find_regex("(unclosed", &chars).is_err());
+        assert!(find_regex("a{9999}", &chars).is_err());
     }
 
     #[test]
