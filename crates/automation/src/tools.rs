@@ -1320,6 +1320,98 @@ pub fn tools() -> Vec<ToolDef> {
             .ro().with(schema(json!({"doc":doc()}), &[])),
         t("render_preview", "Render a preview", "Render a PNG bounded by max_side (default 1024), without changing or saving the document. Page defaults to 1; doc may be omitted when exactly one document is open.")
             .ro().with(schema(json!({"doc":doc(),"page":{"type":"integer","minimum":1},"max_side":{"type":"integer","minimum":1,"maximum":4096}}), &[])),
+        t("gui_status", "Live PdfCraft GUI status", "Check whether the PdfCraft desktop app is live on loopback and return open tabs, active document, page, zoom, mode, panels and window size.")
+            .ro().with(schema(json!({"control_file":{"type":"string"}}), &[])),
+        t("gui_open", "Open PDF in live GUI", "Open a PDF in the running PdfCraft window and optionally jump to page, zoom/fit, panel or mode.")
+            .with(schema(json!({
+                "path": path_arg(),
+                "page": {"type":"integer","minimum":1},
+                "zoom": {"type":"number","minimum":8,"maximum":6400},
+                "fit": {"type":"string","enum":["width","page","visible","actual"]},
+                "panel": {"type":"string","enum":["search","pages","bookmarks","comments","fields","layers","attachments","signatures","accessibility","tags","compare","none"]},
+                "mode": {"type":"string","enum":["all","read","edit","convert","sign"]},
+                "control_file": {"type":"string"}
+            }), &["path"])),
+        t("gui_navigate", "Navigate live GUI", "Drive the running PdfCraft window: switch tab (0-based index or filename), jump to 1-based page, set zoom/fit/layout, open a panel, switch mode, or run find.")
+            .with(schema(json!({
+                "tab": {"description":"0-based tab index or filename/title substring."},
+                "page": {"type":"integer","minimum":1},
+                "zoom": {"type":"number","minimum":8,"maximum":6400},
+                "fit": {"type":"string","enum":["width","page","visible","actual"]},
+                "layout": {"type":"string","enum":["single","continuous","two-up","two-page"]},
+                "panel": {"type":"string","enum":["search","pages","bookmarks","comments","fields","layers","attachments","signatures","accessibility","tags","compare","none"]},
+                "mode": {"type":"string","enum":["all","read","edit","convert","sign"]},
+                "find": {"type":"string","minLength":1},
+                "control_file": {"type":"string"}
+            }), &[])),
+        t("gui_command", "Run live GUI command", "Execute a PdfCraft command id in the running desktop window (e.g. view.theme.dark, edit.find, ui.dock).")
+            .with(schema(json!({
+                "id": {"type":"string","minLength":1},
+                "params": {"type":"object"},
+                "control_file": {"type":"string"}
+            }), &["id"])),
+        t("gui_screenshot", "Capture live GUI screenshot", "Return a bounded PNG screenshot of the live PdfCraft window or an optional [x0, y0, x1, y1] point region.")
+            .ro().with(schema(json!({
+                "region": {"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},
+                "max_side": {"type":"integer","minimum":64,"maximum":4096},
+                "control_file": {"type":"string"}
+            }), &[])),
+        t("gui_inspect", "Inspect live GUI widgets", "Inspect AccessKit widgets in the live PdfCraft window by optional query, role, focused state and limit.")
+            .ro().with(schema(json!({
+                "query": {"type":"string"},
+                "role": {"type":"string"},
+                "focused": {"type":"boolean"},
+                "limit": {"type":"integer","minimum":1,"maximum":500},
+                "control_file": {"type":"string"}
+            }), &[])),
+        t("gui_click", "Click live GUI widget or point", "Click a widget by AccessKit id or label, or click [x, y] points in the running PdfCraft window.")
+            .with(schema(json!({
+                "id": {"type":"string"},
+                "label": {"type":"string"},
+                "x": {"type":"number"},
+                "y": {"type":"number"},
+                "button": {"type":"string","enum":["primary","secondary","middle"]},
+                "count": {"type":"integer","minimum":1,"maximum":3},
+                "modifiers": {"type":"array","items":{"type":"string"}},
+                "control_file": {"type":"string"}
+            }), &[])),
+        t("gui_type", "Type text or key in live GUI", "Send text and/or a key press (e.g. Enter, Escape, F5) with optional modifiers to the focused PdfCraft widget.")
+            .with(schema(json!({
+                "text": {"type":"string"},
+                "key": {"type":"string"},
+                "modifiers": {"type":"array","items":{"type":"string"}},
+                "control_file": {"type":"string"}
+            }), &[])),
+        t("gui_reload_active", "Reload active PDF in live GUI", "Reload the active clean tab from disk (after headless doc_save) while preserving page and zoom.")
+            .with(schema(json!({
+                "path": path_arg(),
+                "preserve_view": {"type":"boolean"},
+                "control_file": {"type":"string"}
+            }), &[])),
+        t("folder_search", "Search PDFs in folder", "Recursively search a directory of PDFs in parallel and return {path, file_name, page, snippet, match_count} matches ready for gui_open.")
+            .ro().with(schema(json!({
+                "folder": {"type":"string"},
+                "query": {"type":"string","minLength":1},
+                "max_depth": {"type":"integer","minimum":0,"maximum":64},
+                "max_files": {"type":"integer","minimum":1,"maximum":10000},
+                "max_matches": {"type":"integer","minimum":1,"maximum":5000},
+                "case_sensitive": {"type":"boolean"},
+                "whole_word": {"type":"boolean"},
+                "glob": {"type":"string"}
+            }), &["folder", "query"])),
+        t("table_extract", "Extract structured tables", "Deterministically extract tables from native or OCR'd PDF pages into json, csv or markdown using word geometry and ruling lines.")
+            .ro().with(schema(json!({
+                "doc": doc(),
+                "path": path_arg(),
+                "password": {"type":"string"},
+                "pages": pages("to scan (default: all)"),
+                "format": {"type":"string","enum":["json","csv","markdown"]},
+                "min_rows": {"type":"integer","minimum":1,"maximum":100},
+                "min_cols": {"type":"integer","minimum":2,"maximum":50},
+                "row_tolerance": {"type":"number","minimum":1,"maximum":50},
+                "col_gap": {"type":"number","minimum":2,"maximum":200},
+                "rect": {"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}
+            }), &[])),
     ]
 }
 

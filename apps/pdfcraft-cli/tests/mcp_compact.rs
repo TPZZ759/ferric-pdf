@@ -53,13 +53,130 @@ fn mcp_rejects_unknown_options_before_starting_the_server() {
 fn compact_flag_shortens_the_tool_list() {
     let full = listed_tools(&[]);
     let compact = listed_tools(&["--compact"]);
-    assert_eq!(compact.len(), 17, "{compact:?}");
+    assert_eq!(compact.len(), pdfcraft_automation::mcp::COMPACT_CORE_TOOLS.len() + 2, "{compact:?}");
+    for core in ["gui_status", "gui_open", "gui_navigate", "gui_screenshot", "gui_reload_active", "folder_search", "table_extract"] {
+        assert!(compact.iter().any(|n| n == core), "compact list missing {core}: {compact:?}");
+    }
     assert!(compact.iter().any(|n| n == "tool_search") && compact.iter().any(|n| n == "tool_call"));
     assert!(compact.iter().all(|n| full.contains(n) || n == "tool_search" || n == "tool_call"));
     assert!(full.len() > 100 && !full.iter().any(|n| n == "tool_search"), "{} tools", full.len());
     // The flag can sit on either side of --root.
     assert_eq!(listed_tools(&["--root", ".", "--compact"]), compact);
     assert_eq!(listed_tools(&["--compact", "--root", "."]), compact);
+}
+
+#[test]
+fn install_mcp_print_and_safe_config_merge_work() {
+    let out = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli")).args(["install-mcp", "--target", "print"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(printed["mcpServers"]["pdfcraft"]["command"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(printed["mcpServers"]["pdfcraft"]["args"], json!(["mcp", "--compact"]));
+
+    // Safe merge into an existing config file preserves unrelated servers and respects --dry-run.
+    let dir = std::env::temp_dir().join(format!("pdfcraft-cli-install-mcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("mcp_config.json");
+    let original = r#"{ "mcpServers": { "other": { "command": "other-bin" } } }"#;
+    std::fs::write(&cfg, original).unwrap();
+
+    let dry = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+        .args(["install-mcp", "--target", "antigravity", "--config"])
+        .arg(&cfg)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original, "--dry-run must not modify file");
+
+    let applied =
+        Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli")).args(["install-mcp", "--target", "antigravity", "--config"]).arg(&cfg).output().unwrap();
+    assert!(applied.status.success(), "{}", String::from_utf8_lossy(&applied.stderr));
+    let merged: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(merged["mcpServers"]["other"]["command"], "other-bin");
+    assert_eq!(merged["mcpServers"]["pdfcraft"]["args"], json!(["mcp", "--compact"]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_search_folder_extract_tables_and_batch_scan_work_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-cli-ai-interop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let in_dir = dir.join("in");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    // Real 1-page PDF containing a 2-column table and searchable text.
+    let stream = "BT /F1 11 Tf 40 700 Td (Vendor) Tj ET\nBT /F1 11 Tf 220 700 Td (Total) Tj ET\n\
+                  BT /F1 11 Tf 40 676 Td (ACME Corp) Tj ET\nBT /F1 11 Tf 220 676 Td ($99.50) Tj ET\n";
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let sample_pdf = in_dir.join("acme-invoice.pdf");
+    std::fs::write(&sample_pdf, &pdf).unwrap();
+
+    // 1. search-folder --json
+    let search = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+        .args(["search-folder"])
+        .arg(&in_dir)
+        .args(["acme", "--json", "--max-matches", "10"])
+        .output()
+        .unwrap();
+    assert!(search.status.success(), "{}", String::from_utf8_lossy(&search.stderr));
+    let search_json: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(search_json["matches"][0]["file_name"], "acme-invoice.pdf");
+    assert_eq!(search_json["matches"][0]["page"], 1);
+
+    // 2. extract-tables --pages 1 --format csv / markdown / json
+    let csv = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+        .args(["extract-tables"])
+        .arg(&sample_pdf)
+        .args(["--pages", "1", "--format", "csv"])
+        .output()
+        .unwrap();
+    assert!(csv.status.success(), "{}", String::from_utf8_lossy(&csv.stderr));
+    let csv_str = String::from_utf8_lossy(&csv.stdout);
+    assert!(csv_str.contains("Vendor,Total\n"), "{csv_str}");
+    assert!(csv_str.contains("ACME Corp,$99.50\n"), "{csv_str}");
+
+    let md =
+        Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli")).args(["extract-tables"]).arg(&sample_pdf).args(["--format", "markdown"]).output().unwrap();
+    assert!(md.status.success(), "{}", String::from_utf8_lossy(&md.stderr));
+    assert!(String::from_utf8_lossy(&md.stdout).contains("| ACME Corp | $99.50 |"));
+
+    // 3. batch-scan --bw --deskew --json (headless without requiring external OCR model downloads)
+    let batch = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+        .args(["batch-scan"])
+        .arg(&in_dir)
+        .arg(&out_dir)
+        .args(["--bw", "--deskew", "--json"])
+        .output()
+        .unwrap();
+    assert!(batch.status.success(), "{}", String::from_utf8_lossy(&batch.stderr));
+    let batch_json: Value = serde_json::from_slice(&batch.stdout).unwrap();
+    assert_eq!(batch_json["succeeded"], 1);
+    assert_eq!(batch_json["failed"], 0);
+    assert!(out_dir.join("acme-invoice.pdf").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

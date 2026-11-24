@@ -27,9 +27,11 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 const INSTRUCTIONS: &str = "PdfCraft edits PDFs. Open a file with doc_open to get a document id, then inspect \
-(doc_info, text_extract, text_find, page_render) or edit it (page_*, doc_set_info). Edits are undoable \
-(edit_undo) and stay in memory until doc_save. Page numbers are 1-based. Open documents are also \
-resources: pdfcraft://doc/{doc}/info, /text, /page/{page}/text and /page/{page}/image. \
+(doc_info, text_extract, text_find, table_extract, page_render) or edit it (page_*, doc_set_info). Edits are undoable \
+(edit_undo) and stay in memory until doc_save. Page numbers are 1-based. Use folder_search to search directories of PDFs \
+in parallel. When the PdfCraft desktop app is running with --ai-bridge / --control, drive it live with gui_status, \
+gui_open, gui_navigate, gui_screenshot and gui_reload_active. Open documents are also resources: \
+pdfcraft://doc/{doc}/info, /text, /page/{page}/text and /page/{page}/image. \
 command_list discovers command ids and tool schemas; command_run executes one, command_batch runs several. \
 doc_inspect returns open document state; render_preview returns a bounded PNG.";
 
@@ -46,6 +48,8 @@ pub const COMPACT_CORE_TOOLS: &[&str] = &[
     "page_render",
     "text_extract",
     "text_find",
+    "folder_search",
+    "table_extract",
     "doc_combine",
     "doc_split",
     "edit_undo",
@@ -54,6 +58,11 @@ pub const COMPACT_CORE_TOOLS: &[&str] = &[
     "command_batch",
     "doc_inspect",
     "render_preview",
+    "gui_status",
+    "gui_open",
+    "gui_navigate",
+    "gui_screenshot",
+    "gui_reload_active",
 ];
 
 /// Meta tools that exist only in compact mode.
@@ -539,5 +548,126 @@ mod tests {
         assert_eq!(parse_uri("pdfcraft://doc/3/page/2/text"), Some(Resource::PageText(3, 2)));
         assert_eq!(parse_uri("pdfcraft://doc/x/info"), None);
         assert_eq!(parse_uri("file:///etc/passwd"), None);
+    }
+
+    #[test]
+    fn mcp_exposes_gui_search_and_table_tools_and_returns_png_content_block() {
+        use base64::Engine as _;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("pdfcraft-mcp-interop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a 1-page PDF containing a 2-column table.
+        let stream = "BT /F1 11 Tf 40 700 Td (Code) Tj ET\nBT /F1 11 Tf 200 700 Td (Amount) Tj ET\n\
+                      BT /F1 11 Tf 40 676 Td (INV-9) Tj ET\nBT /F1 11 Tf 200 676 Td ($42.00) Tj ET\n";
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        std::fs::write(dir.join("bill.pdf"), &pdf).unwrap();
+
+        // Start a mock loopback GUI server for gui_status + gui_screenshot.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "fedcba9876543210fedcba9876543210";
+        let png_bytes = crate::encode_png(8, 8, &vec![255u8; 8 * 8 * 4]).unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let bg_b64 = png_b64.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let b64 = bg_b64.clone();
+                std::thread::spawn(move || {
+                    let Ok(r) = stream.try_clone() else { return };
+                    let mut w = stream;
+                    let mut authed = false;
+                    for line in BufReader::new(r).lines().flatten() {
+                        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { break };
+                        let id = msg["id"].clone();
+                        let method = msg["method"].as_str().unwrap_or("");
+                        let reply = if !authed {
+                            authed = method == "auth" && msg["params"]["token"].as_str() == Some(token);
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": authed } })
+                        } else if method == "ui.state" {
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "documents": [], "active": null, "mode": "AllTools" } })
+                        } else if method == "ui.screenshot" {
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "png_base64": b64, "width": 8, "height": 8 } })
+                        } else {
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true } })
+                        };
+                        if writeln!(w, "{reply}").is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let control = dir.join("control.json");
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&control).unwrap().write_all(serde_json::json!({ "port": port, "token": token }).to_string().as_bytes()).unwrap();
+        }
+
+        let mut server = super::McpServer::new(crate::Automation::new().with_root(&dir).unwrap()).with_compact(true);
+        let list = server.handle(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })).unwrap();
+        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for required in ["gui_status", "gui_open", "gui_navigate", "gui_screenshot", "gui_reload_active", "folder_search", "table_extract"] {
+            assert!(names.contains(&required), "compact tools/list missing {required}: {names:?}");
+        }
+
+        let search_reply = server
+            .handle(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "folder_search", "arguments": { "folder": ".", "query": "INV-9" } }
+            }))
+            .unwrap();
+        assert_eq!(search_reply["result"]["isError"], false, "{search_reply}");
+        assert_eq!(search_reply["result"]["structuredContent"]["matches"][0]["file_name"], "bill.pdf");
+
+        let table_reply = server
+            .handle(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "table_extract", "arguments": { "path": "bill.pdf", "format": "markdown" } }
+            }))
+            .unwrap();
+        assert_eq!(table_reply["result"]["isError"], false, "{table_reply}");
+        assert!(table_reply["result"]["structuredContent"]["markdown"].as_str().unwrap().contains("| INV-9 | $42.00 |"));
+
+        let shot_reply = server
+            .handle(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "gui_screenshot", "arguments": { "control_file": "control.json" } }
+            }))
+            .unwrap();
+        assert_eq!(shot_reply["result"]["isError"], false, "{shot_reply}");
+        assert_eq!(shot_reply["result"]["content"][0]["type"], "image");
+        assert_eq!(shot_reply["result"]["content"][0]["mimeType"], "image/png");
+        assert_eq!(shot_reply["result"]["content"][0]["data"], png_b64);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
