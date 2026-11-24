@@ -187,7 +187,20 @@ pub(crate) fn page_input(
                 && (end - start).length() >= 1.0
             {
                 let keep = matches!(a.content, AddedContent::Image(_));
-                let r = dragged(screen_rect(xf, info, page, a.content.rect()), grab, end - start, keep);
+                let raw = dragged(screen_rect(xf, info, page, a.content.rect()), grab, end - start, keep);
+                let r = if grab == Grab::Move {
+                    let alt_held = ui.input(|i| i.modifiers.alt);
+                    let page_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(xf.pw, xf.ph));
+                    let siblings: Vec<Rect> = on_page(added, page)
+                        .into_iter()
+                        .filter(|(i, _)| *i != si)
+                        .map(|(_, other)| xf.screen_to_view_rect(screen_rect(xf, info, page, other.content.rect())))
+                        .collect();
+                    let snap = crate::snap_guides::snap_rect(xf.screen_to_view_rect(raw), page_rect, &siblings, alt_held);
+                    xf.view_rect_to_screen(snap.snapped_rect)
+                } else {
+                    raw
+                };
                 let (p0, p1) = (to_display(xf, info, page, r.left_bottom()), to_display(xf, info, page, r.right_top()));
                 let mut rect = [p0[0], p0[1], p1[0], p1[1]];
                 if let AddedContent::Text(t) = &a.content
@@ -296,7 +309,21 @@ pub(crate) fn paint_page(ui: &egui::Ui, painter: &egui::Painter, xf: &PageXform,
             && let (Some((gp, g, start)), Some(p)) = (cv.grab, pointer)
             && gp == page
         {
-            r = dragged(r, g, p - start, matches!(a.content, AddedContent::Image(_)));
+            let raw = dragged(r, g, p - start, matches!(a.content, AddedContent::Image(_)));
+            if g == Grab::Move {
+                let alt_held = ui.input(|inp| inp.modifiers.alt);
+                let page_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(xf.pw, xf.ph));
+                let siblings: Vec<Rect> = on_page(added, page)
+                    .into_iter()
+                    .filter(|(k, _)| *k != i)
+                    .map(|(_, other)| xf.screen_to_view_rect(screen_rect(xf, info, page, other.content.rect())))
+                    .collect();
+                let snap = crate::snap_guides::snap_rect(xf.screen_to_view_rect(raw), page_rect, &siblings, alt_held);
+                r = xf.view_rect_to_screen(snap.snapped_rect);
+                crate::snap_guides::paint_guides(painter, &snap.guides, |pt| xf.view_point_to_screen(pt), crate::snap_guides::DEFAULT_GUIDE_COLOR);
+            } else {
+                r = raw;
+            }
         }
         if selected {
             painter.rect_stroke(r.expand(1.0), CornerRadius::ZERO, Stroke::new(1.5, SELECT_BLUE), egui::StrokeKind::Outside);

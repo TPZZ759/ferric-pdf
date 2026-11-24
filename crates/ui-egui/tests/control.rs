@@ -1565,3 +1565,43 @@ fn control_double_click_selects_a_word_and_held_modifiers_reach_shortcuts() {
     assert_eq!(lines[0].text, "Leaf 1");
     assert!(call(&mut h, &c, "ui.click", json!({ "x": x, "y": y, "count": 4 })).is_err(), "count is 1 to 3");
 }
+
+#[test]
+fn control_switches_tabs_split_view_and_search_scope() {
+    let (mut h, c) = harness();
+    let active_name = |h: &mut Harness<'static, PdfCraftApp>| -> Option<String> {
+        let st = ok(h, &c, "ui.state", json!({}));
+        st["documents"].as_array().and_then(|docs| docs.iter().find(|d| d["active"] == true)).and_then(|d| d["name"].as_str()).map(str::to_owned)
+    };
+    h.state_mut().open_bytes("second.pdf", None, fixture(2)).unwrap();
+    h.run_steps(3);
+    assert_eq!(active_name(&mut h).as_deref(), Some("second.pdf"));
+
+    // Switch tab by 0-based index, filename, and home.
+    ok(&mut h, &c, "ui.set", json!({ "key": "tab", "value": "0" }));
+    assert_eq!(active_name(&mut h).as_deref(), Some("doc.pdf"));
+    ok(&mut h, &c, "ui.set", json!({ "key": "tab", "value": "second.pdf" }));
+    assert_eq!(active_name(&mut h).as_deref(), Some("second.pdf"));
+    ok(&mut h, &c, "ui.set", json!({ "key": "tab", "value": "home" }));
+    assert!(ok(&mut h, &c, "ui.state", json!({}))["active"].is_null());
+    ok(&mut h, &c, "ui.set", json!({ "key": "tab", "value": "doc" }));
+    assert_eq!(active_name(&mut h).as_deref(), Some("doc.pdf"));
+
+    // Toggle Split View via ui.set and inspect ui.state["split"].
+    ok(&mut h, &c, "ui.set", json!({ "key": "split", "value": "horizontal" }));
+    let st = ok(&mut h, &c, "ui.state", json!({}));
+    assert_eq!(st["split"]["active"], true, "{st}");
+    assert_eq!(st["split"]["orientation"], "horizontal", "{st}");
+    ok(&mut h, &c, "ui.set", json!({ "key": "split", "value": "vertical" }));
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["split"]["orientation"], "vertical");
+    ok(&mut h, &c, "ui.set", json!({ "key": "split", "value": "off" }));
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["split"]["active"], false);
+
+    // Switch 3-scope search via ui.set and inspect ui.state["search_scope"].
+    ok(&mut h, &c, "ui.set", json!({ "key": "search-scope", "value": "tabs" }));
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["search_scope"], "tabs");
+    ok(&mut h, &c, "ui.set", json!({ "key": "search-scope", "value": "folder" }));
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["search_scope"], "folder");
+    ok(&mut h, &c, "ui.set", json!({ "key": "search-scope", "value": "current" }));
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["search_scope"], "current");
+}

@@ -765,6 +765,23 @@ impl Host for crate::PdfCraftApp {
             "progress": self.progress_notice.as_ref().map(|p| json!({ "label": p.label, "fraction": p.fraction })),
             "password_prompt": self.password_prompt.is_some(),
             "close_prompt": self.close_request.is_some(),
+            "split": {
+                "active": self.split.is_active(),
+                "orientation": self.split.orientation,
+                "ratio": self.split.ratio,
+                "sync_scroll": self.split.sync_scroll,
+                "secondary": self.split.secondary.as_ref().map(|sec| json!({
+                    "doc": sec.doc_id().0,
+                    "same_doc": sec.source.is_same_doc(),
+                    "page": sec.view.current + 1,
+                    "zoom_percent": (sec.view.zoom * 100.0).round(),
+                })),
+            },
+            "search_scope": match self.multi_search.scope {
+                crate::multi_search::SearchScope::CurrentDoc => "current",
+                crate::multi_search::SearchScope::AllOpenTabs => "tabs",
+                crate::multi_search::SearchScope::Folder => "folder",
+            },
         })
     }
 

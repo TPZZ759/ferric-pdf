@@ -34,6 +34,9 @@ pub(crate) struct ObjectSelection {
     pub colour_pending: Option<(bool, [u8; 3])>,
     /// Where the typed crop would cut (user space), drawn on the page while the panel is open.
     pub crop_preview: Option<[f64; 4]>,
+    /// Active magnetic snap delta (screen pixels) and guides while dragging selected objects.
+    snap_delta: Option<egui::Vec2>,
+    snap_guides: Vec<crate::snap_guides::SnapGuide>,
 }
 
 /// Crop margins being typed for an image, in displayed points from each side.
@@ -66,6 +69,8 @@ impl ObjectSelection {
         if blocked {
             self.gesture = None;
             self.blocked_page = None;
+            self.snap_delta = None;
+            self.snap_guides.clear();
         }
     }
 
@@ -76,6 +81,8 @@ impl ObjectSelection {
         self.pending = None;
         self.pending_loose = false;
         self.blocked_page = None;
+        self.snap_delta = None;
+        self.snap_guides.clear();
     }
 
     /// The selected objects (all on `page()`), for the properties panel.
@@ -259,7 +266,36 @@ fn input(s: &mut ObjectSelection, ui: &egui::Ui, resp: &egui::Response, xf: &Pag
                 gesture.now = Pos2::new(fixed.x + (p.x - fixed.x).signum() * w0 * k, fixed.y + (p.y - fixed.y).signum() * h0 * k);
             }
         }
+        let alt_held = ui.input(|i| i.modifiers.alt);
+        let mut snapped_view_delta = None;
+        s.snap_delta = None;
+        s.snap_guides.clear();
+        if !gesture.marquee && gesture.resize.is_none() && !s.selected.is_empty() {
+            let union_orig = s.selected.iter().fold(Rect::NOTHING, |r, o| r.union(screen(xf, info, page, o)));
+            if union_orig.is_positive() {
+                let orig_view = xf.screen_to_view_rect(union_orig);
+                let raw_view = xf.screen_to_view_rect(union_orig.translate(gesture.now - gesture.start));
+                let page_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(xf.pw, xf.ph));
+                let siblings: Vec<Rect> = s
+                    .cache
+                    .get(&page)
+                    .and_then(|res| res.as_ref().ok())
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| !s.selected.iter().any(|sel| sel.target == o.target))
+                    .map(|o| xf.screen_to_view_rect(screen(xf, info, page, o)))
+                    .collect();
+                let snap = crate::snap_guides::snap_rect(raw_view, page_rect, &siblings, alt_held);
+                let snapped_screen = xf.view_rect_to_screen(snap.snapped_rect);
+                s.snap_delta = Some(snapped_screen.min - union_orig.min);
+                s.snap_guides = snap.guides;
+                snapped_view_delta =
+                    Some([f64::from(snap.snapped_rect.left() - orig_view.left()), f64::from(snap.snapped_rect.top() - orig_view.top())]);
+            }
+        }
         if !down {
+            s.snap_delta = None;
+            s.snap_guides.clear();
             if !gesture.marquee && gesture.start.distance(gesture.now) <= 3.0 && resp.double_clicked() {
                 s.clear();
                 return false;
@@ -312,8 +348,11 @@ fn input(s: &mut ObjectSelection, ui: &egui::Ui, resp: &egui::Response, xf: &Pag
                     s.clear();
                 }
             } else if gesture.start.distance(gesture.now) > 3.0 && view.pending_edit.is_none() {
-                let (a, b) = (xf.screen_to_view(gesture.start), xf.screen_to_view(gesture.now));
-                match doc.object_move_offset(page, [f64::from(b.0 - a.0), f64::from(b.1 - a.1)]) {
+                let view_delta = snapped_view_delta.unwrap_or_else(|| {
+                    let (a, b) = (xf.screen_to_view(gesture.start), xf.screen_to_view(gesture.now));
+                    [f64::from(b.0 - a.0), f64::from(b.1 - a.1)]
+                });
+                match doc.object_move_offset(page, view_delta) {
                     Ok(offset) => {
                         let mut expected = s.selected.clone();
                         for object in &mut expected {
@@ -508,7 +547,13 @@ pub(crate) fn paint(painter: &egui::Painter, xf: &PageXform, page: usize, info: 
         return;
     }
     let resize = selection.gesture.and_then(|g| g.resize.map(|fixed| (fixed, g.now)));
-    let delta = selection.gesture.filter(|g| !g.marquee && g.resize.is_none()).map_or(egui::Vec2::ZERO, |g| g.now - g.start);
+    let delta = selection
+        .snap_delta
+        .or_else(|| selection.gesture.filter(|g| !g.marquee && g.resize.is_none()).map(|g| g.now - g.start))
+        .unwrap_or(egui::Vec2::ZERO);
+    if !selection.snap_guides.is_empty() {
+        crate::snap_guides::paint_guides(painter, &selection.snap_guides, |pt| xf.view_point_to_screen(pt), crate::snap_guides::DEFAULT_GUIDE_COLOR);
+    }
     let mut union = Rect::NOTHING;
     for object in &selection.selected {
         let mut rect = screen(xf, info, page, object).translate(delta);

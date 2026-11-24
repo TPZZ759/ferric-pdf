@@ -748,6 +748,16 @@ pub struct PdfCraftApp {
     pub last_opened_url: Option<String>,
     /// A document asked to open this address; the user hasn't answered yet (#90, #91).
     pub pending_link: Option<PendingLink>,
+    /// Independent split-view state (same document side-by-side or two open tabs).
+    pub split: split_view::SplitState,
+    /// Multi-scope Search panel state (This file / Open tabs / Folder).
+    pub multi_search: multi_search::MultiSearchState,
+    /// Cross-tab page thumbnail drag-and-drop state.
+    pub page_drag: page_dnd::PageDragState,
+    /// Pages panel thumbnail scale (`0.5..=1.5`, default `1.0`).
+    pub pages_thumb_scale: f32,
+    /// Post-redaction verification receipt displayed in the Redact panel.
+    pub last_redaction_receipt: Option<redact_ui::RedactionReceipt>,
 }
 
 /// Where in a document a request to open an address came from.
@@ -992,6 +1002,11 @@ impl PdfCraftApp {
             text_style: content_ui::default_style(),
             replace_draft: None,
             number_draft: NumberDraft { from: 1, to: 1, style: pdfcraft_engine::LabelStyle::Decimal, prefix: String::new(), start: 1 },
+            split: split_view::SplitState::default(),
+            multi_search: multi_search::MultiSearchState::default(),
+            page_drag: page_dnd::PageDragState::default(),
+            pages_thumb_scale: page_dnd::THUMB_SCALE_DEFAULT,
+            last_redaction_receipt: None,
         }
     }
 
@@ -1484,12 +1499,72 @@ impl PdfCraftApp {
         }
         self.forget_recovery(id);
         self.session.close(id);
+        self.split.on_tab_closed(id);
+        self.page_drag.on_tab_closed(id);
+        let open_ids: Vec<DocId> = self.views.iter().map(|v| v.id).collect();
+        self.multi_search.retain_open_docs(&open_ids);
+        if self.views.is_empty() {
+            self.split.close();
+        }
         self.active = match self.active {
             _ if self.views.is_empty() => None,
             Some(a) if a > index => Some(a - 1),
             Some(a) if a >= self.views.len() => Some(self.views.len() - 1),
             other => other,
         };
+    }
+
+    /// Toggle Split View on the active document (`Ctrl+\` or mode-bar Split View button).
+    pub fn toggle_split_view(&mut self) {
+        if self.split.is_active() {
+            self.split.close();
+        } else if let Some((index, id)) = self.active_ids()
+            && let Some(doc) = self.session.get(id)
+        {
+            let initial_page = self.views[index].current;
+            let orientation = self.split.orientation;
+            self.split.open_same_doc(id, &doc.info, self.view_defaults, initial_page, orientation);
+        }
+        self.docking.set_split_prefs(self.split.prefs());
+    }
+
+    /// Open `target_id` in the secondary Split View pane (same doc or another open tab).
+    pub fn open_tab_in_split(&mut self, target_id: DocId) {
+        if self.active.is_none()
+            && let Some(idx) = self.views.iter().position(|v| v.id == target_id)
+        {
+            self.active = Some(idx);
+        }
+        let Some((active_index, active_id)) = self.active_ids() else { return };
+        let Some(doc) = self.session.get(target_id) else { return };
+        let orientation = self.split.orientation;
+        if target_id == active_id {
+            let initial_page = self.views[active_index].current;
+            self.split.open_same_doc(target_id, &doc.info, self.view_defaults, initial_page, orientation);
+        } else {
+            self.split.open_other_tab(target_id, &doc.info, self.view_defaults, orientation);
+        }
+        self.docking.set_split_prefs(self.split.prefs());
+    }
+
+    /// Execute a completed cross-tab page drag transfer, refresh the destination view, and toast.
+    pub(crate) fn apply_page_transfer_request(&mut self, req: page_dnd::PageTransferRequest) {
+        match page_dnd::apply_page_transfer(&mut self.session, req.source_doc, &req.pages, req.target_doc, req.insert_at) {
+            Ok(res) => {
+                let target_name = self.session.get(res.target_doc).map(|d| d.display_name()).unwrap_or_else(|| "document".to_string());
+                if let Some(doc) = self.session.get(res.target_doc) {
+                    let info = doc.info.clone();
+                    if let Some(view) = self.views.iter_mut().find(|v| v.id == res.target_doc) {
+                        view.document_changed(&info);
+                    }
+                    self.split.on_document_changed(res.target_doc, &info);
+                }
+                self.multi_search.invalidate_open_tabs();
+                let noun = if res.inserted_count == 1 { "page" } else { "pages" };
+                self.notify(format!("Inserted {} {noun} into {target_name}", res.inserted_count));
+            }
+            Err(e) => self.notify(e),
+        }
     }
 
     pub fn active_ids(&self) -> Option<(usize, DocId)> {
@@ -1618,8 +1693,14 @@ impl PdfCraftApp {
         self.reading_colors = colors;
         for i in 0..self.views.len() {
             // Idempotent per document: the engine says whether anything changed.
-            if self.session.set_reading_colors(self.views[i].id, colors) {
+            let id = self.views[i].id;
+            if self.session.set_reading_colors(id, colors) {
                 self.views[i].invalidate_content();
+                if let Some(sec) = self.split.secondary.as_mut()
+                    && sec.doc_id() == id
+                {
+                    sec.view.invalidate_content();
+                }
             }
         }
     }
@@ -1810,8 +1891,10 @@ impl PdfCraftApp {
     /// Serialize the user's persistent state (recent files, theme). Local only.
     pub fn persist(&self) -> String {
         let trusted: Vec<String> = self.session.trusted_certificates().iter().map(pdfcraft_engine::sign::x509::to_pem).collect();
-        serde_json::json!({
-            "docking": self.docking,
+        let mut docking = self.docking.clone();
+        docking.set_split_prefs(self.split.prefs());
+        let mut out = serde_json::json!({
+            "docking": docking,
             "docking_left_open": self.left_open,
             "docking_right": self.right,
             "recent": self.recent,
@@ -1869,8 +1952,9 @@ impl PdfCraftApp {
             "combine_view": self.combine_view.as_str(),
             "combine_zoom": self.combine_zoom,
             "comments_panel_closed": self.comments_panel_closed,
-        })
-        .to_string()
+        });
+        out["pages_thumb_scale"] = serde_json::json!(page_dnd::clamp_thumb_scale(self.pages_thumb_scale));
+        out.to_string()
     }
 
     /// Restore state written by `persist`. Unknown or malformed data is ignored.
@@ -1881,9 +1965,13 @@ impl PdfCraftApp {
             && workspace.validate().is_ok()
         {
             self.docking = workspace;
+            self.split.apply_prefs(self.docking.split_prefs());
             self.left_open =
                 v.get("docking_left_open").and_then(serde_json::Value::as_bool).unwrap_or(self.docking.layout.contains(&docking::Panel::Tools));
             self.right = v.get("docking_right").and_then(|value| serde_json::from_value(value.clone()).ok()).flatten();
+        }
+        if let Some(scale) = v["pages_thumb_scale"].as_f64() {
+            self.pages_thumb_scale = page_dnd::clamp_thumb_scale(scale as f32);
         }
         self.combine_columns = combine_ui::Columns::from_json(&v["combine_columns"]);
         if let Some(view) = v["combine_view"].as_str().and_then(combine_ui::CombineView::parse) {
@@ -2028,7 +2116,7 @@ impl PdfCraftApp {
 
     /// `true` while any open document still waits for page renders (used by headless capture).
     pub fn render_pending(&self) -> bool {
-        self.views.iter().any(|v| v.render_pending())
+        self.views.iter().any(|v| v.render_pending()) || self.split.secondary.as_ref().is_some_and(|s| s.view.render_pending())
     }
 
     /// Apply a named view option (`--page 3`, `--panel bookmarks`, `--theme dark`, …).
@@ -2324,6 +2412,74 @@ impl PdfCraftApp {
                 }
                 self.set_combine_zoom(percent / 100.0);
             }
+            ("split", _) => match value {
+                "off" | "none" | "close" => {
+                    self.split.close();
+                    self.docking.set_split_prefs(self.split.prefs());
+                }
+                "horizontal" | "vertical" => {
+                    let orientation =
+                        if value == "vertical" { split_view::SplitOrientation::Vertical } else { split_view::SplitOrientation::Horizontal };
+                    let Some((index, id)) = self.active_ids() else {
+                        return Err("`split` needs an open document".into());
+                    };
+                    if self.split.is_active() {
+                        self.split.orientation = orientation;
+                    } else if let Some(doc) = self.session.get(id) {
+                        let initial_page = self.views[index].current;
+                        self.split.open_same_doc(id, &doc.info, self.view_defaults, initial_page, orientation);
+                    }
+                    self.docking.set_split_prefs(self.split.prefs());
+                }
+                _ => return Err("split must be horizontal, vertical, or off".into()),
+            },
+            ("search-scope", _) => {
+                let scope = match value {
+                    "current" | "doc" | "file" => multi_search::SearchScope::CurrentDoc,
+                    "tabs" | "open-tabs" | "all-tabs" => multi_search::SearchScope::AllOpenTabs,
+                    "folder" | "dir" => multi_search::SearchScope::Folder,
+                    _ => return Err("search-scope must be current, tabs, or folder".into()),
+                };
+                let fallback = self.active.and_then(|i| self.views.get(i)).and_then(|v| v.find.as_ref()).map(|f| f.query.clone()).unwrap_or_default();
+                self.multi_search.set_scope(scope, &fallback);
+            }
+            ("tab", _) => {
+                if value.eq_ignore_ascii_case("home") {
+                    self.active = None;
+                } else if let Ok(idx) = value.parse::<usize>() {
+                    if idx < self.views.len() {
+                        self.active = Some(idx);
+                    } else {
+                        return Err(format!("tab index {idx} out of range (open tabs: {})", self.views.len()));
+                    }
+                } else {
+                    let needle = value.to_lowercase();
+                    let matched = self
+                        .views
+                        .iter()
+                        .position(|v| {
+                            self.session.get(v.id).is_some_and(|d| {
+                                d.name.eq_ignore_ascii_case(value)
+                                    || d.display_name().eq_ignore_ascii_case(value)
+                                    || d.path.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(value))
+                            })
+                        })
+                        .or_else(|| {
+                            self.views.iter().position(|v| {
+                                self.session.get(v.id).is_some_and(|d| {
+                                    d.name.to_lowercase().contains(&needle)
+                                        || d.display_name().to_lowercase().contains(&needle)
+                                        || d.path.as_deref().is_some_and(|p| p.to_lowercase().contains(&needle))
+                                })
+                            })
+                        });
+                    if let Some(idx) = matched {
+                        self.active = Some(idx);
+                    } else {
+                        return Err(format!("no open tab matches {value:?}"));
+                    }
+                }
+            }
             (k, None)
                 if [
                     "page",
@@ -2383,6 +2539,14 @@ impl PdfCraftApp {
             self.set_full_screen(ctx, false);
         }
         if let Some(i) = self.active {
+            // Ctrl+\ toggles Split View on the active document.
+            if self.dialog.is_none()
+                && !self.palette_open
+                && !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|input| input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Backslash)))
+            {
+                self.toggle_split_view();
+            }
             // Select all belongs to the document or page grid, unless a text field or
             // overlay owns the keyboard. Other canvas shortcuts keep their own handling.
             if self.dialog.is_none()
@@ -2645,6 +2809,9 @@ impl eframe::App for PdfCraftApp {
         for view in &mut self.views {
             view.begin_render_frame();
         }
+        if let Some(sec) = self.split.secondary.as_mut() {
+            sec.view.begin_render_frame();
+        }
         // The window shows the active document's name (or title, if it asks for that).
         let title = self
             .active
@@ -2698,12 +2865,15 @@ impl eframe::App for PdfCraftApp {
                 match self.active {
                     None if self.combine_showing() => combine_ui::page(self, ui),
                     None => home::show(self, ui),
-                    Some(index) => canvas::document_area(self, index, ui),
+                    Some(index) => canvas::document_workspace(self, index, ui),
                 }
             } else {
                 docking::show(self, ui);
             }
         });
+        if let Some(req) = self.page_drag.finish_frame(&ctx, &t) {
+            self.apply_page_transfer_request(req);
+        }
         self.process_pending_edits();
         palette::show(self, &ctx);
         ocr_review_ui::show(self, &ctx);
@@ -2720,17 +2890,34 @@ impl PdfCraftApp {
         self.combine_thumbs_frame(ctx);
         // Retire hidden documents before admitting the visible document's textures, so the
         // three cache limits apply to the application, regardless of how many tabs are open.
+        let secondary_doc = self.split.secondary.as_ref().map(|s| s.doc_id());
         for (i, view) in self.views.iter_mut().enumerate() {
             if Some(i) != self.active
+                && secondary_doc != Some(view.id)
                 && let Some(doc) = self.session.get(view.id)
             {
                 view.suspend_rendering(&doc.renderer);
             }
         }
-        if let Some(view) = self.active.and_then(|i| self.views.get_mut(i))
-            && let Some(doc) = self.session.get(view.id)
-        {
-            view.finish_render_frame(ctx, &doc.info, &doc.renderer);
+        let active_id = self.active.and_then(|i| self.views.get(i)).map(|v| v.id);
+        let same_doc_split = active_id.is_some() && active_id == secondary_doc;
+        if same_doc_split {
+            if let (Some(primary), Some(sec)) = (self.active.and_then(|i| self.views.get_mut(i)), self.split.secondary.as_mut())
+                && let Some(doc) = self.session.get(primary.id)
+            {
+                canvas::finish_shared_render_frame(primary, &mut sec.view, ctx, &doc.info, &doc.renderer);
+            }
+        } else {
+            if let Some(view) = self.active.and_then(|i| self.views.get_mut(i))
+                && let Some(doc) = self.session.get(view.id)
+            {
+                view.finish_render_frame(ctx, &doc.info, &doc.renderer);
+            }
+            if let Some(sec) = self.split.secondary.as_mut()
+                && let Some(doc) = self.session.get(sec.doc_id())
+            {
+                sec.view.finish_render_frame(ctx, &doc.info, &doc.renderer);
+            }
         }
     }
 }

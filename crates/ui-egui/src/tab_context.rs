@@ -5,6 +5,8 @@ pub(crate) enum Action {
     Close(DocId),
     Reopen,
     Reveal(DocId),
+    OpenInSplit(DocId),
+    OpenInNewWindow(DocId),
 }
 
 impl crate::PdfCraftApp {
@@ -42,6 +44,15 @@ impl crate::PdfCraftApp {
                 }
                 #[cfg(target_arch = "wasm32")]
                 let _ = id;
+            }
+            Action::OpenInSplit(id) => {
+                self.open_tab_in_split(id);
+            }
+            Action::OpenInNewWindow(id) => {
+                let path = self.session.get(id).and_then(|d| d.path.clone());
+                if let Err(e) = crate::split_view::spawn_new_window(path.as_deref()) {
+                    self.notify(e);
+                }
             }
         }
     }

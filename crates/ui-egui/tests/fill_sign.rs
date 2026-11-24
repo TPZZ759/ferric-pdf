@@ -1089,9 +1089,9 @@ fn fill_and_sign_tools_pick_up_placed_marks_to_move_and_resize_them() {
         h.run_steps(2);
         assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Move, "{tool}: a placed mark can be picked up");
 
-        drag(&mut h, mid, (mid.0 + 40.0, mid.1 - 60.0));
+        drag(&mut h, mid, (mid.0 + 25.0, mid.1 - 90.0));
         assert!(matches!(h.state().quick_tool, QuickTool::Fill(_)), "{tool}: the tool stays");
-        let moved = [placed[0] + 40.0, placed[1] - 60.0, placed[2] + 40.0, placed[3] - 60.0];
+        let moved = [placed[0] + 25.0, placed[1] - 90.0, placed[2] + 25.0, placed[3] - 90.0];
         let [now] = rects(&h)[..] else { panic!("{tool}: still one mark: {:?}", rects(&h)) };
         assert_rect(now, moved);
         let doc = h.state().session.get(h.state().views[0].id).unwrap();
@@ -1129,8 +1129,8 @@ fn fill_and_sign_tools_pick_up_placed_marks_to_move_and_resize_them() {
     let [placed] = rects(&h)[..] else { panic!("one signature: {:?}", rects(&h)) };
     h.state_mut().execute("sign.fill.check");
     let mid = ((placed[0] + placed[2]) / 2.0, (placed[1] + placed[3]) / 2.0);
-    drag(&mut h, mid, (mid.0 + 40.0, mid.1 - 60.0));
-    assert_rect(rects(&h)[0], [placed[0] + 40.0, placed[1] - 60.0, placed[2] + 40.0, placed[3] - 60.0]);
+    drag(&mut h, mid, (mid.0 + 25.0, mid.1 - 90.0));
+    assert_rect(rects(&h)[0], [placed[0] + 25.0, placed[1] - 90.0, placed[2] + 25.0, placed[3] - 90.0]);
 
     // Away from Fill & Sign marks, the tool still places (checks stay repeatable), also on other
     // comments.
@@ -1466,4 +1466,44 @@ fn photos_and_images_dropped_on_the_signature_pad_are_imported_not_opened() {
     assert!(h.state().toast.as_ref().unwrap().0.contains("Couldn't import"));
     assert_eq!(h.state().views.len(), tabs, "nothing opened behind the dialog");
     std::fs::remove_file(photo).unwrap();
+}
+
+#[test]
+fn signature_drag_snaps_to_page_center_and_alt_bypasses_snap() {
+    let mut h = harness();
+    h.state_mut().signature = Some(SavedSig::Typed("Ada Lovelace".into()));
+    h.state_mut().execute("sign.fill.signature");
+    click(&mut h, 40.0, 250.0);
+    let [placed] = rects(&h)[..] else { panic!("one signature: {:?}", rects(&h)) };
+    let mid = ((placed[0] + placed[2]) / 2.0, (placed[1] + placed[3]) / 2.0);
+
+    // Drag within 3 pt of the 300x400 page's horizontal centre (150 pt): snaps magnetically.
+    let target = (147.5, mid.1 - 50.0);
+    drag(&mut h, mid, target);
+    let [snapped] = rects(&h)[..] else { panic!("one signature after snapped drag") };
+    let snapped_cx = (snapped[0] + snapped[2]) / 2.0;
+    assert!((snapped_cx - 150.0).abs() < 1.0, "expected horizontal centre snap to 150.0, got {snapped_cx} ({snapped:?})");
+
+    // Undo and repeat the exact same drag while holding Alt: magnetic snap is bypassed.
+    assert!(h.state_mut().execute("edit.undo"));
+    h.run_steps(2);
+    let dx = target.0 - mid.0;
+    let dy = target.1 - mid.1;
+    let a = at(&h, mid.0, mid.1);
+    let b = at(&h, target.0, target.1);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.hover_at(a);
+    h.run_steps(1);
+    h.event(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::ALT });
+    h.run_steps(1);
+    for k in 1..=5 {
+        h.hover_at(a + (b - a) * (k as f32 / 5.0));
+        h.run_steps(1);
+    }
+    h.event(egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::ALT });
+    h.run_steps(2);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(3);
+    let [free] = rects(&h)[..] else { panic!("one signature after Alt drag") };
+    assert_rect(free, [placed[0] + dx, placed[1] + dy, placed[2] + dx, placed[3] + dy]);
 }

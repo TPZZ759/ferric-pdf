@@ -488,11 +488,6 @@ pub fn body_with_size(ui: &mut egui::Ui, d: &mut OptimizeDraft, source_bytes: Op
     (ok, cancel)
 }
 
-/// Draw the dialog; returns (ok, cancel).
-pub(crate) fn body(ui: &mut egui::Ui, d: &mut OptimizeDraft, t: &Tokens) -> (bool, bool) {
-    body_with_size(ui, d, d.source_bytes, t)
-}
-
 /// Audit Space Usage: bytes and share of the file per kind of content.
 pub(crate) fn audit_body(ui: &mut egui::Ui, rows: &[pdfcraft_engine::optimize::SpaceUse], t: &Tokens) -> bool {
     ui.label(egui::RichText::new(tl!("Space Audit")).font(crate::theme::semibold(18.0)));

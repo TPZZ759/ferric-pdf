@@ -73,6 +73,9 @@ pub fn show(app: &mut PdfCraftApp, ctx: &egui::Context) {
         }
     }
     for g in TOOL_GROUPS {
+        if g.availability == Availability::Provider {
+            continue;
+        }
         if let Some(s) = score(tl!(g.label), &q).or_else(|| score(g.label, &q)) {
             hits.push((
                 s,

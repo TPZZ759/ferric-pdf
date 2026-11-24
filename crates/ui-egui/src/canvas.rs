@@ -478,6 +478,8 @@ pub struct DocView {
     /// stretched meanwhile; fresh tiles go out once the pan settles.
     last_scroll: Vec2,
     pan_hold_until: f64,
+    /// Relative scroll delta queued by synchronized split-view scrolling.
+    pending_sync_scroll: Vec2,
     /// Pages whose raster proved slow (see `SLOW_MILLIS`): only these get the zoom/pan
     /// settle holds. Fast pages render straight through, with no added latency.
     slow_pages: HashSet<usize>,
@@ -668,6 +670,7 @@ impl DocView {
             sharp_hold_until: 0.0,
             last_scroll: Vec2::ZERO,
             pan_hold_until: 0.0,
+            pending_sync_scroll: Vec2::ZERO,
             slow_pages: HashSet::new(),
             comments: Default::default(),
             measure: Default::default(),
@@ -1573,6 +1576,52 @@ impl DocView {
         }
     }
 
+    /// Mirror a single render result that `source` just ingested for `req` into `self`
+    /// (shares lightweight `TextureHandle` / `Arc<PageText>` clones when two split panes view
+    /// the same document and requested the same raster or text layer).
+    fn mirror_received_from(&mut self, source: &DocView, req: RenderRequest) {
+        let page = req.page;
+        if req.kind == RequestKind::Text {
+            if let Some(text) = source.texts.get(&page) {
+                self.texts.insert(page, Arc::clone(text));
+                self.refresh_find_page(page);
+            } else if source.text_failed.contains(&page) {
+                self.text_failed.insert(page);
+            }
+            return;
+        }
+        if let Some(err) = source.errors.get(&page) {
+            self.errors.insert(page, err.clone());
+            return;
+        }
+        if source.slow_pages.contains(&page) {
+            self.slow_pages.insert(page);
+        }
+        if let Some(t) = req.tile {
+            let key = (page, req.tag, t.x, t.y);
+            if let Some(tex) = source.tiles.get(&key) {
+                self.tiles.insert(key, tex.clone());
+                self.stale_tiles.remove(&key);
+            }
+        } else if req.tag & PRINT_TAG != 0 {
+            if let Some((tag, tex)) = source.print_pages.get(&page) {
+                self.print_pages.insert(page, (*tag, tex.clone()));
+            }
+        } else if req.tag & GRID_TAG != 0 {
+            if let Some((w, tex)) = source.grid_pages.get(&page) {
+                self.grid_pages.insert(page, (*w, tex.clone()));
+            }
+        } else if req.tag & THUMB_TAG != 0 {
+            if let Some(pt) = source.thumbs.get(&page) {
+                self.thumbs.insert(page, PageTex { tag: pt.tag, tex: pt.tex.clone() });
+                self.stale_thumbs.remove(&page);
+            }
+        } else if let Some(pt) = source.pages.get(&page) {
+            self.pages.insert(page, PageTex { tag: pt.tag, tex: pt.tex.clone() });
+            self.waiting_since.remove(&page);
+        }
+    }
+
     /// Pull a bounded batch of current results into textures. Demand is committed first, so
     /// offscreen results and obsolete scale/configuration tags never allocate a ColorImage.
     pub fn receive(&mut self, ctx: &egui::Context, pool: &RenderPool) {
@@ -1912,6 +1961,23 @@ impl PageXform {
         Rect::from_two_pos(self.norm_to_screen(g[0] / self.pw, g[1] / self.ph), self.norm_to_screen(g[2] / self.pw, g[3] / self.ph))
     }
 
+    /// Convert a screen-space rectangle into page view coordinates (`[0..pw, 0..ph]`).
+    pub(crate) fn screen_to_view_rect(&self, r: Rect) -> Rect {
+        let (x0, y0) = self.screen_to_view(r.left_top());
+        let (x1, y1) = self.screen_to_view(r.right_bottom());
+        Rect::from_min_max(pos2(x0.min(x1), y0.min(y1)), pos2(x0.max(x1), y0.max(y1)))
+    }
+
+    /// Convert a page view-space point (`[0..pw, 0..ph]`) to screen coordinates.
+    pub(crate) fn view_point_to_screen(&self, p: Pos2) -> Pos2 {
+        self.norm_to_screen(p.x / self.pw.max(1.0), p.y / self.ph.max(1.0))
+    }
+
+    /// Convert a page view-space rectangle (`[0..pw, 0..ph]`) to screen coordinates.
+    pub(crate) fn view_rect_to_screen(&self, r: Rect) -> Rect {
+        self.view_rect([r.left(), r.top(), r.right(), r.bottom()])
+    }
+
     /// A PDF user-space rect (crop box, document `/Rotate`) → screen rect.
     pub fn user_rect(&self, info: &DocInfo, page: usize, r: [f32; 4]) -> Rect {
         let p = &info.pages[page];
@@ -2087,6 +2153,360 @@ pub fn shortcuts(view: &mut DocView, ctx: &egui::Context) {
 /// How far ↓ / ↑ scroll: a mouse-wheel line on the desktop. Page Down / Page Up keep this much
 /// of the previous screen in view.
 const KEY_SCROLL_LINE: f32 = 40.0;
+
+/// Drive one shared `RenderPool` for both the primary and secondary split panes when they
+/// display the same document, merging their queues and dispatching results to both views.
+pub(crate) fn finish_shared_render_frame(primary: &mut DocView, secondary: &mut DocView, ctx: &egui::Context, info: &DocInfo, pool: &RenderPool) {
+    let ppp = ctx.pixels_per_point();
+    let q_primary = primary.prepare_render_queue(info, ppp);
+    let q_secondary = secondary.prepare_render_queue(info, ppp);
+    if q_primary != primary.last_queue || q_secondary != secondary.last_queue {
+        let mut combined = q_primary.clone();
+        for req in &q_secondary {
+            if !combined.contains(req) {
+                combined.push(*req);
+            }
+        }
+        pool.set_queue(combined);
+        primary.last_queue = q_primary;
+        secondary.last_queue = q_secondary;
+    }
+    let budget = if pool.is_inline() { 2 } else { RESULTS_PER_FRAME };
+    let mut uploaded = 0usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = std::time::Instant::now();
+    for _ in 0..budget {
+        let Some(r) = pool.try_recv() else { break };
+        let req = r.request;
+        let in_primary = primary.last_queue.contains(&req);
+        let in_secondary = secondary.last_queue.contains(&req);
+        if in_primary {
+            uploaded = uploaded.saturating_add(primary.receive_result(ctx, r));
+            if in_secondary {
+                secondary.mirror_received_from(primary, req);
+            }
+        } else if in_secondary {
+            uploaded = uploaded.saturating_add(secondary.receive_result(ctx, r));
+        }
+        if uploaded >= UPLOAD_BYTES_PER_FRAME {
+            break;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if started.elapsed() >= std::time::Duration::from_millis(4) {
+            break;
+        }
+    }
+    if !primary.last_queue.is_empty() || !secondary.last_queue.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    }
+}
+
+/// Render the document workspace: either a single primary canvas or a live split dual-pane
+/// view with draggable divider, secondary header strip, independent zoom/scroll, and optional
+/// synchronized scrolling.
+pub fn document_workspace(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
+    if !app.split.is_active() {
+        document_area(app, index, ui);
+        return;
+    }
+    let Some(primary_doc) = app.views.get(index).map(|v| v.id) else { return };
+    let t = Tokens::get(ui.ctx());
+    let open_tabs: Vec<crate::split_view::SplitTabOption> = app
+        .views
+        .iter()
+        .filter_map(|v| {
+            let d = app.session.get(v.id)?;
+            Some(crate::split_view::SplitTabOption { id: d.id, label: d.display_name(), page_count: d.info.pages.len() })
+        })
+        .collect();
+    let unobstructed = !app.modal_open() && !app.palette_open;
+    let secondary_info = app.split.secondary.as_ref().and_then(|s| app.session.get(s.doc_id())).map(|d| d.info.clone());
+    let mut split = std::mem::take(&mut app.split);
+    let header_action = crate::docking::show_canvas_panes(
+        ui,
+        &t,
+        &mut split,
+        primary_doc,
+        &open_tabs,
+        |ui| {
+            document_area(app, index, ui);
+        },
+        |ui, sec| {
+            if let Some(info) = secondary_info.as_ref() {
+                secondary_document_area(sec, info, unobstructed, ui, &t);
+            }
+        },
+    );
+    // Synchronize relative scroll / page navigation from primary -> secondary when enabled.
+    if let Some(primary_view) = app.views.get(index) {
+        let primary_page = primary_view.current;
+        let primary_scroll = primary_view.last_scroll;
+        let sec_pages = split.secondary.as_ref().and_then(|s| app.session.get(s.doc_id())).map_or(0, |d| d.info.pages.len());
+        let page_stepped = split.sync_page_from_primary(primary_page, sec_pages).is_some();
+        let delta = split.sync_scroll_delta(primary_scroll);
+        if split.sync_scroll
+            && !page_stepped
+            && (delta.x.abs() > 0.1 || delta.y.abs() > 0.1)
+            && let Some(sec) = split.secondary.as_mut()
+        {
+            sec.view.pending_sync_scroll += delta;
+            ui.ctx().request_repaint();
+        }
+    }
+    app.split = split;
+
+    if let Some(action) = header_action {
+        match action {
+            crate::split_view::SplitHeaderAction::SelectDocument(target_doc) => {
+                if let Some(doc) = app.session.get(target_doc) {
+                    let info = doc.info.clone();
+                    let initial_page = app.views.get(index).map_or(0, |v| v.current);
+                    app.split.switch_secondary_doc(primary_doc, target_doc, &info, app.view_defaults, initial_page);
+                }
+            }
+            crate::split_view::SplitHeaderAction::GoToPage(page) => {
+                if let Some(sec) = app.split.secondary.as_mut() {
+                    let count = app.session.get(sec.doc_id()).map_or(0, |d| d.info.pages.len());
+                    sec.set_page(page, count);
+                }
+            }
+            crate::split_view::SplitHeaderAction::StepZoom { zoom_in } => {
+                if let Some(sec) = app.split.secondary.as_mut() {
+                    sec.step_zoom(zoom_in);
+                }
+            }
+            crate::split_view::SplitHeaderAction::ToggleSyncScroll => {
+                app.split.toggle_sync_scroll();
+            }
+            crate::split_view::SplitHeaderAction::SwapPanes => {
+                if let Some(primary_info) = app.session.get(primary_doc).map(|d| d.info.clone())
+                    && let Some(primary_view) = app.views.get_mut(index)
+                    && let Some(crate::split_view::SwapOutcome::ActivatePrimaryTab { new_primary, .. }) =
+                        app.split.swap_with_primary(primary_view, &primary_info, app.view_defaults)
+                    && let Some(new_idx) = app.views.iter().position(|v| v.id == new_primary)
+                {
+                    app.active = Some(new_idx);
+                }
+            }
+            crate::split_view::SplitHeaderAction::FlipOrientation => {
+                app.split.flip_orientation();
+            }
+            crate::split_view::SplitHeaderAction::OpenInNewWindow => {
+                let path = app.split.secondary.as_ref().and_then(|s| app.session.get(s.doc_id())).and_then(|d| d.path.clone());
+                if let Err(e) = crate::split_view::spawn_new_window(path.as_deref()) {
+                    app.notify(e);
+                }
+            }
+            crate::split_view::SplitHeaderAction::CloseSplit => {
+                app.split.close();
+            }
+        }
+    }
+    app.docking.set_split_prefs(app.split.prefs());
+}
+
+/// Render the secondary split pane's independent scrollable PDF view.
+fn secondary_document_area(pane: &mut crate::split_view::SplitPane, info: &DocInfo, unobstructed: bool, ui: &mut egui::Ui, t: &Tokens) {
+    let view = &mut pane.view;
+    let avail = ui.available_rect_before_wrap();
+    view.viewport_w = avail.width();
+    view.viewport_h = avail.height();
+    view.fit_zoom(info);
+
+    let zoom_delta = crate::motion::zoom_delta(ui.ctx());
+    let navigation_enabled = unobstructed && ui.is_enabled() && ui.input(|i| i.focused);
+    if zoom_delta.is_finite() && zoom_delta > 0.0 && zoom_delta != 1.0 && navigation_enabled && ui.rect_contains_pointer(avail) {
+        let z = view.zoom * zoom_delta;
+        match ui.input(|i| i.pointer.hover_pos()) {
+            Some(p) => view.zoom_at(z, p),
+            None => view.set_zoom(z),
+        }
+    }
+    view.viewport_screen = avail;
+
+    let content_w = view.content_width(info, avail.width());
+    let rects = view.layout(info, content_w);
+    if rects.is_empty() {
+        return;
+    }
+    let row: Vec<usize> = {
+        let last = rects.len() - 1;
+        let cur = view.current.min(last);
+        match view.layout {
+            PageLayout::Single => vec![cur],
+            PageLayout::TwoUp if view.cover && cur == 0 => vec![0],
+            PageLayout::TwoUp => {
+                let first = if view.cover { cur - (cur + 1) % 2 } else { cur - cur % 2 };
+                if first < last { vec![first, first + 1] } else { vec![first] }
+            }
+        }
+    };
+    if !view.continuous {
+        let row_rect = row.iter().filter_map(|&i| rects.get(i)).copied().reduce(Rect::union);
+        let fits = row_rect.is_some_and(|r| r.height() + 2.0 * MARGIN <= avail.height() + 1.0);
+        let can_turn = fits && unobstructed && ui.rect_contains_pointer(avail);
+        ui.input(|i| {
+            for e in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, phase, modifiers } = e {
+                    let dy = if modifiers.command || modifiers.ctrl || modifiers.shift { 0.0 } else { delta.y };
+                    view.single_page_wheel(*unit, dy, *phase, i.time, can_turn);
+                }
+            }
+        });
+        if can_turn {
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+        }
+    }
+    let visible_pages: Vec<usize> = if view.continuous { (0..rects.len()).collect() } else { row };
+    let (y_shift, content_h) = if view.continuous {
+        (0.0, rects.last().map(|r| r.bottom() + MARGIN).unwrap_or(0.0))
+    } else {
+        match visible_pages.iter().filter_map(|&i| rects.get(i)).copied().reduce(Rect::union) {
+            Some(r) => (r.top() - MARGIN, r.height() + 2.0 * MARGIN),
+            None => (0.0, 0.0),
+        }
+    };
+
+    let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]).id_salt(("split-secondary", pane.scroll_salt));
+    if !std::mem::replace(&mut view.shown, true) {
+        scroll = scroll.scroll_offset(Vec2::ZERO);
+    }
+    if let Some((page, fx, fy, rel)) = view.zoom_anchor.take() {
+        let r = rects[page.min(rects.len() - 1)];
+        let point = pos2(r.left() + fx * r.width(), r.top() - y_shift + fy * r.height());
+        scroll = scroll.scroll_offset(vec2((point.x - rel.x).max(0.0), (point.y - rel.y).max(0.0)));
+    } else if let Some((page, frac)) = view.goto.take() {
+        let page = page.min(rects.len() - 1);
+        let r = rects[page];
+        scroll = scroll.vertical_scroll_offset((r.top() - y_shift - GAP + frac * r.height()).max(0.0));
+    }
+
+    let ppp = ui.ctx().pixels_per_point();
+    let scale = view.render_scale(ppp);
+    let tag = scale_tag(scale);
+    view.current_scale_tag = tag;
+    let sync_delta = std::mem::take(&mut view.pending_sync_scroll);
+
+    let out = scroll.show_viewport(ui, |ui, viewport| {
+        if sync_delta != Vec2::ZERO {
+            ui.scroll_with_delta_animation(-sync_delta, egui::style::ScrollAnimation::none());
+        }
+        let (resp_rect, _) = ui.allocate_exact_size(vec2(content_w, content_h), Sense::hover());
+        let origin = resp_rect.min - vec2(0.0, y_shift);
+        let painter = ui.painter();
+        let visible = viewport.translate(resp_rect.min.to_vec2());
+        let mut wanted = Vec::new();
+        let mut visible_now = Vec::new();
+        view.screen_rects.clear();
+        view.screen_xforms.clear();
+        let mut current = view.current;
+        let mut best_overlap = -1.0f32;
+        for &i in &visible_pages {
+            let r = snap_to_pixels(rects[i].translate(origin.to_vec2()), ppp);
+            if !r.intersects(visible.expand(400.0)) {
+                continue;
+            }
+            if r.intersects(visible) {
+                visible_now.push(i);
+                view.screen_rects.push((i, r));
+                view.screen_xforms
+                    .push((i, PageXform { rect: r, rot: view.rotation, pw: info.pages[i].width.max(1.0), ph: info.pages[i].height.max(1.0) }));
+            }
+            let overlap = r.intersect(visible).height();
+            if overlap > best_overlap + 0.5 {
+                best_overlap = overlap;
+                current = i;
+            }
+            let xf = PageXform { rect: r, rot: view.rotation, pw: info.pages[i].width.max(1.0), ph: info.pages[i].height.max(1.0) };
+            painter.add(egui::epaint::Shadow { offset: [0, 3], blur: 14, spread: 0, color: t.page_shadow }.as_shape(r, CornerRadius::ZERO));
+            painter.rect_filled(r, CornerRadius::ZERO, Color32::WHITE);
+            if let Some(err) = view.errors.get(&i) {
+                painter.rect_filled(r, CornerRadius::ZERO, Color32::from_rgb(0xFB, 0xF4, 0xF4));
+                painter.text(r.center(), Align2::CENTER_CENTER, err, theme::regular(12.0), Color32::from_rgb(0x6A, 0x2A, 0x2A));
+            } else {
+                let (pw_pt, ph_pt) = (info.pages[i].width.max(1.0), info.pages[i].height.max(1.0));
+                let max_side = ui.ctx().input(|inp| inp.max_texture_side) as f32;
+                let tiled = pw_pt.max(ph_pt) * scale > TILE_THRESHOLD.min(max_side);
+                let (want_scale, want_tag) = if tiled {
+                    let bs = BASE_SIDE.min(max_side) / pw_pt.max(ph_pt);
+                    (bs, scale_tag(bs))
+                } else {
+                    (scale, tag)
+                };
+                match view.pages.get(&i).filter(|p| tiled && p.tag != STALE_TAG && tag_scale(p.tag) >= want_scale) {
+                    Some(p) => wanted.push((i, tag_scale(p.tag), p.tag, None)),
+                    None => wanted.push((i, want_scale, want_tag, None)),
+                }
+                match view.pages.get(&i) {
+                    Some(p) => {
+                        if !tiled && p.tag == want_tag {
+                            xf.texel_aligned(p.tex.size(), ppp).paint_image(painter, p.tex.id(), 0.0, 0.0, 1.0, 1.0);
+                        } else {
+                            xf.paint_image(painter, p.tex.id(), 0.0, 0.0, 1.0, 1.0);
+                        }
+                    }
+                    None => {
+                        painter.text(r.center(), Align2::CENTER_CENTER, "Rendering…", theme::regular(12.0), t.text_faint);
+                    }
+                }
+                if tiled && r.intersects(visible) {
+                    let (dw, dh) = (device_pixels(pw_pt, scale), device_pixels(ph_pt, scale));
+                    let ts = tile_side(scale, dw.max(dh)).min(max_side as u32).max(64);
+                    let vis = r.intersect(visible);
+                    let corners = [vis.left_top(), vis.right_top(), vis.right_bottom(), vis.left_bottom()].map(|c| xf.screen_to_norm(c));
+                    let (u0, u1) = corners.iter().fold((1.0f32, 0.0f32), |(a, b), c| (a.min(c.0), b.max(c.0)));
+                    let (v0, v1) = corners.iter().fold((1.0f32, 0.0f32), |(a, b), c| (a.min(c.1), b.max(c.1)));
+                    let (vx0, vy0) = ((u0.max(0.0) * dw as f32) as u32, (v0.max(0.0) * dh as f32) as u32);
+                    let (vx1, vy1) = (((u1.min(1.0) * dw as f32).ceil() as u32).min(dw), ((v1.min(1.0) * dh as f32).ceil() as u32).min(dh));
+                    for ty in vy0 / ts..=(vy1.saturating_sub(1)) / ts {
+                        for tx in vx0 / ts..=(vx1.saturating_sub(1)) / ts {
+                            let (x, y) = (tx * ts, ty * ts);
+                            let (w, h) = (ts.min(dw.saturating_sub(x)), ts.min(dh.saturating_sub(y)));
+                            if w == 0 || h == 0 {
+                                continue;
+                            }
+                            wanted.push((i, scale, tag, Some(Tile { x, y, w, h })));
+                            if let Some(tex) = view.tiles.get(&(i, tag, x, y)) {
+                                let (fw, fh) = (dw as f32, dh as f32);
+                                xf.texel_aligned([dw as usize, dh as usize], ppp).paint_image(
+                                    painter,
+                                    tex.id(),
+                                    x as f32 / fw,
+                                    y as f32 / fh,
+                                    (x + w) as f32 / fw,
+                                    (y + h) as f32 / fh,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(0.5, t.border.gamma_multiply(0.8)), egui::StrokeKind::Outside);
+        }
+        if view.continuous && best_overlap > 0.0 && current != view.current {
+            view.current = current;
+            view.page_input = (current + 1).to_string();
+        }
+        (wanted, visible_now)
+    });
+    pane.last_scroll_offset = out.state.offset;
+    view.last_scroll = out.state.offset;
+    let (mut wanted, visible_now) = out.inner;
+    let cur = view.current;
+    wanted.sort_by_key(|w| (!visible_now.contains(&w.0), w.0.abs_diff(cur), w.3.is_some()));
+    view.frame_queue = wanted
+        .into_iter()
+        .map(|(page, wanted_scale, wanted_tag, tile)| RenderRequest {
+            page,
+            kind: RequestKind::Pixels,
+            tile,
+            scale: wanted_scale,
+            tag: wanted_tag,
+            preview: tile.is_none() && (wanted_scale != scale || wanted_tag != tag),
+        })
+        .collect();
+    view.frame_visible = visible_now.into_iter().collect();
+}
 
 pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());

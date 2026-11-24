@@ -56,8 +56,9 @@ fn all_tools(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
         app.left_open = false;
     }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        let shown = if app.all_tools_expanded { TOOL_GROUPS.len() } else { COLLAPSED_TOOLS.min(TOOL_GROUPS.len()) };
-        for g in &TOOL_GROUPS[..shown] {
+        let visible: Vec<&ToolGroup> = TOOL_GROUPS.iter().filter(|g| g.availability != Availability::Provider).collect();
+        let shown = if app.all_tools_expanded { visible.len() } else { COLLAPSED_TOOLS.min(visible.len()) };
+        for g in &visible[..shown] {
             if tool_row(ui, t, g).clicked() {
                 app.select_tool(g.id);
             }
@@ -197,11 +198,25 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
         ui.add_space(6.0);
     }
     let mut run = None;
+    let mut picked_smart_pattern = None;
     // Redact a PDF has Acrobat's footer: Clear all / Redact all.
     let footer = g.id == "redact";
     let marks = if footer { app.active_ids().and_then(|(_, id)| app.session.get(id)).map_or(0, |d| d.redaction_marks()) } else { 0 };
     let list_h = if footer { (ui.available_height() - 52.0).max(80.0) } else { ui.available_height() };
     egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
+        if g.id == "redact" {
+            if let Some(receipt) = app.last_redaction_receipt.clone() {
+                if crate::redact_ui::verification_receipt_banner(ui, &receipt, t) {
+                    app.last_redaction_receipt = None;
+                    app.redact_search.last_receipt = None;
+                }
+                ui.add_space(6.0);
+            }
+            picked_smart_pattern = crate::redact_ui::smart_patterns_bar(ui, &mut app.redact_search, t);
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+        }
         for s in g.sections {
             widgets::section_title(ui, tl!(s.title));
             for item in s.items {
@@ -268,6 +283,16 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
                 }
             });
         });
+    }
+    if let Some(sp) = picked_smart_pattern {
+        let n = app.redact_search();
+        app.redact_search.found = Some(n);
+        let msg = match n {
+            0 => format!("No {} found in this document.", sp.label()),
+            1 => format!("Marked 1 {} match for redaction.", sp.label()),
+            _ => format!("Marked {n} {} matches for redaction.", sp.label()),
+        };
+        app.notify(msg);
     }
     if let Some(cmd) = run {
         app.run_command(cmd);
@@ -489,12 +514,17 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let mut sig_action: Option<crate::sign_ui::PanelAction> = None;
     let mut a11y_action: Option<crate::a11y_ui::PanelAction> = None;
     let mut compare_action: Option<crate::compare_ui::PanelAction> = None;
+    let mut search_action: Option<crate::multi_search::SearchAction> = None;
+    let mut extract_to_desktop: Option<Vec<usize>> = None;
+    let open_tabs = if panel == RightPanel::Search { crate::multi_search::snapshot_open_tabs(&app.session, &app.views) } else { Vec::new() };
     let mut bm_rename = app.bookmark_rename.clone();
     let bm_editable = app.session.get(id).is_some_and(|d| d.allows_assembly() && d.read_only_reason.is_none());
+    let can_copy_pages = app.session.get(id).is_some_and(|d| d.allows_assembly());
     // Prepare a form is open: the Fields panel orders tabs.
     let preparing = app.is_preparing();
     {
         let Some(doc) = app.session.get(id) else { return };
+        let doc_name = doc.display_name();
         let info = &doc.info;
         let view = &mut app.views[index];
         let prefs = &app.comment_prefs;
@@ -502,6 +532,9 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         let a11y = &mut app.a11y;
         let tags_state = &mut app.tags_state;
         let compare = &app.compare;
+        let multi_search = &mut app.multi_search;
+        let page_drag_state = &mut app.page_drag;
+        let pages_thumb_scale = &mut app.pages_thumb_scale;
         let comment_allowed = doc.allows_annotation();
         // A dialog or the palette owns the keyboard: the panel leaves Escape to it.
         let modal = app.dialog.is_some() || app.palette_open;
@@ -528,14 +561,15 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     if let Some(c) = count {
                         ui.label(egui::RichText::new(c.to_string()).font(theme::medium(13.0)).color(t.text_faint));
                     }
-                    if panel == RightPanel::Pages && view.selected.len() > 1 {
-                        let n = view.selected.len().to_string();
-                        let picked = crate::i18n::fmt(tl!("{n} pages selected"), &[("n", &n)]);
-                        ui.label(egui::RichText::new(picked).font(theme::medium(12.0)).color(t.accent_text));
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icons::button(ui, "x", 26.0, false, tl!("Close")).clicked() {
                             close = true;
+                        }
+                        if panel == RightPanel::Pages {
+                            let bar_w = (ui.available_width() - 4.0).clamp(136.0, 188.0);
+                            ui.allocate_ui_with_layout(vec2(bar_w, 26.0), Layout::left_to_right(Align::Center), |ui| {
+                                crate::page_dnd::thumbnail_size_bar(ui, pages_thumb_scale, &t);
+                            });
                         }
                         // Right to left: close, "…", filter, search (Acrobat's order left to right).
                         if panel == RightPanel::Comments {
@@ -613,7 +647,12 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         ancestor.pop();
                     }
                 }
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match panel {
+                let pages_footer_h = if panel == RightPanel::Pages && !view.selected.is_empty() { 30.0 } else { 0.0 };
+                let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                if pages_footer_h > 0.0 {
+                    scroll = scroll.max_height((ui.available_height() - pages_footer_h).max(120.0));
+                }
+                scroll.show(ui, |ui| match panel {
                     RightPanel::Comments => {
                         if let Some(e) = crate::comments_panel::show(ui, &t, info, view, prefs, comment_allowed, &mut nav) {
                             panel_edit = Some(e);
@@ -643,7 +682,9 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                             ui.label(tl!("Some bookmarks are not shown here: the panel lists a limited number, nested a limited depth."));
                         }
                     }
-                    RightPanel::Pages => pages(ui, &t, info, view, modal, bm_editable, &mut nav),
+                    RightPanel::Pages => {
+                        pages(ui, &t, info, view, modal, bm_editable, can_copy_pages, *pages_thumb_scale, page_drag_state, &doc_name, &mut nav)
+                    }
                     RightPanel::Fields => field_properties = fields(ui, &t, info, &doc.form, preparing, &mut view.prepare, &mut nav, &mut panel_edit),
                     RightPanel::Layers => {
                         if info.layers.is_empty() {
@@ -690,7 +731,9 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         }
                         panel_edit = edit;
                     }
-                    RightPanel::Search => crate::search_ui::panel(ui, &t, view, info.pages.len()),
+                    RightPanel::Search => {
+                        search_action = crate::search_ui::panel_with_scope(ui, &t, view, info.pages.len(), multi_search, &open_tabs);
+                    }
                     RightPanel::Compare => compare_action = crate::compare_ui::panel(ui, &t, compare, id),
                     RightPanel::Attachments => {
                         if info.attachments.is_empty() {
@@ -731,6 +774,29 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
+                if panel == RightPanel::Pages && !view.selected.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if view.selected.len() > 1 {
+                            let n = view.selected.len().to_string();
+                            let picked = crate::i18n::fmt(tl!("{n} pages selected"), &[("n", &n)]);
+                            ui.label(egui::RichText::new(picked).font(theme::medium(12.0)).color(t.accent_text));
+                        }
+                        if cfg!(not(target_arch = "wasm32")) {
+                            let n = view.selected.len();
+                            let tip = if n == 1 {
+                                "Save the selected page as a standalone PDF on your Desktop".to_string()
+                            } else {
+                                format!("Save the {n} selected pages as a standalone PDF on your Desktop")
+                            };
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::ghost_button_sized(ui, "file-output", "Extract to Desktop", 24.0).on_hover_text(tip).clicked() {
+                                    extract_to_desktop = Some(view.target_pages());
+                                }
+                            });
+                        }
+                    });
+                }
             });
     }
     if close {
@@ -750,6 +816,66 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     }
     if let Some(a) = compare_action {
         app.compare_action(index, a);
+    }
+    if let Some(action) = search_action {
+        match action {
+            crate::multi_search::SearchAction::SwitchTabAtPage { doc_id, page, query, match_index_on_page } => {
+                if let Some(target_idx) = app.views.iter().position(|v| v.id == doc_id) {
+                    app.active = Some(target_idx);
+                    let v = &mut app.views[target_idx];
+                    v.open_find();
+                    if let Some(f) = v.find.as_mut() {
+                        f.query = query;
+                        f.focus = false;
+                    }
+                    v.rerun_find();
+                    v.go_to_page(page);
+                    if let Some(global_idx) = v
+                        .find
+                        .as_ref()
+                        .and_then(|f| f.matches.iter().enumerate().filter(|(_, (p, _))| *p == page).nth(match_index_on_page).map(|(i, _)| i))
+                    {
+                        v.go_to_match(global_idx);
+                    }
+                }
+            }
+            crate::multi_search::SearchAction::OpenFileAtPage { path, page, query } => {
+                let path_str = path.to_string_lossy().into_owned();
+                if let Some(existing) = app.views.iter().position(|v| {
+                    app.session
+                        .get(v.id)
+                        .and_then(|d| d.path.as_deref())
+                        .is_some_and(|p| std::path::Path::new(p) == path.as_path() || p.eq_ignore_ascii_case(&path_str))
+                }) {
+                    app.active = Some(existing);
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    app.open_path(&path_str);
+                }
+                if let Some(active_idx) = app.active
+                    && let Some(v) = app.views.get_mut(active_idx)
+                {
+                    v.open_find();
+                    if let Some(f) = v.find.as_mut() {
+                        f.query = query;
+                        f.focus = false;
+                    }
+                    v.rerun_find();
+                    v.go_to_page(page);
+                }
+            }
+        }
+    }
+    if let Some(selected_pages) = extract_to_desktop {
+        match crate::page_dnd::extract_pages_to_desktop(&app.session, id, &selected_pages) {
+            Ok(dest) => {
+                let fname = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dest.display().to_string());
+                let n = selected_pages.len();
+                let noun = if n == 1 { "page" } else { "pages" };
+                app.notify(format!("Extracted {n} {noun} to Desktop ({fname})"));
+            }
+            Err(e) => app.notify(e),
+        }
     }
     match sig_action {
         Some(crate::sign_ui::PanelAction::Validate) => app.run_command("sign.validate"),
@@ -1015,7 +1141,20 @@ fn outline_item(ui: &mut egui::Ui, t: &Tokens, info: &DocInfo, item: &OutlineIte
 /// (the selection page commands and Print act on) without moving the document. Right-click
 /// offers Extract, Cut, Copy and Paste on the selection, or on the page clicked; dragging
 /// moves the selection, or the page grabbed, to the gap it is dropped on.
-fn pages(ui: &mut egui::Ui, t: &Tokens, info: &DocInfo, view: &mut crate::DocView, modal: bool, editable: bool, nav: &mut Option<Nav>) {
+#[allow(clippy::too_many_arguments)]
+fn pages(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    info: &DocInfo,
+    view: &mut crate::DocView,
+    modal: bool,
+    editable: bool,
+    can_copy_pages: bool,
+    thumb_scale: f32,
+    cross_tab: &mut crate::page_dnd::PageDragState,
+    doc_name: &str,
+    nav: &mut Option<Nav>,
+) {
     // Escape drops the selection while the pointer is over the panel and nothing else wants the key.
     if !modal
         && !view.selected.is_empty()
@@ -1034,14 +1173,14 @@ fn pages(ui: &mut egui::Ui, t: &Tokens, info: &DocInfo, view: &mut crate::DocVie
     {
         delete_pages(view, info.pages.len());
     }
-    let w = (ui.available_width() - 40.0).min(150.0);
+    let w = crate::page_dnd::thumbnail_width(ui.available_width(), thumb_scale);
     let count = info.pages.len();
     let mut rows: Vec<Rect> = Vec::with_capacity(info.pages.len());
     let mut dropped = false;
     for (i, p) in info.pages.iter().enumerate() {
         ui.vertical_centered(|ui| {
             let h = w * p.height / p.width.max(1.0);
-            let sense = if editable { Sense::click_and_drag() } else { Sense::click() };
+            let sense = if editable || can_copy_pages { Sense::click_and_drag() } else { Sense::click() };
             let (rect, resp) = ui.allocate_exact_size(vec2(w + 16.0, h + 16.0), sense);
             rows.push(rect);
             if rect.intersects(ui.clip_rect().expand(200.0)) {
@@ -1052,7 +1191,13 @@ fn pages(ui: &mut egui::Ui, t: &Tokens, info: &DocInfo, view: &mut crate::DocVie
                 if !view.target_pages().contains(&i) {
                     view.click_page(i, egui::Modifiers::NONE, true);
                 }
-                view.panel_drag = Some(view.target_pages());
+                let dragged = view.target_pages();
+                if editable {
+                    view.panel_drag = Some(dragged.clone());
+                }
+                if can_copy_pages {
+                    cross_tab.begin(view.id, dragged, doc_name);
+                }
             }
             if resp.drag_stopped() {
                 dropped = true;
@@ -1126,7 +1271,7 @@ fn pages(ui: &mut egui::Ui, t: &Tokens, info: &DocInfo, view: &mut crate::DocVie
         });
         ui.add_space(4.0);
     }
-    page_drag(ui, t, view, &rows, dropped);
+    page_drag(ui, t, view, &rows, dropped, cross_tab);
 }
 
 /// Queue deleting the selection (or the current page) of a document of `n` pages, unless that
@@ -1167,11 +1312,18 @@ fn moved_index(p: usize, moving: &[usize], to: usize) -> usize {
 
 /// While thumbnails are dragged: a bar on the gap they would go to, the page count by the
 /// pointer, and scrolling near the panel's edges. On release, queue the move.
-fn page_drag(ui: &mut egui::Ui, t: &Tokens, view: &mut crate::DocView, rows: &[Rect], dropped: bool) {
+fn page_drag(ui: &mut egui::Ui, t: &Tokens, view: &mut crate::DocView, rows: &[Rect], dropped: bool, cross_tab: &crate::page_dnd::PageDragState) {
     let Some(mut moving) = view.panel_drag.clone() else { return };
     // A drag that ended while the panel was closed (or elsewhere) leaves nothing to drop.
     if !dropped && !ui.input(|i| i.pointer.primary_down()) {
         view.panel_drag = None;
+        return;
+    }
+    // Cross-tab drop target hovered: let `page_dnd::PageDragState` own the release without reordering source pages.
+    if cross_tab.hovered_tab.is_some() {
+        if dropped {
+            view.panel_drag = None;
+        }
         return;
     }
     let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -1181,9 +1333,11 @@ fn page_drag(ui: &mut egui::Ui, t: &Tokens, view: &mut crate::DocView, rows: &[R
         ui.painter().line_segment([pos2(first.left(), y), pos2(first.right(), y)], Stroke::new(3.0, t.accent));
     }
     if let Some(p) = pointer {
-        let n = moving.len();
-        let what = if n == 1 { tl!("1 page").to_string() } else { crate::i18n::fmt(tl!("{n} pages"), &[("n", &n.to_string())]) };
-        ui.painter().text(p + vec2(14.0, 14.0), Align2::LEFT_TOP, what, theme::medium(12.0), t.accent_text);
+        if !cross_tab.is_dragging() {
+            let n = moving.len();
+            let what = if n == 1 { tl!("1 page").to_string() } else { crate::i18n::fmt(tl!("{n} pages"), &[("n", &n.to_string())]) };
+            ui.painter().text(p + vec2(14.0, 14.0), Align2::LEFT_TOP, what, theme::medium(12.0), t.accent_text);
+        }
         let clip = ui.clip_rect();
         let edge = 40.0;
         if p.y < clip.top() + edge {

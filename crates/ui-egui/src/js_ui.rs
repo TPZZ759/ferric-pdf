@@ -485,6 +485,12 @@ pub(crate) fn preferences_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tok
         );
     });
     ui.add_space(10.0);
+    crate::profile_sync::preferences_section(ui, app, t);
+    ui.add_space(10.0);
+    let bridge_active = crate::ai_bridge_ui::is_bridge_active(app);
+    let control_path = crate::ai_bridge_ui::default_control_file_path();
+    crate::ai_bridge_ui::preferences_section(ui, app, t, bridge_active, &control_path);
+    ui.add_space(10.0);
     buttons(ui, tl!("OK"), &[]).is_some()
 }
 

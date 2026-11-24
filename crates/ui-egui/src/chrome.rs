@@ -122,6 +122,9 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                     response.scroll_to_me(Some(Align::Center));
                                 }
                                 let id = app.views[i].id;
+                                if app.page_drag.is_dragging() {
+                                    app.page_drag.hover_tab(id, &name, response.rect, ui, &t);
+                                }
                                 let reveal = cfg!(not(target_arch = "wasm32")) && doc.path.is_some();
                                 response.context_menu(|ui| {
                                     if ui.button(tl!("Close Tab")).clicked() {
@@ -135,6 +138,15 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                     let label = if cfg!(target_os = "macos") { tl!("Reveal in Finder") } else { tl!("Reveal in File Explorer") };
                                     if ui.add_enabled(reveal, egui::Button::new(label)).clicked() {
                                         action = Some(crate::tab_context::Action::Reveal(id));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Open in Split View").clicked() {
+                                        action = Some(crate::tab_context::Action::OpenInSplit(id));
+                                        ui.close();
+                                    }
+                                    if ui.add_enabled(cfg!(not(target_arch = "wasm32")), egui::Button::new("Open in New Window")).clicked() {
+                                        action = Some(crate::tab_context::Action::OpenInNewWindow(id));
                                         ui.close();
                                     }
                                 });
@@ -233,6 +245,23 @@ fn theme_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
 /// The right-click menu on the title bar's theme button.
 fn appearance_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     viewer_theme_picker(app, ui);
+}
+
+/// Compact pill trigger in the executive toolbar for the Sign & Send vault popover
+/// (signatures, initials, quick office stamps, flatten & email handoff).
+fn sign_and_send_button(ui: &mut egui::Ui, t: &Tokens) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 30.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Sign & Send"));
+    let press = theme::Press::track(ui, &resp);
+    let fill = if ui.is_enabled() { press.fill(t.panel, t.hover, t.pressed) } else { t.panel.gamma_multiply(0.6) };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    let body = rect.translate(press.offset());
+    let icon_color = if ui.is_enabled() { t.icon } else { t.text_faint };
+    let chev_color = if ui.is_enabled() { t.text_muted } else { t.text_faint };
+    icons::paint(ui, Rect::from_min_size(body.min + vec2(8.0, 7.0), vec2(16.0, 16.0)), "signature", 15.0, icon_color);
+    icons::paint(ui, Rect::from_min_size(body.min + vec2(27.0, 9.0), vec2(12.0, 12.0)), "chevron-down", 12.0, chev_color);
+    theme::hand(resp).on_hover_text("Signatures, stamps & email")
 }
 
 /// Compact pill trigger in the executive toolbar showing the palette icon, active theme/accent
@@ -610,8 +639,29 @@ pub fn mode_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         .id(theme_btn.id.with("viewer_theme_picker"))
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| viewer_theme_picker(app, ui));
-                    ui.add_space(8.0);
-                    if widgets::search_box(ui, tl!("Find tools and commands"), 260.0).clicked() {
+                    ui.add_enabled_ui(has_doc, |ui| {
+                        let split_tip = if matches!(ui.ctx().os(), egui::os::OperatingSystem::Mac | egui::os::OperatingSystem::IOS) {
+                            "Split View (⌘\\)"
+                        } else {
+                            "Split View (Ctrl+\\)"
+                        };
+                        if icons::button(ui, "columns-2", 30.0, app.split.is_active(), split_tip).clicked() {
+                            app.toggle_split_view();
+                        }
+                        let sign_btn = sign_and_send_button(ui, &t);
+                        egui::Popup::menu(&sign_btn)
+                            .id(sign_btn.id.with("sign_and_send_vault"))
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                if let Some(vault_action) = crate::sig_vault_ui::signature_vault_popover(ui, app, &t)
+                                    && !matches!(vault_action, crate::sig_vault_ui::VaultAction::RemoveSignature { .. })
+                                {
+                                    ui.close();
+                                }
+                            });
+                    });
+                    ui.add_space(6.0);
+                    if widgets::search_box(ui, tl!("Find tools and commands"), 220.0).clicked() {
                         app.palette_open = true;
                     }
                 });

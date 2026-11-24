@@ -691,7 +691,8 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
                 return;
             }
             Dialog::Optimize => {
-                let (ok, cancel) = crate::optimize_ui::body(ui, &mut app.optimize_draft, &t);
+                let source_bytes = app.active_ids().and_then(|(_, id)| app.session.get(id)).map(|d| d.bytes.len());
+                let (ok, cancel) = crate::optimize_ui::body_with_size(ui, &mut app.optimize_draft, source_bytes, &t);
                 optimize_now = ok;
                 close = ok || cancel;
                 if std::mem::take(&mut app.optimize_draft.audit) {
@@ -1247,13 +1248,8 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
             app.notify_tr("Document sanitized. Save to finish: saving rewrites the whole file.");
         }
         Some(Dialog::RedactApply) => {
-            let marks = app.active_ids().and_then(|(_, id)| app.session.get(id)).map_or(0, |d| d.redaction_marks());
-            if app.apply_edit(Edit::ApplyRedactions { pages: None }) {
-                if marks == 1 {
-                    app.notify_tr("Applied 1 redaction mark. Save to remove the content from the file.");
-                } else {
-                    app.notify_fmt("Applied {n} redaction marks. Save to remove the content from the file.", &[("n", &marks.to_string())]);
-                }
+            if let Some(receipt) = app.apply_redactions_and_verify() {
+                app.last_redaction_receipt = Some(receipt);
             }
         }
         _ => {}

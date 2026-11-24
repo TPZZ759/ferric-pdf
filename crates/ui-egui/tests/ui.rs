@@ -119,7 +119,11 @@ fn every_catalog_tool_is_listed_after_view_more() {
     h.get_by_label("View more").click();
     h.run_steps(3);
     for g in pdfcraft_engine::catalog::TOOL_GROUPS {
-        assert!(h.query_all_by_label(g.label).count() >= 1, "tool {} missing from All tools", g.label);
+        if g.availability == pdfcraft_engine::catalog::Availability::Provider {
+            assert_eq!(h.query_all_by_label(g.label).count(), 0, "provider tool {} must stay hidden", g.label);
+        } else {
+            assert!(h.query_all_by_label(g.label).count() >= 1, "tool {} missing from All tools", g.label);
+        }
     }
 }
 
@@ -1109,4 +1113,110 @@ fn combine_tab_uses_tab_interaction_without_changing_close_or_document_state() {
     close_named_tab(&mut h, "Combine files");
     assert!(h.query_by_role_and_label(Role::Tab, "Combine files").is_none());
     assert_eq!(h.state().views.iter().map(|v| v.id).collect::<Vec<_>>(), document_ids);
+}
+
+#[test]
+fn wave2_shell_integrations_split_vault_prefs_redact_pages_search_optimize() {
+    use egui::accesskit::Role;
+    use pdfcraft_ui_egui::{Dialog, LeftPanel, RightPanel};
+
+    let text_pdf = |body: &str| -> Vec<u8> {
+        let s = pdfcraft_engine::Session::new();
+        (*s.create_from_text("Doc", body).unwrap()).clone()
+    };
+
+    let mut h = harness(move |app| {
+        app.open_bytes("alpha.pdf", None, text_pdf("Contact finance@acme.com.au for the quarterly invoice.")).unwrap();
+        app.open_bytes("beta.pdf", None, text_pdf("Second file contains uniquelysearchabletoken for cross-tab search.")).unwrap();
+        app.set_option("tab", "alpha.pdf").unwrap();
+    });
+
+    // 1. Ctrl+\ toggles Split View on and off, and persistence saves thumb scale + split prefs.
+    assert!(!h.state().split.is_active());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Backslash);
+    h.run_steps(4);
+    assert!(h.state().split.is_active(), "Ctrl+\\ opens Split View");
+    h.state_mut().pages_thumb_scale = 1.25;
+    let saved = h.state().persist();
+    let mut restored = PdfCraftApp::new();
+    restored.restore(&saved);
+    assert!((restored.pages_thumb_scale - 1.25).abs() < 1e-4, "pages_thumb_scale persisted");
+    assert_eq!(restored.docking.split_prefs(), h.state().split.prefs(), "split prefs persisted");
+
+    // Closing the active tab clears Split View and any active PageDragState.
+    let active_id = h.state().views[h.state().active.unwrap()].id;
+    h.state_mut().page_drag.begin(active_id, vec![0], "alpha.pdf");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Backslash);
+    h.run_steps(3);
+    assert!(!h.state().split.is_active(), "Ctrl+\\ closes Split View");
+    h.state_mut().set_option("split", "horizontal").unwrap();
+    assert!(h.state().split.is_active(), "set_option split horizontal opens Split View");
+    h.state_mut().close_tab(0);
+    h.run_steps(2);
+    assert!(!h.state().split.is_active(), "close_tab clears Split View");
+    assert!(!h.state().page_drag.is_dragging(), "close_tab clears PageDragState");
+
+    // Re-open alpha.pdf so both alpha.pdf and beta.pdf are open.
+    h.state_mut().open_bytes("alpha.pdf", None, text_pdf("Contact finance@acme.com.au for the quarterly invoice.")).unwrap();
+    h.run_steps(3);
+
+    // 2. Sign & Send toolbar button opens the Signature Vault popover with Outlook handoff.
+    h.get_by_role_and_label(Role::Button, "Sign & Send").click();
+    h.run_steps(3);
+    h.get_by_label("Email This PDF (Outlook)");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+
+    // 3. Preferences shows Portable Profile and Local AI Agent Bridge sections.
+    h.state_mut().dialog = Some(Dialog::Preferences);
+    h.run_steps(3);
+    h.get_by_label("Portable settings profile");
+    h.get_by_label("Local AI agent bridge");
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+
+    // 4. Optimize dialog shows Email (<= 5 MB) live preset card.
+    assert!(h.state_mut().execute("optimize.advanced"));
+    h.run_steps(3);
+    h.get_by_label("Email (≤ 5 MB)");
+    h.state_mut().dialog = None;
+    h.run_steps(2);
+
+    // 5. Pages panel shows thumbnail scale bar (persisted 125%, click resets to 100%) and Extract to Desktop.
+    h.state_mut().right = Some(RightPanel::Pages);
+    h.run_steps(3);
+    h.get_by_label("125%").click();
+    h.run_steps(3);
+    h.get_by_label("100%");
+    let active_idx = h.state().active.unwrap();
+    h.state_mut().views[active_idx].selected.insert(0);
+    h.run_steps(3);
+    h.get_by_label("Extract to Desktop");
+
+    // 6. Search panel 3-scope selector switches to Open tabs and finds matches across open tabs.
+    h.state_mut().right = Some(RightPanel::Search);
+    h.state_mut().set_option("search-scope", "tabs").unwrap();
+    h.state_mut().multi_search.query = "uniquelysearchabletoken".into();
+    h.run_steps(4);
+    h.get_by_label("Open tabs");
+    assert!(
+        h.state().multi_search.tab_groups.iter().any(|r| r.name == "beta.pdf" && !r.hits.is_empty()),
+        "cross-tab search found beta.pdf: {:?}",
+        h.state().multi_search.tab_groups
+    );
+
+    // 7. Redact panel Smart Patterns ("Emails") finds & marks the email, and Apply verifies receipt.
+    h.state_mut().right = None;
+    h.state_mut().left = LeftPanel::Tool("redact");
+    h.state_mut().left_open = true;
+    h.run_steps(3);
+    h.get_by_label("Emails").click();
+    h.run_steps(4);
+    let active_id = h.state().views[h.state().active.unwrap()].id;
+    assert!(h.state().session.get(active_id).unwrap().redaction_marks() >= 1, "Emails smart pattern marked matches");
+    let receipt = h.state_mut().apply_redactions_and_verify();
+    assert!(receipt.is_some(), "apply_redactions_and_verify returned receipt");
+    h.state_mut().last_redaction_receipt = receipt;
+    h.run_steps(3);
+    h.get_by_label("Redaction Verified");
 }

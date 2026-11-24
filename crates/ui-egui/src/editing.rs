@@ -101,6 +101,7 @@ impl PdfCraftApp {
                 } else {
                     view.document_changed(info);
                 }
+                let info_for_split = info.clone();
                 // Keep the pages the user acted on selected, where they now are.
                 match edit {
                     Edit::MovePages { pages, to } => {
@@ -138,6 +139,8 @@ impl PdfCraftApp {
                 if std::mem::take(&mut view.comments.tool_done) && !self.comment_prefs.pinned {
                     self.quick_tool = crate::QuickTool::Select;
                 }
+                self.split.on_document_changed(id, &info_for_split);
+                self.multi_search.invalidate_open_tabs();
                 // Text saved as typed but drawn with `?` (its font can't draw it): said, not silent.
                 // Before the scripts' output, so an alert they raise still shows.
                 if let Some(n) = self.session.get(id).and_then(|d| d.edit_notices.first()).cloned() {
@@ -178,8 +181,11 @@ impl PdfCraftApp {
         match result {
             Ok(label) => {
                 if let Some(doc) = self.session.get(id) {
-                    self.views[i].document_changed(&doc.info);
+                    let info = doc.info.clone();
+                    self.views[i].document_changed(&info);
+                    self.split.on_document_changed(id, &info);
                 }
+                self.multi_search.invalidate_open_tabs();
                 self.views[i].comments.selected = None;
                 let label = crate::i18n::edit_label(&label);
                 if undo {
@@ -533,9 +539,12 @@ impl PdfCraftApp {
         let after = self.session.get(id).map(|d| d.edit_generation());
         if before != after
             && let Some(doc) = self.session.get(id)
-            && let Some(view) = self.views.iter_mut().find(|v| v.id == id)
         {
-            view.document_changed(&doc.info);
+            let info = doc.info.clone();
+            if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
+                view.document_changed(&info);
+            }
+            self.split.on_document_changed(id, &info);
         }
         true
     }
@@ -583,9 +592,21 @@ impl PdfCraftApp {
         {
             let destination = match (target, path, &self.save_override) {
                 (_, _, Some(p)) => p.clone(),
-                // An email attachment's temporary copy is no place to keep work: ask, as for a new
-                // document (`is_mail_temp_copy`).
+                // An email attachment's temporary copy is no place to keep work: notify the user
+                // and redirect directly into Save As with a clean suggested filename.
                 (SaveTarget::InPlace, Some(p), _) if !is_mail_temp_copy(&p) => p,
+                (SaveTarget::InPlace, Some(p), _) => {
+                    self.notify("Opened from a temporary email folder — choose a permanent folder to save your edits.");
+                    let suggested = pdfcraft_engine::outlook_guard::suggested_safe_filename(std::path::Path::new(&p));
+                    let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(suggested);
+                    // The bytes are taken once the user has chosen, so edits made meanwhile are saved too.
+                    self.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, dest| {
+                        if app.save_doc_to(id, &dest.to_string_lossy()) {
+                            after(app);
+                        }
+                    });
+                    return false;
+                }
                 _ => {
                     let name = if name.to_ascii_lowercase().ends_with(".pdf") { name } else { format!("{name}.pdf") };
                     let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name);
@@ -679,12 +700,14 @@ impl PdfCraftApp {
         match self.session.mark_saved(id, bytes, Some(dest.to_string())) {
             Ok(()) => {
                 self.forget_recovery(id);
-                if let Some(doc) = self.session.get(id)
-                    && let Some(view) = self.views.iter_mut().find(|v| v.id == id)
-                {
-                    view.document_changed(&doc.info);
-                    // Saving over a version that changed on disk keeps this one: nothing to ask.
-                    view.disk_changed = false;
+                if let Some(doc) = self.session.get(id) {
+                    let info = doc.info.clone();
+                    if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
+                        view.document_changed(&info);
+                        // Saving over a version that changed on disk keeps this one: nothing to ask.
+                        view.disk_changed = false;
+                    }
+                    self.split.on_document_changed(id, &info);
                 }
                 self.notify_fmt("Saved {name}", &[("name", &short_name(dest))]);
                 true
@@ -728,14 +751,17 @@ impl PdfCraftApp {
                 if let Some(i) = self.active
                     && let Some(d) = self.session.get(id)
                 {
+                    let info = d.info.clone();
                     let view = &mut self.views[i];
-                    view.document_changed(&d.info);
+                    view.document_changed(&info);
                     // Revert discards this source's uncommitted typing as well as model edits.
                     // Otherwise a later Save could write a rejected draft back into the file.
                     view.forms.focus = None;
                     view.forms.committed = None;
                     view.forms.unbaked.clear();
                     view.pending_edit = None;
+                    self.split.on_document_changed(id, &info);
+                    self.multi_search.invalidate_open_tabs();
                 }
                 self.notify_tr("Reverted to the last saved version");
             }
@@ -916,10 +942,23 @@ fn is_form_edit(edit: &Edit) -> bool {
 /// email and are deleted with the cache. Matched on either separator and in any case, so it can
 /// be tested on every platform.
 pub(crate) fn is_mail_temp_copy(path: &str) -> bool {
-    let p = path.replace('\\', "/").to_ascii_lowercase();
-    p.contains("/inetcache/content.outlook/")
-        || p.contains("/temporary internet files/content.outlook/")
-        || p.contains("/microsoft.outlookforwindows")
+    let p = std::path::Path::new(path);
+    if !pdfcraft_engine::outlook_guard::is_ephemeral_mail_cache(p) {
+        return false;
+    }
+    match pdfcraft_engine::outlook_guard::ephemeral_cache_kind(p) {
+        Some(
+            pdfcraft_engine::outlook_guard::EphemeralCacheKind::ClassicOutlook
+            | pdfcraft_engine::outlook_guard::EphemeralCacheKind::NewOutlook
+            | pdfcraft_engine::outlook_guard::EphemeralCacheKind::Thunderbird
+            | pdfcraft_engine::outlook_guard::EphemeralCacheKind::AppleMail,
+        ) => true,
+        Some(pdfcraft_engine::outlook_guard::EphemeralCacheKind::OsTemp) => {
+            let norm = path.replace('\\', "/").to_ascii_lowercase();
+            norm.contains("/pdfcraftpreview/") || norm.contains("/pdfcraftemail/")
+        }
+        None => false,
+    }
 }
 
 /// Write via a temporary file in the same directory and rename over the target, so a crash or
@@ -1257,6 +1296,11 @@ mod tests {
         app.pick_override = Some(vec![kept.to_string_lossy().into_owned()]);
 
         assert!(!app.save_active(SaveTarget::InPlace), "Save asks instead of writing the temporary copy");
+        assert_eq!(
+            app.toast.as_ref().map(|(msg, _)| msg.as_str()),
+            Some("Opened from a temporary email folder — choose a permanent folder to save your edits."),
+            "Save-As Guard notifies why Save As opened"
+        );
         app.process_picked();
         assert_eq!(std::fs::read(&attachment).unwrap(), original, "the attachment's copy is untouched");
         assert!(std::fs::read(&kept).unwrap().starts_with(b"%PDF"), "the document went where the user chose");

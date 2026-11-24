@@ -44,17 +44,17 @@ pub fn thumbnail_size_bar(ui: &mut egui::Ui, thumb_scale: &mut f32, t: &Tokens) 
         .fill(t.chrome)
         .stroke(Stroke::new(1.0, t.divider))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(6, 3))
+        .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let can_smaller = *thumb_scale > THUMB_SCALE_MIN + 1e-3;
-                if ui.add_enabled_ui(can_smaller, |ui| icons::button(ui, "zoom-out", 22.0, false, "Smaller thumbnails")).inner.clicked() {
+                if ui.add_enabled_ui(can_smaller, |ui| icons::button(ui, "zoom-out", 20.0, false, "Smaller thumbnails")).inner.clicked() {
                     *thumb_scale = clamp_thumb_scale((*thumb_scale - THUMB_SCALE_STEP).clamp(THUMB_SCALE_MIN, THUMB_SCALE_MAX));
                 }
 
                 let pct_w = 38.0;
-                let slider_w = (ui.available_width() - 22.0 - pct_w - 12.0).max(52.0);
+                let slider_w = (ui.available_width() - 20.0 - pct_w - 12.0).max(52.0);
                 ui.scope(|ui| {
                     ui.spacing_mut().slider_width = slider_w;
                     let w = &mut ui.visuals_mut().widgets;
@@ -65,7 +65,7 @@ pub fn thumbnail_size_bar(ui: &mut egui::Ui, thumb_scale: &mut f32, t: &Tokens) 
                 });
 
                 let can_larger = *thumb_scale < THUMB_SCALE_MAX - 1e-3;
-                if ui.add_enabled_ui(can_larger, |ui| icons::button(ui, "zoom-in", 22.0, false, "Larger thumbnails")).inner.clicked() {
+                if ui.add_enabled_ui(can_larger, |ui| icons::button(ui, "zoom-in", 20.0, false, "Larger thumbnails")).inner.clicked() {
                     *thumb_scale = clamp_thumb_scale((*thumb_scale + THUMB_SCALE_STEP).clamp(THUMB_SCALE_MIN, THUMB_SCALE_MAX));
                 }
 

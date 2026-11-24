@@ -514,8 +514,26 @@ impl PageCx<'_> {
         [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]
     }
 
+    /// Compute the magnetically snapped screen rectangle and active alignment guides while moving `a`.
+    pub(crate) fn snap_move(&self, a: &Annotation, from: Pos2, pointer: Pos2, alt_held: bool) -> (Rect, Vec<crate::snap_guides::SnapGuide>) {
+        let raw_screen = self.screen_rect(a).translate(pointer - from);
+        let dragged_view = self.xf.screen_to_view_rect(raw_screen);
+        let page_rect = Rect::from_min_size(Pos2::ZERO, vec2(self.xf.pw, self.xf.ph));
+        let siblings: Vec<Rect> =
+            self.comments().filter(|other| other.index != a.index).map(|other| self.xf.screen_to_view_rect(self.screen_rect(other))).collect();
+        let snap = crate::snap_guides::snap_rect(dragged_view, page_rect, &siblings, alt_held);
+        (self.xf.view_rect_to_screen(snap.snapped_rect), snap.guides)
+    }
+
     /// The same geometry drives the live image, its handles, and the edit on release.
-    pub(crate) fn adjusted_rect(&self, a: &Annotation, gesture: Option<&Gesture>, pointer: Option<Pos2>, pending: Option<&Edit>) -> Rect {
+    pub(crate) fn adjusted_rect(
+        &self,
+        a: &Annotation,
+        gesture: Option<&Gesture>,
+        pointer: Option<Pos2>,
+        pending: Option<&Edit>,
+        alt_held: bool,
+    ) -> Rect {
         let r = self.screen_rect(a);
         if let Some(Edit::ResizeAnnotation { page, index, rect }) = pending
             && (*page, *index) == (self.page, a.index)
@@ -532,7 +550,9 @@ impl PageCx<'_> {
             );
         }
         match (gesture, pointer) {
-            (Some(Gesture::Move { page, index, from }), Some(p)) if (*page, *index) == (self.page, a.index) => r.translate(p - *from),
+            (Some(Gesture::Move { page, index, from }), Some(p)) if (*page, *index) == (self.page, a.index) => {
+                self.snap_move(a, *from, p, alt_held).0
+            }
             (Some(Gesture::Resize { page, index, handle, from, aspect_ratio }), Some(p)) if (*page, *index) == (self.page, a.index) => {
                 resized(r, *handle, p - *from, *aspect_ratio)
             }
@@ -909,8 +929,16 @@ fn select_input(
         match cv.gesture.clone() {
             Some(Gesture::Move { page, index, from }) if page == cx.page => {
                 cv.gesture = None;
-                let (a, b) = (cx.to_user(from), cx.to_user(p));
-                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let alt_held = ui.input(|i| i.modifiers.alt);
+                let (dx, dy) = if let Some(a) = cx.get(index) {
+                    let orig = cx.screen_rect(a);
+                    let (snapped, _) = cx.snap_move(a, from, p, alt_held);
+                    let (u0, u1) = (cx.to_user(orig.center()), cx.to_user(snapped.center()));
+                    (u1[0] - u0[0], u1[1] - u0[1])
+                } else {
+                    let (a, b) = (cx.to_user(from), cx.to_user(p));
+                    (b[0] - a[0], b[1] - a[1])
+                };
                 if from.distance(p) >= 2.0 {
                     view.pending_edit = Some(Edit::MoveAnnotation { page, index, dx, dy });
                 }
@@ -1007,11 +1035,18 @@ pub(crate) fn paint_page(ui: &egui::Ui, painter: &egui::Painter, cx: &PageCx<'_>
             }
             return paint_gesture(painter, cx, view);
         }
+        let alt_held = ui.input(|i| i.modifiers.alt);
+        if let (Some(Gesture::Move { page: gp, index: gi, from }), Some(p)) = (&cv.gesture, pointer)
+            && (*gp, *gi) == (page, index)
+        {
+            let (_, guides) = cx.snap_move(a, *from, p, alt_held);
+            crate::snap_guides::paint_guides(painter, &guides, |pt| cx.xf.view_point_to_screen(pt), crate::snap_guides::DEFAULT_GUIDE_COLOR);
+        }
         if view.signature_drag.contains(page, index) && matches!(cv.gesture, Some(Gesture::Move { page: p, index: i, .. }) if (p, i) == (page, index))
         {
             return paint_gesture(painter, cx, view);
         }
-        let r = cx.adjusted_rect(a, cv.gesture.as_ref(), pointer, view.pending_edit.as_ref()).expand(2.0);
+        let r = cx.adjusted_rect(a, cv.gesture.as_ref(), pointer, view.pending_edit.as_ref(), alt_held).expand(2.0);
         painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, SELECT_BLUE), egui::StrokeKind::Middle);
         if cx.allowed && resizable(a) {
             for h in HANDLES {

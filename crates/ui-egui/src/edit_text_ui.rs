@@ -1384,12 +1384,45 @@ pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) -
         ctx.request_repaint();
         return None;
     }
-    let keys = Keys { outside, hold };
-    let done = if inline_mode(ed, &xf, info) {
+    let bar_id = egui::Id::new(("inline-format-bar", view.id.0, ed.page, ed.block));
+    let pointer = ctx.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()));
+    let picker_open = ctx.data(|d| d.get_temp::<bool>(bar_id.with("color-picker-open"))).unwrap_or(false);
+    let over_bar = pointer.is_some_and(|p| {
+        ctx.memory(|m| {
+            m.area_rect(bar_id).is_some_and(|r| r.expand(4.0).contains(p))
+                || m.area_rect(bar_id.with("color-popover")).is_some_and(|r| r.expand(4.0).contains(p))
+        })
+    });
+    let keys = Keys { outside, hold: hold || over_bar || picker_open };
+    let mut done = if inline_mode(ed, &xf, info) {
         inline_editor(ctx, ed, &xf, info, background_ready, draft_rect, &show, keys)
     } else {
         floating_editor(ctx, ed, &xf, info, viewport, keys)
     };
+    if done.is_none() && ed.target == EditTarget::Paragraph {
+        let target_rect = draft_rect.unwrap_or_else(|| xf.user_rect(info, page, ed.source_rect));
+        let canvas_rect = if viewport.is_positive() { viewport } else { ctx.content_rect() };
+        let bar_state = crate::inline_format_bar::FormatBarState::from_added_text(
+            &ed.look,
+            ed.source_face().as_deref(),
+            ed.look != ed.look0 || ed.extras != ed.extras0,
+        );
+        let tokens = crate::theme::Tokens::get(ctx);
+        if let Some(action) = crate::inline_format_bar::show(ctx, bar_id, target_rect, canvas_rect, &bar_state, &tokens) {
+            match action {
+                crate::inline_format_bar::FormatBarAction::Done => done = Some(true),
+                other => {
+                    if matches!(other, crate::inline_format_bar::FormatBarAction::ResetStyle) {
+                        ed.extras = ed.extras0;
+                    }
+                    if crate::inline_format_bar::apply_to_added_text(&other, &mut ed.look, &ed.look0) {
+                        ctx.request_repaint();
+                    }
+                    ed.focus = true;
+                }
+            }
+        }
+    }
     let apply = done?;
     let ed = view.line_editor.take()?;
     if !apply {

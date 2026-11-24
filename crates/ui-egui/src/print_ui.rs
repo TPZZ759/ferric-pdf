@@ -78,6 +78,10 @@ pub struct PrintDraft {
     pub show_driver_options: bool,
     /// Why the printer's preferences window didn't open (Windows).
     pub driver_error: Option<String>,
+    /// Live search query filtering long printer lists (`spool::filter_printers`).
+    pub printer_filter: String,
+    /// 0-based document pages with transparent overlays or photo signatures requiring GDI raster protection.
+    pub transparent_pages: Vec<usize>,
 }
 
 impl Default for PrintDraft {
@@ -118,6 +122,8 @@ impl Default for PrintDraft {
             driver_choices: Default::default(),
             show_driver_options: false,
             driver_error: None,
+            printer_filter: String::new(),
+            transparent_pages: Vec::new(),
         }
     }
 }
@@ -232,7 +238,13 @@ fn default_printer(printers: &[spool::Printer]) -> Option<String> {
 
 impl PdfCraftApp {
     pub fn open_print(&mut self) {
-        let Some((i, _)) = self.active_ids() else { return };
+        let Some((i, id)) = self.active_ids() else { return };
+        let transparent_pages = self
+            .session
+            .get(id)
+            .and_then(|doc| pdfcraft_cos::Document::open_with_password(std::sync::Arc::clone(&doc.bytes), doc.password.as_deref()).ok())
+            .map(|cos| print::transparency::pages_needing_raster_fallback(&cos, &[]))
+            .unwrap_or_default();
         let (printers, printers_loading) = match self.printer_source.clone() {
             // The list from the last time the dialog opened, until the fresh one arrives.
             #[cfg(not(target_arch = "wasm32"))]
@@ -263,6 +275,8 @@ impl PdfCraftApp {
             sheet: 0,
             selected,
             which,
+            printer_filter: String::new(),
+            transparent_pages,
             ..keep
         };
         self.dialog = Some(crate::Dialog::Print);
@@ -385,8 +399,10 @@ impl PdfCraftApp {
     fn send_to_printer(&mut self, printer: String, bytes: Vec<u8>, job: spool::Job) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = self.ctx.clone();
+        let printer_name = printer.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(spool::submit(&bytes, &job).map_err(|e| e.to_string()));
+            let safe_bytes = flatten_transparent_sheets_for_gdi(bytes, &printer_name);
+            let _ = tx.send(spool::submit(&safe_bytes, &job).map_err(|e| e.to_string()));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -664,12 +680,16 @@ pub(crate) fn body(
                 // The browser's print dialog sets copies, two-sided printing and colour itself.
                 let browser = d.printer.as_deref() == Some(crate::web_print::BROWSER_PRINTER);
                 ui.horizontal(|ui| {
+                    let filtered = spool::filter_printers(&d.printers, &d.printer_filter);
                     let shown = d.printer.as_deref().map_or_else(|| tl!("Save as PDF").to_string(), printer_label);
                     egui::ComboBox::from_id_salt("printer").selected_text(shown).width(260.0).show_ui(ui, |ui| {
                         if d.printers_loading {
                             ui.add_enabled(false, egui::Label::new(tl!("Looking for printers…")));
                         }
-                        for p in &d.printers {
+                        if filtered.is_empty() && !d.printer_filter.trim().is_empty() {
+                            ui.add_enabled(false, egui::Label::new("No matching printers"));
+                        }
+                        for p in &filtered {
                             let name = printer_label(&p.name);
                             let label = if p.default && p.name != crate::web_print::BROWSER_PRINTER {
                                 crate::i18n::fmt(tl!("{name} (default)"), &[("name", &name)])
@@ -706,6 +726,37 @@ pub(crate) fn body(
                     d.driver_error = None;
                 }
                 ui.end_row();
+                if d.printers.len() > 1 {
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            crate::widgets::line(&mut d.printer_filter)
+                                .id(egui::Id::new("print-printer-filter"))
+                                .hint_text("Filter printers…")
+                                .desired_width(220.0),
+                        );
+                        resp.widget_info(|| {
+                            let mut info = egui::WidgetInfo::text_edit(ui.is_enabled(), &d.printer_filter, &d.printer_filter, "Filter printers");
+                            info.label = Some("Filter printers".to_string());
+                            info
+                        });
+                        let filtered_count = spool::filter_printers(&d.printers, &d.printer_filter).len();
+                        if !d.printer_filter.trim().is_empty() {
+                            if crate::icons::button(ui, "x", 22.0, false, "Clear printer filter").clicked() {
+                                d.printer_filter.clear();
+                            }
+                            ui.label(egui::RichText::new(format!("{filtered_count} of {}", d.printers.len())).small().color(t.text_muted));
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && let Some(first) = spool::filter_printers(&d.printers, &d.printer_filter).first()
+                            {
+                                d.printer = Some(first.name.clone());
+                                d.printer_picked = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
                 ui.label(tl!("Copies:"));
                 ui.add_enabled_ui(!browser, |ui| {
                     ui.horizontal(|ui| {
@@ -745,6 +796,32 @@ pub(crate) fn body(
                 && p.two_sided == Some(false)
             {
                 ui.label(egui::RichText::new(tl!("This printer's driver doesn't take two-sided settings from other programs, so its own setting applies. Change it in Properties…")).small().color(t.text_muted));
+            }
+            if !d.transparent_pages.is_empty()
+                && let Some(printer) = d.printer.as_deref()
+                && printer != crate::web_print::BROWSER_PRINTER
+                && !print::transparency::is_likely_xps_virtual_printer(printer)
+            {
+                let affected: usize = sheets.iter().filter(|s| s.placed.iter().any(|pl| d.transparent_pages.contains(&pl.page))).count();
+                if affected > 0 {
+                    let noun = if affected == 1 { "sheet" } else { "sheets" };
+                    egui::Frame::NONE
+                        .fill(t.accent_soft)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(crate::icons::image("shield-check", 15.0, t.accent));
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Transparency protection active: {affected} {noun} with photo signatures or transparent overlays will be cleanly flattened for Windows printing."
+                                    ))
+                                    .small()
+                                    .color(t.text),
+                                );
+                            });
+                        });
+                }
             }
             if d.printer.as_deref() == Some(crate::web_print::BROWSER_PRINTER) {
                 ui.label(egui::RichText::new(tl!("Copies, two-sided printing and colour are chosen in the browser's print dialog.")).small().color(t.text_muted));
@@ -1024,6 +1101,85 @@ pub(crate) fn body(
     (go, cancel)
 }
 
+/// Raster-flatten only sheets containing transparent overlays or alpha-masked photo signatures
+/// when targeting a physical/GDI printer, leaving pure vector sheets sharp.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn flatten_transparent_sheets_for_gdi(bytes: Vec<u8>, printer: &str) -> Vec<u8> {
+    let shared = std::sync::Arc::new(bytes);
+    let Ok(cos) = pdfcraft_cos::Document::open(std::sync::Arc::clone(&shared)) else {
+        return std::sync::Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone());
+    };
+    let decision = print::transparency::should_raster_fallback_for_printer(&cos, &[], Some(printer), false);
+    if !decision.rasterize || decision.transparent_pages.is_empty() {
+        return std::sync::Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone());
+    }
+    let mut scratch = pdfcraft_engine::Session::new();
+    let Ok(doc_id) = scratch.open("print-job.pdf", None, std::sync::Arc::clone(&shared), None) else {
+        return std::sync::Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone());
+    };
+    let page_sizes: Vec<(f32, f32)> = scratch.get(doc_id).map(|d| d.info.pages.iter().map(|p| (p.width, p.height)).collect()).unwrap_or_default();
+    let mut renderer = pdfcraft_render::PageRenderer::new(std::sync::Arc::clone(&shared), pdfcraft_render::RenderConfig::default());
+    let mut any_replaced = false;
+    for &page_idx in &decision.transparent_pages {
+        let Some(&(w_pt, h_pt)) = page_sizes.get(page_idx) else { continue };
+        let dpi = print::transparency::safe_raster_dpi((f64::from(w_pt), f64::from(h_pt)), 300.0);
+        let scale = (dpi / 72.0) as f32;
+        let rendered = renderer.render(pdfcraft_render::RenderRequest {
+            page: page_idx,
+            kind: pdfcraft_render::RequestKind::Pixels,
+            tile: None,
+            scale,
+            tag: 0,
+            preview: false,
+        });
+        if rendered.error.is_some() || rendered.width == 0 || rendered.height == 0 {
+            continue;
+        }
+        let expected = (rendered.width as usize).saturating_mul(rendered.height as usize).saturating_mul(4);
+        if rendered.rgba.len() != expected {
+            continue;
+        }
+        // Strip alpha to 24-bit opaque RGB (PageRenderer composites onto opaque white) so the
+        // flattened page carries zero /SMask or transparency groups.
+        let mut rgb = Vec::with_capacity((rendered.width as usize).saturating_mul(rendered.height as usize).saturating_mul(3));
+        for px in rendered.rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        let mut png_bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut png_bytes, rendered.width, rendered.height);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let Ok(mut writer) = enc.write_header() else { continue };
+        if writer.write_image_data(&rgb).is_err() || writer.finish().is_err() {
+            continue;
+        }
+        let Ok(sheet_pdf) =
+            scratch.create_from_images_with_resolution(&[("sheet.png".to_string(), png_bytes)], pdfcraft_engine::ImageResolution::Dpi(dpi))
+        else {
+            continue;
+        };
+        if scratch
+            .apply(
+                doc_id,
+                pdfcraft_engine::Edit::ReplacePages {
+                    pages: vec![page_idx],
+                    name: "flattened.pdf".to_string(),
+                    bytes: sheet_pdf,
+                    src_pages: vec![0],
+                },
+            )
+            .is_ok()
+        {
+            any_replaced = true;
+        }
+    }
+    if any_replaced {
+        scratch.save_bytes(doc_id).map(|b| (*b).clone()).unwrap_or_else(|_| (*shared).clone())
+    } else {
+        std::sync::Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1079,5 +1235,50 @@ mod tests {
         later.sheet = 2;
         let rasters = preview_rasters(&later, &sizes, &labels, 2.0, 8192.0);
         assert!(rasters.iter().any(|(page, _)| *page == 2));
+    }
+
+    #[test]
+    fn printer_filter_and_gdi_transparency_protection() {
+        let printers = vec![
+            spool::Printer { name: "Microsoft Print to PDF".into(), default: true, two_sided: None },
+            spool::Printer { name: "HP LaserJet Pro M404dn".into(), default: false, two_sided: Some(true) },
+            spool::Printer { name: "Brother MFC-L2750DW".into(), default: false, two_sided: Some(true) },
+        ];
+        assert_eq!(spool::filter_printers(&printers, "laser").len(), 1);
+        assert_eq!(spool::filter_printers(&printers, "laser")[0].name, "HP LaserJet Pro M404dn");
+        assert_eq!(spool::filter_printers(&printers, "").len(), 3);
+
+        // Two-page PDF: page 0 uses /ExtGState /ca 0.5 transparency, page 1 is opaque vector text.
+        let pdf: Vec<u8> = b"%PDF-1.7\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 200 200] >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /ExtGState << /GS1 << /Type /ExtGState /ca 0.5 >> >> >> >> endobj\n\
+4 0 obj << /Length 38 >>\nstream\nq /GS1 gs 0.1 0.3 0.8 rg 20 20 80 80 re f Q\nendstream\nendobj\n\
+5 0 obj << /Type /Page /Parent 2 0 R /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >> endobj\n\
+6 0 obj << /Length 34 >>\nstream\nBT /F1 18 Tf 20 100 Td (Page 2) Tj ET\nendstream\nendobj\n\
+7 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+trailer << /Root 1 0 R >>\n%%EOF\n"
+            .to_vec();
+
+        let mut app = crate::PdfCraftApp::new();
+        app.open_bytes("trans.pdf", None, pdf.clone()).unwrap();
+        app.open_print();
+        assert_eq!(app.print_draft.transparent_pages, vec![0], "open_print detects transparent pages");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Virtual XPS/PDF printer keeps native vector transparency untouched.
+            let kept = flatten_transparent_sheets_for_gdi(pdf.clone(), "Microsoft Print to PDF");
+            assert_eq!(kept, pdf);
+
+            // Physical GDI printer selectively raster-flattens only page 0 to opaque 24-bit RGB.
+            let flattened = flatten_transparent_sheets_for_gdi(pdf, "HP LaserJet Pro M404dn");
+            let cos = pdfcraft_cos::Document::open(std::sync::Arc::new(flattened)).unwrap();
+            assert_eq!(pdfcraft_model::pages(&cos).len(), 2);
+            assert!(
+                print::transparency::pages_needing_raster_fallback(&cos, &[]).is_empty(),
+                "flattened GDI output must have zero remaining transparent pages"
+            );
+        }
     }
 }
