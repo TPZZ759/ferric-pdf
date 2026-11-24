@@ -43,6 +43,8 @@ pub enum RedactError {
     #[error("page {0} has vertical-writing text under a redaction mark, which PdfCraft cannot remove yet, so nothing was changed")]
     VerticalText(usize),
     #[error(transparent)]
+    InvalidPattern(#[from] patterns::PatternError),
+    #[error(transparent)]
     Edit(#[from] pdfcraft_edit::EditError),
     #[error(transparent)]
     Form(#[from] pdfcraft_forms::FormError),
@@ -514,4 +516,340 @@ pub fn clear_marks(doc: &mut Document, pages: Option<&[usize]>) -> Result<usize,
         }
     }
     Ok(doomed.len())
+}
+
+/// One residual matching instance discovered by [`verify_redaction`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResidualMatch {
+    /// 0-based page index (`None` for document-level metadata or AcroForm values).
+    pub page: Option<usize>,
+    /// Where the match was found (`"page_text"`, `"annotation"`, `"form_field"`, `"info_metadata"`, `"xmp_metadata"`).
+    pub location: String,
+    /// Human-readable target descriptor (e.g. `"preset:au-abn-acn"`, `"regex:..."`).
+    pub target: String,
+    /// The matched substring that remained extractable.
+    pub snippet: String,
+}
+
+/// Structured post-redaction audit receipt returned by [`verify_redaction`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedactionReceipt {
+    /// Number of redaction boxes applied (detected from `/PCMark /Redaction` streams or provided by caller).
+    pub applied_marks: usize,
+    /// Distinct 0-based page indices touched by redaction marks.
+    pub pages_touched: Vec<usize>,
+    /// Total pages re-parsed and verified.
+    pub pages_checked: usize,
+    /// Number of unapplied `/Subtype /Redact` annotations still present in the PDF.
+    pub remaining_redact_marks: usize,
+    /// Residual target text instances still extractable anywhere in the re-parsed PDF.
+    pub residual_matches: Vec<ResidualMatch>,
+    /// True iff Document `/Info` and Catalog/Page `/Metadata` (XMP) are completely absent/cleared.
+    pub metadata_cleaned: bool,
+    /// True iff `residual_matches` is empty, `remaining_redact_marks == 0`, and (`!metadata_stripped || metadata_cleaned`).
+    pub verified: bool,
+}
+
+/// Extract decoded text from a content stream (and any Form XObjects it draws) using the document's fonts.
+fn extract_stream_text(
+    doc: &Document,
+    streams: &[Vec<u8>],
+    resources: &Dict,
+    depth: usize,
+    seen_forms: &mut std::collections::HashSet<ObjRef>,
+    out: &mut String,
+) {
+    if depth > 12 {
+        return;
+    }
+    let fonts_dict = resources.get(b"Font").and_then(|o| doc.resolve(o).as_dict().cloned()).unwrap_or_default();
+    let xobjects = resources.get(b"XObject").and_then(|o| doc.resolve(o).as_dict().cloned()).unwrap_or_default();
+    let mut font_cache: std::collections::HashMap<Vec<u8>, std::rc::Rc<pdfcraft_fonts::pdf::Metrics>> = std::collections::HashMap::new();
+    let mut current_font: Option<std::rc::Rc<pdfcraft_fonts::pdf::Metrics>> = None;
+
+    let joined = pdfcraft_content::Pieces::join(streams);
+    let parsed = joined.parse();
+    let decode_bytes = |bytes: &[u8], font: &Option<std::rc::Rc<pdfcraft_fonts::pdf::Metrics>>, out: &mut String| {
+        if let Some(m) = font {
+            out.push_str(&m.decode(bytes));
+        } else {
+            out.push_str(&String::from_utf8_lossy(bytes));
+        }
+    };
+
+    for op in parsed.ops {
+        match op.op.as_slice() {
+            b"Tf" => {
+                if let Some(name) = op.name(0) {
+                    let metrics = font_cache.entry(name.to_vec()).or_insert_with(|| {
+                        fonts_dict
+                            .get(name)
+                            .and_then(|f| doc.resolve(f).as_dict().cloned())
+                            .map(|fd| std::rc::Rc::new(pdfcraft_fonts::pdf::Metrics::from_dict(doc, &fd)))
+                            .unwrap_or_else(|| std::rc::Rc::new(pdfcraft_fonts::pdf::Metrics::fallback()))
+                    });
+                    current_font = Some(metrics.clone());
+                }
+            }
+            b"Tj" => {
+                if let Some(Object::String(s)) = op.operands.first() {
+                    decode_bytes(&s.bytes, &current_font, out);
+                }
+            }
+            b"'" => {
+                if !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+                if let Some(Object::String(s)) = op.operands.first() {
+                    decode_bytes(&s.bytes, &current_font, out);
+                }
+            }
+            b"\"" => {
+                if !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+                if let Some(Object::String(s)) = op.operands.get(2) {
+                    decode_bytes(&s.bytes, &current_font, out);
+                }
+            }
+            b"TJ" => {
+                if let Some(Object::Array(items)) = op.operands.first() {
+                    for item in items {
+                        match item {
+                            Object::String(s) => decode_bytes(&s.bytes, &current_font, out),
+                            other => {
+                                // Large negative TJ displacement advances right (a word space).
+                                if let Some(adj) = other.as_f64()
+                                    && adj <= -180.0
+                                    && !out.ends_with(|c: char| c.is_whitespace())
+                                {
+                                    out.push(' ');
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            b"Td" | b"TD" | b"Tm" | b"T*" | b"ET" => {
+                if !out.is_empty() && !out.ends_with(|c: char| c.is_whitespace()) {
+                    out.push(' ');
+                }
+            }
+            b"Do" => {
+                let Some(name) = op.name(0) else { continue };
+                let Some(r) = xobjects.get(name).and_then(Object::as_ref) else { continue };
+                if !seen_forms.insert(r) {
+                    continue;
+                }
+                let obj = doc.get(r);
+                let Object::Stream(form) = obj.as_ref() else { continue };
+                if form.dict.name(b"Subtype") != Some(b"Form") {
+                    continue;
+                }
+                if let Ok(decoded) = form.decoded() {
+                    let inner_res = form.dict.get(b"Resources").and_then(|o| doc.resolve(o).as_dict().cloned()).unwrap_or_else(|| resources.clone());
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    extract_stream_text(doc, &[decoded], &inner_res, depth + 1, seen_forms, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn page_inherited_resources(doc: &Document, page: &Dict) -> Dict {
+    if let Some(res) = page.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()) {
+        return res;
+    }
+    let mut parent = page.reference(b"Parent");
+    for _ in 0..64 {
+        let Some(p_ref) = parent else { break };
+        let Some(p_dict) = doc.get(p_ref).as_dict().cloned() else { break };
+        if let Some(res) = p_dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()) {
+            return res;
+        }
+        parent = p_dict.reference(b"Parent");
+    }
+    Dict::new()
+}
+
+fn scan_text_for_targets(
+    text: &str,
+    targets: &[patterns::RedactionTarget],
+    page: Option<usize>,
+    location: &str,
+    out: &mut Vec<ResidualMatch>,
+) -> Result<(), RedactError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for target in targets {
+        let ranges = patterns::find_target(target, &chars)?;
+        for range in ranges {
+            let snippet: String = chars[range].iter().collect();
+            out.push(ResidualMatch { page, location: location.to_string(), target: target.describe(), snippet });
+        }
+    }
+    Ok(())
+}
+
+fn count_applied_redaction_boxes(doc: &Document, list: &[Object], data: &[Vec<u8>]) -> usize {
+    let mut boxes = 0_usize;
+    for (obj, bytes) in list.iter().zip(data) {
+        if doc.resolve(obj).as_dict().and_then(|d| d.name(b"PCMark")) == Some(b"Redaction") {
+            let ops = pdfcraft_content::parse(bytes).ops;
+            // Count filled redaction boxes (`re` followed by `f`/`F`/`f*`), ignoring overlay text
+            // clipping paths (`re W n`).
+            let rects = ops.windows(2).filter(|w| w[0].is("re") && matches!(w[1].op.as_slice(), b"f" | b"F" | b"f*")).count();
+            boxes += rects.max(1);
+        }
+    }
+    boxes
+}
+
+/// Re-parse `pdf_bytes`, inspect every page, annotation, form field, and metadata stream for
+/// residual instances of `targets_applied`, verify Document Info / XMP metadata status, and return
+/// a structured [`RedactionReceipt`].
+pub fn verify_redaction(
+    pdf_bytes: &[u8],
+    targets_applied: &[patterns::RedactionTarget],
+    metadata_stripped: bool,
+) -> Result<RedactionReceipt, RedactError> {
+    verify_redaction_inner(pdf_bytes, targets_applied, metadata_stripped, None)
+}
+
+/// [`verify_redaction`] with explicit `(applied_marks, pages_touched)` recorded from [`apply`].
+pub fn verify_redaction_with_counts(
+    pdf_bytes: &[u8],
+    targets_applied: &[patterns::RedactionTarget],
+    metadata_stripped: bool,
+    applied_marks: usize,
+    pages_touched: Vec<usize>,
+) -> Result<RedactionReceipt, RedactError> {
+    verify_redaction_inner(pdf_bytes, targets_applied, metadata_stripped, Some((applied_marks, pages_touched)))
+}
+
+fn verify_redaction_inner(
+    pdf_bytes: &[u8],
+    targets_applied: &[patterns::RedactionTarget],
+    metadata_stripped: bool,
+    explicit_counts: Option<(usize, Vec<usize>)>,
+) -> Result<RedactionReceipt, RedactError> {
+    // Validate custom regex targets upfront even if the document has no text.
+    for target in targets_applied {
+        let _ = patterns::find_target(target, &[])?;
+    }
+
+    let doc = Document::open(std::sync::Arc::new(pdf_bytes.to_vec()))?;
+    let pages = pdfcraft_model::pages(&doc);
+    let remaining_redact_marks = marks(&doc).len();
+    let mut residual_matches = Vec::new();
+    let mut detected_marks = 0_usize;
+    let mut detected_pages = Vec::new();
+
+    for (pi, p) in pages.iter().enumerate() {
+        let (list, data) = page_streams(&doc, &p.dict, pi)?;
+        let page_boxes = count_applied_redaction_boxes(&doc, &list, &data);
+        if page_boxes > 0 {
+            detected_marks += page_boxes;
+            detected_pages.push(pi);
+        }
+
+        // Extract text from all content streams on the page (including Form XObjects).
+        let resources = page_inherited_resources(&doc, &p.dict);
+        let mut page_text = String::new();
+        let mut seen_forms = std::collections::HashSet::new();
+        extract_stream_text(&doc, &data, &resources, 0, &mut seen_forms, &mut page_text);
+        scan_text_for_targets(&page_text, targets_applied, Some(pi), "page_text", &mut residual_matches)?;
+
+        // Check annotation string fields (`/Contents`, `/T`, `/TU`, `/V`).
+        let mut annot_text = String::new();
+        for a in annots_of(&doc, &p.dict) {
+            let Some(d) = doc.resolve(&a).as_dict().cloned() else { continue };
+            for key in [&b"Contents"[..], b"T", b"TU", b"V"] {
+                if let Some(s) = d.get(key).and_then(|v| doc.resolve(v).as_string().map(|st| st.to_text())) {
+                    if !annot_text.is_empty() {
+                        annot_text.push('\n');
+                    }
+                    annot_text.push_str(&s);
+                }
+            }
+        }
+        scan_text_for_targets(&annot_text, targets_applied, Some(pi), "annotation", &mut residual_matches)?;
+    }
+
+    // Check AcroForm field values (`/V`, `/DV`, `/TU`) across the document.
+    let mut form_text = String::new();
+    for field in pdfcraft_forms::fields(&doc) {
+        if let Some(d) = doc.get(field.obj).as_dict() {
+            for key in [&b"V"[..], &b"DV"[..], &b"TU"[..]] {
+                if let Some(s) = d.get(key).and_then(|v| doc.resolve(v).as_string().map(|st| st.to_text())) {
+                    if !form_text.is_empty() {
+                        form_text.push('\n');
+                    }
+                    form_text.push_str(&s);
+                }
+            }
+        }
+    }
+    scan_text_for_targets(&form_text, targets_applied, None, "form_field", &mut residual_matches)?;
+
+    // Check Document Info (`/Info`) and XMP (`/Metadata`) presence + residual content.
+    let info_dict = doc.trailer().get(b"Info").and_then(|i| doc.resolve(i).as_dict().cloned());
+    let has_info = info_dict.as_ref().is_some_and(|d| !d.is_empty());
+    if let Some(info) = &info_dict {
+        let mut info_text = String::new();
+        for (_, val) in info.iter() {
+            if let Some(s) = doc.resolve(val).as_string().map(|st| st.to_text()) {
+                if !info_text.is_empty() {
+                    info_text.push('\n');
+                }
+                info_text.push_str(&s);
+            }
+        }
+        scan_text_for_targets(&info_text, targets_applied, None, "info_metadata", &mut residual_matches)?;
+    }
+
+    let cat_dict = doc.root().and_then(|r| doc.get(r).as_dict().cloned()).unwrap_or_default();
+    let mut has_xmp = false;
+    if let Some(meta_obj) = cat_dict.get(b"Metadata") {
+        has_xmp = true;
+        if let Object::Stream(s) = doc.resolve(meta_obj).as_ref()
+            && let Ok(decoded) = s.decoded()
+        {
+            let xmp_text = String::from_utf8_lossy(&decoded);
+            scan_text_for_targets(&xmp_text, targets_applied, None, "xmp_metadata", &mut residual_matches)?;
+        }
+    }
+    for (pi, p) in pages.iter().enumerate() {
+        if let Some(meta_obj) = p.dict.get(b"Metadata") {
+            has_xmp = true;
+            if let Object::Stream(s) = doc.resolve(meta_obj).as_ref()
+                && let Ok(decoded) = s.decoded()
+            {
+                let xmp_text = String::from_utf8_lossy(&decoded);
+                scan_text_for_targets(&xmp_text, targets_applied, Some(pi), "xmp_metadata", &mut residual_matches)?;
+            }
+        }
+    }
+
+    let metadata_cleaned = !has_info && !has_xmp;
+    let (applied_marks, mut pages_touched) = explicit_counts.unwrap_or((detected_marks, detected_pages));
+    pages_touched.sort_unstable();
+    pages_touched.dedup();
+
+    let verified = residual_matches.is_empty() && remaining_redact_marks == 0 && (!metadata_stripped || metadata_cleaned);
+
+    Ok(RedactionReceipt {
+        applied_marks,
+        pages_touched,
+        pages_checked: pages.len(),
+        remaining_redact_marks,
+        residual_matches,
+        metadata_cleaned,
+        verified,
+    })
 }

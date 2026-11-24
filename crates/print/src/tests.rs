@@ -608,3 +608,370 @@ fn paper_matching_accepts_rounded_metric_sizes_but_not_custom_or_invalid_sizes()
         assert_eq!(matching_paper(size), None);
     }
 }
+
+/// Build a minimal valid sfnt (TrueType) binary with a `head` table and a `name` table.
+fn synthetic_sfnt(records: &[(u16, u16, u16, u16, &[u8])]) -> Vec<u8> {
+    let mut name_tbl = Vec::new();
+    let count = records.len() as u16;
+    let storage_off = 6 + count * 12;
+    name_tbl.extend_from_slice(&0_u16.to_be_bytes());
+    name_tbl.extend_from_slice(&count.to_be_bytes());
+    name_tbl.extend_from_slice(&storage_off.to_be_bytes());
+    let mut storage = Vec::new();
+    for &(plat, enc, lang, id, bytes) in records {
+        let off = storage.len() as u16;
+        let len = bytes.len() as u16;
+        storage.extend_from_slice(bytes);
+        for v in [plat, enc, lang, id, len, off] {
+            name_tbl.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    name_tbl.extend_from_slice(&storage);
+
+    let head_tbl = vec![0_u8; 54];
+    let mut sfnt = Vec::new();
+    sfnt.extend_from_slice(&[0, 1, 0, 0]); // TrueType sfnt version
+    sfnt.extend_from_slice(&2_u16.to_be_bytes()); // numTables = 2
+    sfnt.extend_from_slice(&[0; 6]); // searchRange, entrySelector, rangeShift
+    let head_off = 12 + 2 * 16;
+    let mut name_off = head_off + head_tbl.len();
+    while !name_off.is_multiple_of(4) {
+        name_off += 1;
+    }
+    // `head` directory entry
+    sfnt.extend_from_slice(b"head");
+    sfnt.extend_from_slice(&0_u32.to_be_bytes());
+    sfnt.extend_from_slice(&(head_off as u32).to_be_bytes());
+    sfnt.extend_from_slice(&(head_tbl.len() as u32).to_be_bytes());
+    // `name` directory entry
+    sfnt.extend_from_slice(b"name");
+    sfnt.extend_from_slice(&0_u32.to_be_bytes());
+    sfnt.extend_from_slice(&(name_off as u32).to_be_bytes());
+    sfnt.extend_from_slice(&(name_tbl.len() as u32).to_be_bytes());
+    sfnt.extend_from_slice(&head_tbl);
+    while sfnt.len() < name_off {
+        sfnt.push(0);
+    }
+    sfnt.extend_from_slice(&name_tbl);
+    sfnt
+}
+
+fn utf16be(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_be_bytes).collect()
+}
+
+fn build_pdf_bytes(objs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+#[test]
+fn embedded_truetype_fonts_are_isolated_for_windows_spooler() {
+    let arial = utf16be("Arial");
+    let copy = utf16be("Copyright");
+    let sfnt = synthetic_sfnt(&[
+        (1, 0, 0, 1, b"Arial"),
+        (1, 0, 0, 2, b"Regular"),
+        (3, 1, 0x0409, 0, &copy),
+        (3, 1, 0x0409, 1, &arial),
+        (3, 1, 0x0409, 6, &utf16be("ArialMT")),
+    ]);
+    let mut doc = Document::new_empty();
+    let prog_stream = Stream::flate(Dict::new(), &sfnt);
+    let prog_ref = doc.add(Object::Stream(prog_stream));
+    let mut desc = Dict::new();
+    desc.set(b"Type".to_vec(), Object::name("FontDescriptor"));
+    desc.set(b"FontName".to_vec(), Object::name("ABCDEF+ArialMT"));
+    desc.set(b"FontFile2".to_vec(), Object::Ref(prog_ref));
+    let desc_ref = doc.add(Object::Dict(desc));
+    let mut font = Dict::new();
+    font.set(b"Type".to_vec(), Object::name("Font"));
+    font.set(b"Subtype".to_vec(), Object::name("TrueType"));
+    font.set(b"BaseFont".to_vec(), Object::name("ABCDEF+ArialMT"));
+    font.set(b"FontDescriptor".to_vec(), Object::Ref(desc_ref));
+    let font_ref = doc.add(Object::Dict(font));
+    let mut page = Dict::new();
+    page.set(b"Type".to_vec(), Object::name("Page"));
+    page.set(b"MediaBox".to_vec(), Object::Array([0.0, 0.0, 200.0, 200.0].into_iter().map(Object::Real).collect()));
+    let mut font_res = Dict::new();
+    font_res.set(b"F1".to_vec(), Object::Ref(font_ref));
+    let mut res = Dict::new();
+    res.set(b"Font".to_vec(), Object::Dict(font_res));
+    page.set(b"Resources".to_vec(), Object::Dict(res));
+    let pages_ref = doc.add(Object::Null);
+    page.set(b"Parent".to_vec(), Object::Ref(pages_ref));
+    let page_ref = doc.add(Object::Dict(page));
+    let mut pages = Dict::new();
+    pages.set(b"Type".to_vec(), Object::name("Pages"));
+    pages.set(b"Kids".to_vec(), Object::Array(vec![Object::Ref(page_ref)]));
+    pages.set(b"Count".to_vec(), Object::Int(1));
+    doc.set(pages_ref, Object::Dict(pages));
+    let mut cat = Dict::new();
+    cat.set(b"Type".to_vec(), Object::name("Catalog"));
+    cat.set(b"Pages".to_vec(), Object::Ref(pages_ref));
+    let root = doc.add(Object::Dict(cat));
+    doc.trailer_mut().set(b"Root".to_vec(), Object::Ref(root));
+
+    let raw = write_full(&doc, &SaveOptions::default()).unwrap();
+    let isolated = font_names::isolate_embedded_fonts(&raw).unwrap().expect("embedded TrueType should be isolated");
+    let reopened = Document::open(Arc::new(isolated.clone())).unwrap();
+    let page0 = &pdfcraft_model::pages(&reopened)[0];
+    let f1_ref = page0
+        .dict
+        .get(b"Resources")
+        .and_then(|r| reopened.dict(r))
+        .and_then(|res| res.get(b"Font").and_then(|f| reopened.dict(f)))
+        .and_then(|fonts| fonts.reference(b"F1"))
+        .unwrap();
+    let new_font = reopened.get(f1_ref);
+    let new_font_dict = new_font.as_dict().unwrap();
+    assert_eq!(new_font_dict.name(b"BaseFont"), Some(b"ABCDEF+PdfCraftPrint1".as_slice()));
+    let new_desc_dict = reopened.dict(new_font_dict.get(b"FontDescriptor").unwrap()).unwrap();
+    assert_eq!(new_desc_dict.name(b"FontName"), Some(b"ABCDEF+PdfCraftPrint1".as_slice()));
+
+    // Verify the active `name` table (referenced by the table directory) carries `PdfCraftPrint1`,
+    // preserves non-identity records, and no longer advertises `Arial`.
+    let new_prog_ref = new_desc_dict.reference(b"FontFile2").unwrap();
+    let prog_obj = reopened.get(new_prog_ref);
+    let Object::Stream(new_prog) = prog_obj.as_ref() else { panic!("expected stream") };
+    let decoded = new_prog.decoded().unwrap();
+    let num_tables = u16::from_be_bytes([decoded[4], decoded[5]]) as usize;
+    let mut active_name_table: Option<&[u8]> = None;
+    for i in 0..num_tables {
+        let e = 12 + i * 16;
+        if &decoded[e..e + 4] == b"name" {
+            let off = u32::from_be_bytes(decoded[e + 8..e + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(decoded[e + 12..e + 16].try_into().unwrap()) as usize;
+            active_name_table = Some(&decoded[off..off + len]);
+        }
+    }
+    let name_slice = active_name_table.expect("active name table entry");
+    assert!(name_slice.windows(b"PdfCraftPrint1".len()).any(|w| w == b"PdfCraftPrint1"));
+    assert!(name_slice.windows(copy.len()).any(|w| w == copy.as_slice()));
+    assert!(!name_slice.windows(b"Arial".len()).any(|w| w == b"Arial"));
+    assert!(!name_slice.windows(arial.len()).any(|w| w == arial.as_slice()));
+
+    // spooled_pdf honours the toggle.
+    assert_eq!(spool::spooled_pdf(&raw, false).as_ref(), raw.as_slice());
+    assert_ne!(spool::spooled_pdf(&raw, true).as_ref(), raw.as_slice());
+}
+
+#[test]
+fn type0_inline_cidfont_and_corrupt_programs_are_handled_safely() {
+    let sfnt = synthetic_sfnt(&[(3, 1, 0x0409, 1, &utf16be("Calibri"))]);
+    let mut doc = Document::new_empty();
+    let good_prog = doc.add(Object::Stream(Stream::flate(Dict::new(), &sfnt)));
+    let bad_prog = doc.add(Object::Stream(Stream::flate(Dict::new(), b"not-a-valid-sfnt")));
+
+    // Type 0 with inline CIDFont and inline FontDescriptor pointing to good_prog.
+    let mut inline_desc = Dict::new();
+    inline_desc.set(b"FontName".to_vec(), Object::name("ZZZZZZ+Calibri"));
+    inline_desc.set(b"FontFile2".to_vec(), Object::Ref(good_prog));
+    let mut inline_cid = Dict::new();
+    inline_cid.set(b"Subtype".to_vec(), Object::name("CIDFontType2"));
+    inline_cid.set(b"BaseFont".to_vec(), Object::name("ZZZZZZ+Calibri"));
+    inline_cid.set(b"FontDescriptor".to_vec(), Object::Dict(inline_desc));
+    let mut type0 = Dict::new();
+    type0.set(b"Type".to_vec(), Object::name("Font"));
+    type0.set(b"Subtype".to_vec(), Object::name("Type0"));
+    type0.set(b"BaseFont".to_vec(), Object::name("ZZZZZZ+Calibri"));
+    type0.set(b"DescendantFonts".to_vec(), Object::Array(vec![Object::Dict(inline_cid)]));
+    let type0_ref = doc.add(Object::Dict(type0));
+
+    // A second font with a corrupt program must keep its original name.
+    let mut bad_desc = Dict::new();
+    bad_desc.set(b"FontName".to_vec(), Object::name("BrokenFont"));
+    bad_desc.set(b"FontFile2".to_vec(), Object::Ref(bad_prog));
+    let bad_desc_ref = doc.add(Object::Dict(bad_desc));
+    let mut bad_font = Dict::new();
+    bad_font.set(b"Subtype".to_vec(), Object::name("TrueType"));
+    bad_font.set(b"BaseFont".to_vec(), Object::name("BrokenFont"));
+    bad_font.set(b"FontDescriptor".to_vec(), Object::Ref(bad_desc_ref));
+    let bad_font_ref = doc.add(Object::Dict(bad_font));
+
+    let mut cat = Dict::new();
+    cat.set(b"Type".to_vec(), Object::name("Catalog"));
+    cat.set(b"Fonts".to_vec(), Object::Array(vec![Object::Ref(type0_ref), Object::Ref(bad_font_ref)]));
+    let root = doc.add(Object::Dict(cat));
+    doc.trailer_mut().set(b"Root".to_vec(), Object::Ref(root));
+
+    let raw = write_full(&doc, &SaveOptions::default()).unwrap();
+    let isolated = font_names::isolate_embedded_fonts(&raw).unwrap().unwrap();
+    let reopened = Document::open(Arc::new(isolated)).unwrap();
+    let cat_dict = reopened.get(reopened.root().unwrap()).as_dict().cloned().unwrap();
+    let fonts_arr = cat_dict.get(b"Fonts").and_then(|f| reopened.resolve(f).as_array().cloned()).unwrap();
+    let t0_dict = reopened.dict(&fonts_arr[0]).unwrap();
+    assert_eq!(t0_dict.name(b"BaseFont"), Some(b"ZZZZZZ+PdfCraftPrint1".as_slice()));
+    let cid_dict = t0_dict.get(b"DescendantFonts").and_then(Object::as_array).unwrap()[0].as_dict().unwrap();
+    assert_eq!(cid_dict.name(b"BaseFont"), Some(b"ZZZZZZ+PdfCraftPrint1".as_slice()));
+    let cid_desc = cid_dict.get(b"FontDescriptor").and_then(Object::as_dict).unwrap();
+    assert_eq!(cid_desc.name(b"FontName"), Some(b"ZZZZZZ+PdfCraftPrint1".as_slice()));
+
+    // Corrupt font stays untouched.
+    let bad_font_dict = reopened.dict(&fonts_arr[1]).unwrap();
+    assert_eq!(bad_font_dict.name(b"BaseFont"), Some(b"BrokenFont".as_slice()));
+    let bad_desc_dict = reopened.dict(bad_font_dict.get(b"FontDescriptor").unwrap()).unwrap();
+    assert_eq!(bad_desc_dict.name(b"FontName"), Some(b"BrokenFont".as_slice()));
+
+    // Exhausted decode budget leaves fonts untouched rather than panicking.
+    let mut zero_budget = font_names::DecodeBudget::new(4);
+    assert_eq!(font_names::isolate_embedded_fonts_with_budget(&raw, &mut zero_budget).unwrap(), None);
+
+    // Truncated sfnt bytes never panic.
+    for len in 0..sfnt.len() {
+        let _ = font_names::rename_sfnt_name_table(&sfnt[..len], "PdfCraftPrint1");
+    }
+}
+
+#[test]
+fn transparency_detection_guards_photo_signatures_and_ignores_inert_groups() {
+    // Page 1: opaque page with bare `/Group << /S /Transparency >>` (Word style) -> false.
+    // Page 2: transparent photo signature (Image XObject with `/SMask` stream) -> true + has_alpha_image.
+    // Page 3: printable highlight annotation with `/CA 0.4` -> true.
+    // Page 4: non-printable annotation with `/CA 0.2` (flag F=0) -> false.
+    let bytes = build_pdf_bytes(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 7 0 R 9 0 R] /Count 4 /MediaBox [0 0 612 792] >>".to_vec(),
+        // 3: Page 1 (bare transparency group only)
+        b"<< /Type /Page /Parent 2 0 R /Group << /S /Transparency >> >>".to_vec(),
+        // 4: Page 2 (image with /SMask)
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Sig 5 0 R >> >> >>".to_vec(),
+        // 5: Signature RGB image referencing soft mask 6 0 R
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R /Length 3 >>\nstream\n\x00\x00\x00\nendstream".to_vec(),
+        // 6: Alpha soft mask stream
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x80\nendstream".to_vec(),
+        // 7: Page 3 (printable highlight annotation with /CA 0.4)
+        b"<< /Type /Page /Parent 2 0 R /Annots [8 0 R] >>".to_vec(),
+        // 8: Printable annotation
+        b"<< /Type /Annot /Subtype /Highlight /F 4 /CA 0.4 /Rect [10 10 100 30] >>".to_vec(),
+        // 9: Page 4 (non-printable annotation with /CA 0.2)
+        b"<< /Type /Page /Parent 2 0 R /Annots [10 0 R] >>".to_vec(),
+        // 10: Non-printable annotation (F=0)
+        b"<< /Type /Annot /Subtype /Highlight /F 0 /CA 0.2 /Rect [10 10 100 30] >>".to_vec(),
+    ]);
+    let doc = Document::open(Arc::new(bytes)).unwrap();
+
+    let p0 = inspect_page_transparency(&doc, 0);
+    assert!(!p0.uses_transparency, "bare transparency group alone should stay vector");
+
+    let p1 = inspect_page_transparency(&doc, 1);
+    assert!(p1.uses_transparency);
+    assert!(p1.has_alpha_image);
+    assert!(p1.reasons.contains(&TransparencyReason::SoftMaskImage));
+
+    let p2 = inspect_page_transparency(&doc, 2);
+    assert!(p2.uses_transparency);
+    assert!(p2.reasons.contains(&TransparencyReason::AlphaBelowOne));
+
+    let p3 = inspect_page_transparency(&doc, 3);
+    assert!(!p3.uses_transparency, "non-printable annotation must not force rasterization");
+
+    assert_eq!(pages_needing_raster_fallback(&doc, &[]), vec![1, 2]);
+
+    // Physical GDI printer triggers raster fallback on transparent pages; Microsoft Print to PDF stays vector.
+    let gdi = should_raster_fallback_for_printer(&doc, &[0, 1], Some("Brother HL-L2350DW"), false);
+    assert!(gdi.rasterize && gdi.suspected_gdi_driver && gdi.transparent_pages == vec![1]);
+
+    let pdf_printer = should_raster_fallback_for_printer(&doc, &[0, 1], Some("Microsoft Print to PDF"), false);
+    assert!(!pdf_printer.rasterize && !pdf_printer.suspected_gdi_driver);
+
+    let opaque_only = should_raster_fallback_for_printer(&doc, &[0, 3], Some("Brother HL-L2350DW"), false);
+    assert!(!opaque_only.rasterize);
+
+    let forced = should_raster_fallback_for_printer(&doc, &[0], Some("Microsoft Print to PDF"), true);
+    assert!(forced.rasterize);
+
+    // Safe raster DPI caps huge sheets without downgrading normal Letter/A4.
+    assert_eq!(safe_raster_dpi((595.28, 841.89), 300.0), 300.0);
+    let poster_dpi = safe_raster_dpi((2592.0, 3456.0), 600.0); // 36 x 48 in
+    assert!(poster_dpi < 260.0 && poster_dpi >= 36.0, "huge ARCH E sheet must clamp DPI: {poster_dpi}");
+}
+
+#[test]
+fn native_paper_matching_and_dimension_parsing() {
+    let media = vec![
+        spool::PaperMedia { name: "Letter Borderless".into(), keyword: "Letter.Fullbleed".into(), size_pt: (612.0, 792.0), is_default: false },
+        spool::PaperMedia { name: "US Letter".into(), keyword: "na_letter_8.5x11in".into(), size_pt: (612.0, 792.0), is_default: true },
+        spool::PaperMedia { name: "A4".into(), keyword: "iso_a4_210x297mm".into(), size_pt: (595.28, 841.89), is_default: false },
+        spool::PaperMedia { name: "4 x 6 Photo".into(), keyword: "oe_photo-l_4x6in".into(), size_pt: (288.0, 432.0), is_default: false },
+    ];
+    // Tie on Letter prefers the driver's default entry, independent of orientation.
+    assert_eq!(spool::match_paper_size((792.0, 612.0), &media, spool::PAPER_MATCH_TOLERANCE_PT), Some(1));
+    // Slight rounding difference within 5 pt still matches A4.
+    assert_eq!(spool::match_paper_size((596.0, 842.0), &media, spool::PAPER_MATCH_TOLERANCE_PT), Some(2));
+    // Completely different size returns None.
+    assert_eq!(spool::match_paper_size((1000.0, 1000.0), &media, spool::PAPER_MATCH_TOLERANCE_PT), None);
+
+    // Parse common specs, PWG names, CUPS custom tokens, and metric/imperial dimensions.
+    let a4 = spool::parse_paper_dimensions("iso_a4_210x297mm").unwrap();
+    assert!(close(a4.0, 595.28) && close(a4.1, 841.89));
+    assert_eq!(spool::parse_paper_dimensions("na_letter_8.5x11in"), Some((612.0, 792.0)));
+    assert_eq!(spool::parse_paper_dimensions("w432h288"), Some((288.0, 432.0)));
+    assert_eq!(spool::parse_paper_dimensions("Folio"), Some((595.28, 935.43)));
+    assert_eq!(spool::parse_paper_dimensions("bad-size"), None);
+
+    // Flexible standard paper matching.
+    assert_eq!(match_standard_paper((597.0, 844.0), 5.0), Some(4)); // A4
+}
+
+#[test]
+fn job_normalization_and_searchable_printer_filter() {
+    let simplex = Printer { name: "Office Laser".into(), default: false, two_sided: Some(false) };
+    let duplex = Printer { name: "Finance Ricoh".into(), default: true, two_sided: Some(true) };
+
+    let raw_job = Job {
+        printer: Some("  Office Laser  ".into()),
+        copies: 0,
+        duplex: Some(Duplex::LongEdge),
+        title: "   ".into(),
+        options: vec![
+            ("InputSlot".into(), "Tray1".into()),
+            ("InputSlot".into(), "Tray2".into()),
+            ("Duplex".into(), "DuplexNoTumble".into()), // handled option -> stripped
+            ("Bad Key".into(), "x".into()),             // invalid whitespace -> stripped
+            ("MediaType".into(), "a=b".into()),         // invalid '=' -> stripped
+        ],
+        ..Job::default()
+    };
+    let norm_simplex = spool::normalize_job(&raw_job, Some(&simplex), Orientation::Auto, Some((792.0, 612.0)));
+    assert_eq!(norm_simplex.printer.as_deref(), Some("Office Laser"));
+    assert_eq!(norm_simplex.copies, 1);
+    assert_eq!(norm_simplex.title, "Document");
+    assert_eq!(norm_simplex.duplex, Some(Duplex::Off), "simplex printer must force Duplex::Off");
+    assert_eq!(norm_simplex.options, vec![("InputSlot".into(), "Tray2".into())]);
+
+    let norm_duplex = spool::normalize_job(&raw_job, Some(&duplex), Orientation::Auto, Some((612.0, 792.0)));
+    assert_eq!(norm_duplex.duplex, Some(Duplex::LongEdge));
+    assert_eq!(spool::resolve_sheet_orientation(Orientation::Auto, (792.0, 612.0)), Orientation::Landscape);
+    assert_eq!(spool::resolve_sheet_orientation(Orientation::Auto, (612.0, 792.0)), Orientation::Portrait);
+    assert_eq!(spool::resolve_sheet_orientation(Orientation::Portrait, (792.0, 612.0)), Orientation::Portrait);
+
+    // Searchable printer picker ranking: exact > prefix > word boundary > multi-token > fuzzy.
+    let list = vec![
+        Printer { name: "Canon imageRUNNER C3325i".into(), default: false, two_sided: Some(true) },
+        Printer { name: "HP LaserJet 400 (Copy 2)".into(), default: false, two_sided: Some(true) },
+        Printer { name: "Microsoft Print to PDF".into(), default: true, two_sided: None },
+        Printer { name: "Brother HL-L2350DW".into(), default: false, two_sided: Some(true) },
+    ];
+    assert_eq!(spool::filter_printers(&list, "").len(), 4);
+    let pdf_hits: Vec<&str> = spool::filter_printers(&list, "pdf").into_iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(pdf_hits, ["Microsoft Print to PDF"]);
+    let multi_hits: Vec<&str> = spool::filter_printers(&list, "hp 400").into_iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(multi_hits, ["HP LaserJet 400 (Copy 2)"]);
+    let fuzzy_hits: Vec<&str> = spool::filter_printers(&list, "ms pdf").into_iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(fuzzy_hits, ["Microsoft Print to PDF"]);
+    assert!(spool::filter_printers(&list, "epson").is_empty());
+}

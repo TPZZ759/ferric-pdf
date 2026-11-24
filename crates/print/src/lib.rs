@@ -20,12 +20,18 @@
 use pdfcraft_content::Matrix;
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, SaveOptions, Stream, write_full};
 
+pub mod font_names;
 pub mod range;
 pub mod spool;
 #[cfg(test)]
 mod tests;
+pub mod transparency;
 
 pub use range::{Subset, select_listed, select_pages};
+pub use transparency::{
+    PageTransparency, RasterFallbackDecision, TransparencyReason, inspect_page_transparency, inspect_transparency, is_likely_xps_virtual_printer,
+    page_uses_transparency, pages_needing_raster_fallback, safe_raster_dpi, should_raster_fallback_for_printer,
+};
 
 /// What can go wrong when printing.
 ///
@@ -258,11 +264,28 @@ pub const PAPERS: [(&str, (f64, f64)); 18] = [
 /// Match a displayed PDF page to a standard sheet, independent of orientation.
 /// Half a point allows rounded metric PDF dimensions without confusing distinct sizes.
 pub fn matching_paper(size: (f64, f64)) -> Option<usize> {
-    if !size.0.is_finite() || !size.1.is_finite() {
+    match_standard_paper(size, 0.5)
+}
+
+/// Match a displayed PDF page to the closest standard paper in [`PAPERS`] within `tolerance_pt`
+/// points per axis, independent of orientation.
+pub fn match_standard_paper(size: (f64, f64), tolerance_pt: f64) -> Option<usize> {
+    if !(size.0.is_finite() && size.1.is_finite() && size.0 > 0.0 && size.1 > 0.0 && tolerance_pt.is_finite() && tolerance_pt >= 0.0) {
         return None;
     }
     let size = (size.0.min(size.1), size.0.max(size.1));
-    PAPERS.iter().position(|(_, p)| (p.0 - size.0).abs() <= 0.5 && (p.1 - size.1).abs() <= 0.5)
+    let mut best: Option<(usize, f64)> = None;
+    for (i, (_, p)) in PAPERS.iter().enumerate() {
+        let dx = (p.0 - size.0).abs();
+        let dy = (p.1 - size.1).abs();
+        if dx <= tolerance_pt && dy <= tolerance_pt {
+            let dist = dx.max(dy);
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some((i, dist));
+            }
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 /// The unprintable margin assumed around the sheet for Fit, Multiple and Booklet.
@@ -577,11 +600,28 @@ fn appearance_matrix(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<Matr
     Some(a)
 }
 
+/// Inherited `/Resources` of a page dict (walking `/Parent` nodes up to 64 levels).
+fn page_resources(doc: &Document, page_dict: &Dict) -> Dict {
+    if let Some(res) = page_dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()) {
+        return res;
+    }
+    let mut parent = page_dict.reference(b"Parent");
+    for _ in 0..64 {
+        let Some(p_ref) = parent else { break };
+        let Some(p_dict) = doc.get(p_ref).as_dict().cloned() else { break };
+        if let Some(res) = p_dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()) {
+            return res;
+        }
+        parent = p_dict.reference(b"Parent");
+    }
+    Dict::new()
+}
+
 /// A Form XObject holding page `index` as it prints (user space; BBox = crop box).
 fn page_form(doc: &mut Document, index: usize, content: Content) -> Result<ObjRef, PrintError> {
     let page = pdfcraft_model::pages(doc).swap_remove(index);
     let crop = page.crop(doc);
-    let mut res = page.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
+    let mut res = page_resources(doc, &page.dict);
     let mut body = if content == Content::FormFieldsOnly { Vec::new() } else { decoded_contents(doc, &page.dict) };
     // Wrap the page content so a state it leaves behind can't affect the annotations.
     if !body.is_empty() {

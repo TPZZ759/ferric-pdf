@@ -13,6 +13,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod actions;
+pub mod batch_scan;
 pub mod camera;
 pub mod camera_clean;
 pub mod camera_edges;
@@ -26,6 +27,7 @@ pub mod links;
 mod object_layout;
 pub mod ocr;
 pub mod optimizer;
+pub mod outlook_guard;
 pub mod scan_clean;
 pub mod signature_image;
 pub mod signature_scan;
@@ -123,7 +125,12 @@ pub fn typed_signature_graphic(text: &str) -> Option<pdfcraft_sign::Graphic> {
     o.contours.iter().any(|c| c.len() > 2).then_some(pdfcraft_sign::Graphic::Outlines(o.contours))
 }
 
+pub use batch_scan::{
+    BatchFileOutcome, BatchProgress, BatchScanJob, BatchScanOptions, BatchStage, BatchSummary, ScanCleanOptions, discover_input_files,
+    is_supported_input as is_supported_batch_input, resolve_output_path as resolve_batch_output_path,
+};
 pub use links::{MAX_REMOTE_DOCUMENT_BYTES, RemoteDocumentPathError, file_spec_for_path, read_remote_document, resolve_remote_document_path};
+pub use outlook_guard::{EphemeralCacheKind, ephemeral_cache_kind, is_ephemeral_mail_cache, suggested_safe_filename};
 /// Comment geometry helpers (text-box line breaking) for frontends.
 pub use pdfcraft_annot::appearance as annot_text;
 pub use pdfcraft_annot::links::{Highlight as LinkHighlight, LinkAction, LinkItem, LinkStyle};
@@ -133,13 +140,20 @@ pub use pdfcraft_annot::{
 };
 pub use pdfcraft_forms::detect;
 pub use pdfcraft_optimize as optimize;
+pub use pdfcraft_optimize::{
+    CompressionPreset, EMAIL_TARGET_BYTES, PresetEstimate, PresetResult, compress_with_preset, compress_with_preset_progress,
+    estimate_compressed_size,
+};
 pub use pdfcraft_preflight as pdfa;
 pub use pdfcraft_print as print;
 pub use pdfcraft_redact::codes::{CODE_SETS as REDACTION_CODE_SETS, CodeSet as RedactionCodeSet};
 pub use pdfcraft_redact::patterns::{
-    MAX_WORDS as REDACT_MAX_WORDS, PATTERNS as REDACT_PATTERNS, Pattern as RedactPattern, find as find_pattern, word_list as redact_word_list,
+    MAX_WORDS as REDACT_MAX_WORDS, PATTERNS as REDACT_PATTERNS, Pattern as RedactPattern, PatternError as RedactPatternError, RedactionTarget,
+    find as find_pattern, find_literal as find_redact_literal, find_regex as find_redact_regex, find_target as find_redact_target, is_valid_abn,
+    is_valid_acn, is_valid_luhn, is_valid_tfn, word_list as redact_word_list,
 };
 pub use pdfcraft_redact::sanitize::{HIDDEN, Hidden};
+pub use pdfcraft_redact::{RedactionReceipt, ResidualMatch, verify_redaction, verify_redaction_with_counts};
 pub use pdfcraft_sign as sign;
 pub use pdfcraft_sign::{SignOptions, SignatureInfo, Status as SignatureStatus, TrustStore};
 pub use pdfcraft_xfdf::Format as DataFormat;

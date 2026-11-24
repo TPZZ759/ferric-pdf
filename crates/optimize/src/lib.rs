@@ -22,10 +22,15 @@
 mod audit;
 mod images;
 mod links;
+pub mod presets;
 pub mod samples;
 mod unused;
 
 pub use audit::{SpaceCategory, SpaceUse, audit_space};
+pub use presets::{
+    CompressionPreset, EMAIL_TARGET_BYTES, PresetEstimate, PresetResult, compress_with_preset, compress_with_preset_progress,
+    compress_with_preset_target, estimate_compressed_size,
+};
 
 use pdfcraft_cos::{Document, ObjRef, Object, Stream, serialize};
 
