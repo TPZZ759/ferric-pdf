@@ -127,9 +127,11 @@ pub(crate) fn date_text_for_pdf(session: &Session) -> Result<String, String> {
 /// The longest author name kept (Preferences ▸ Identity, restored settings).
 pub(crate) const MAX_AUTHOR_CHARS: usize = 200;
 
+pub mod ai_bridge_ui;
 pub mod multi_search;
 pub mod page_dnd;
 pub mod portable;
+pub mod profile_sync;
 mod protect;
 mod recovery;
 pub mod scroll_speed;
