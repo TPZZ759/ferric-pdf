@@ -1,575 +1,333 @@
 <p align="center">
-  <a href="https://getartcraft.com/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artcraft-logo-white.svg">
-      <img alt="ArtCraft" src="docs/brand/artcraft-logo.svg" width="200">
-    </picture>
-  </a>
+  <img src="assets/app-icon/hicolor/256x256/apps/ai.storyteller.pdfcraft.png" alt="PdfCraft Workstation App Icon" width="108" height="108">
 </p>
 
-
-<h1 align="center">PdfCraft</h1>
+<h1 align="center">PdfCraft Workstation</h1>
 
 <p align="center">
-  <b>The PDF workbench; an open-source, clean-room reimplementation of Adobe Acrobat, rebuilt in pure Rust.</b><br>
-  Read, organize, combine, split and secure PDFs in a fast, native app, written in Rust from the ground up.<br>
-  macOS · Windows · Linux · FreeBSD · the web
+  <b>A clean-room, pure-Rust professional PDF workstation built on <a href="https://github.com/storytold/pdfcraft">PdfCraft</a>.</b><br>
+  Image Studio · Font-Matched Text Editing · 66-Language Offline OCR · Smart Redaction · Windows 11 &amp; Classic Outlook Previewer · Agent-Native MCP
 </p>
 
 <p align="center">
-  <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-12a58a">
-  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-0a7563">
-  <img alt="Platforms: macOS, Windows, Linux, FreeBSD, web" src="https://img.shields.io/badge/runs%20on-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20FreeBSD%20%C2%B7%20web-12a58a">
-  <img alt="No account, no telemetry" src="https://img.shields.io/badge/no%20account-no%20telemetry-0a7563">
-</p>
-
-<p align="center">
-  <a href="https://discord.gg/artcraft"><img alt="Join the ArtCraft community on Discord" src="https://img.shields.io/badge/Join%20us%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="40"></a>
-</p>
-
-<p align="center">
-  <a href="https://getartcraft.com/apps/pdfcraft"><b>PdfCraft on getartcraft.com</b></a> ·
-  <a href="https://getartcraft.com/">ArtCraft</a> ·
-  <a href="https://getartcraft.com/apps">All Crafting Apps</a>
-</p>
-
-<br>
-
-<p align="center">
-  <img src="docs/images/pdfcraft-viewer.png" alt="PdfCraft with the PdfCraft Showcase cover page open, the All tools panel on the left and 20 threaded comments on the right" width="100%">
-  <br>
-  <sub>The PdfCraft Showcase, a 13-page specimen PDF, open with the All tools panel and threaded comments.</sub>
+  <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-1d76db">
+  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust%20(unsafe%20forbidden%20in%20core)-0f766e">
+  <img alt="Zero Subscriptions · Zero Telemetry" src="https://img.shields.io/badge/telemetry-zero%20%C2%B7%20100%25%20offline-0f766e">
+  <img alt="Built on PdfCraft" src="https://img.shields.io/badge/built%20on-storytold%2Fpdfcraft-334155">
+  <img alt="MCP Ready" src="https://img.shields.io/badge/MCP-Claude%20%C2%B7%20Antigravity-6366f1">
 </p>
 
 > [!NOTE]
-> **ArtCraft is a community of artists from all walks of life.** Digital, generative, music,
-> games &mdash; if you make things, you're one of us. **[Come say hi on Discord](https://discord.gg/artcraft).**
+> **Built on Open-Source Upstream [PdfCraft (`storytold/pdfcraft`)](https://github.com/storytold/pdfcraft).**
+> This repository is an independent workstation fork built directly on the clean-room Rust PDF engine, renderer, CLI, and `egui` shell created by the **ArtCraft / PdfCraft open-source contributors** (dual-licensed under `MIT OR Apache-2.0`). This fork is not affiliated with or endorsed by ArtCraft; all upstream trademark marks have been removed from our branding while preserving full attribution in [Architecture, Credits, License & Upstream Attribution](#11-architecture-credits-license--upstream-attribution), [NOTICE](NOTICE), and [ATTRIBUTION.md](ATTRIBUTION.md).
 
 <p align="center">
-  <a href="#highlights">Highlights</a> ·
-  <a href="#read-anything-beautifully">Read</a> ·
-  <a href="#find-it-select-it-copy-it">Find</a> ·
-  <a href="#organize-pages-like-cards-on-a-table">Organize</a> ·
-  <a href="#combine-and-split-without-losing-a-thing">Combine &amp; split</a> ·
-  <a href="#open-protected-documents-and-respect-their-rules">Protect</a> ·
-  <a href="#comments-forms-layers-and-attachments">Forms &amp; layers</a> ·
-  <a href="#runs-everywhere-stays-yours">Everywhere</a> ·
-  <a href="#built-for-agents-too">Agents</a> ·
-  <a href="#how-its-built">How it's built</a> ·
-  <a href="#get-started">Get started</a> ·
-  <a href="#whats-next">What's next</a> ·
-  <a href="#downloads">Downloads</a> ·
-  <a href="#the-crafting-apps">Crafting Apps</a>
-</p>
-
----
-
-## Community
-
-PdfCraft is part of [ArtCraft](https://getartcraft.com). Come say hello, get help and follow development:
-
-- **Discord: [discord.gg/artcraft](https://discord.gg/artcraft)**. This is the fastest way to get help and share feedback. The app has a Discord button in its title bar.
-- **Web page:** [getartcraft.com/apps/pdfcraft](https://getartcraft.com/apps/pdfcraft)
-- **Source:** [github.com/storytold/pdfcraft](https://github.com/storytold/pdfcraft)
-
-The ArtCraft name and logos in `docs/brand/` are trademarks of the ArtCraft Team and are not open source. They may be used only unmodified, and only as part of PdfCraft (see `docs/brand/LICENSE-brand.txt`). Forks and modified versions must remove them.
-
-## Highlights
-
-<table>
-<tr>
-<td width="33%" valign="top">
-
-### Faithful
-Real-world typography: world scripts, vertical Japanese, colour emoji, gradients, soft masks and transparency. All of it renders the way the author intended.
-
-</td>
-<td width="33%" valign="top">
-
-### Fearless
-Every save appends your changes and leaves the original bytes untouched. Writes are atomic, undo runs deep, and nothing is lost if you close by mistake.
-
-</td>
-<td width="33%" valign="top">
-
-### Yours
-No account, no telemetry, no cloud. It works offline and opens instantly. The engine, CLI and app are all open source.
-
-</td>
-</tr>
-</table>
-
----
-
-## Read anything, beautifully
-
-PdfCraft renders PDFs with care for the details that make a page feel right: kerning and ligatures, right-to-left and complex scripts, vertical CJK, colour emoji, shadings, blend modes, soft masks and optional content.
-
-<p align="center">
-  <img src="docs/images/pdfcraft-scripts.png" alt="The Scripts of the World page: Arabic, Hebrew, Devanagari, Thai, Greek, Cyrillic, Chinese, Korean, IPA, Armenian, Georgian and Tamil samples, with vertical Japanese in the right margin" width="100%">
+  <img src="docs/images/showcase/01-hero-workstation.png" alt="PdfCraft Workstation showing an executive project brief in Midnight Navy theme with Fluent Blue accent, crisp white page canvas, contextual tool bar, and All Tools dock" width="100%">
   <br>
-  <sub>Twelve writing systems on one page, plus vertical Japanese, at 125%.</sub>
+  <sub><b>Executive Workstation</b> — Midnight Navy chrome with Fluent Blue accent and crisp white pages, displaying a multi-page architectural brief.</sub>
 </p>
-
-- **Deep zoom stays sharp.** Large pages render in tiles, so text stays crisp at any magnification.
-- **Built to survive bad files.** Every page renders in isolation and damaged documents are repaired. Across the 983-file pdf.js test corpus the result is 0 crashes.
-- **Layouts for every task:** continuous, single page, two-up, view rotation, full screen and a distraction-free Read mode.
-- **Light and dark themes**, both designed to be easy on the eyes for long sessions.
-
-<table>
-<tr>
-<td width="50%"><img src="docs/images/pdfcraft-twoup.png" alt="Two facing pages in Read mode with the dark theme: the Foreword and the Setting Text chapter with its drop cap and pull quote"></td>
-<td width="50%"><img src="docs/images/pdfcraft-dark.png" alt="The dark theme showing the Code and Images chapter, a syntax-coloured listing and a fractal image, with the comments panel open"></td>
-</tr>
-<tr>
-<td align="center"><sub>Two-up Read mode, ready for long reading</sub></td>
-<td align="center"><sub>The dark theme, with the comments panel open</sub></td>
-</tr>
-</table>
-
-## Find it, select it, copy it
-
-Search the whole document as you type, step through matches with <kbd>⌘G</kbd>, and select text that comes out in the right reading order. That holds for columns, right-to-left runs and CJK too.
-
-## Navigate long documents
-
-Right-click a PDF tab to close it, reopen the last closed file-backed tab, or reveal its file. Closing still asks about unsaved changes. Reopening reads the saved file from disk; it does not restore discarded edits. Reveal selects the file in Explorer or Finder. On Linux and FreeBSD it requests `org.freedesktop.FileManager1.ShowItems`, falling back to opening the containing directory with `xdg-open` when that service is unavailable. Reopen and Reveal are unavailable on the web; Reveal is also unavailable for pathless documents.
-
-Bookmarks, page thumbnails and the document's own page labels (i, ii, 1, 2…) keep you oriented in long documents. Search bookmark titles in the Bookmarks panel to find nested entries even when their parents are collapsed. Matches keep their ancestors for context; Clear restores the unfiltered tree without changing its expansion state.
-
-<table>
-<tr>
-<td width="50%"><img src="docs/images/pdfcraft-find.png" alt="The find bar showing match 10 of 16 for the word 'type', highlighted in the Expressive Type chapter heading"></td>
-<td width="50%"><img src="docs/images/pdfcraft-bookmarks.png" alt="The Bookmarks panel showing the nested outline of the showcase, with page labels such as Cover, i and ii, next to the Scripts of the World page"></td>
-</tr>
-<tr>
-<td align="center"><sub>Find as you type: match 10 of 16</sub></td>
-<td align="center"><sub>Nested bookmarks with the document's own page labels</sub></td>
-</tr>
-</table>
-
----
-
-## Organize pages like cards on a table
-
-Open **Organize pages** to see every page at once:
-- **Select pages:** click, <kbd>⌘</kbd>-click or <kbd>⇧</kbd>-click.
-- **Change them:** rotate, delete, insert blank pages, insert pages from another file, and move them earlier or later.
-- **Undo anything:** <kbd>⌘Z</kbd>, then save.
 
 <p align="center">
-  <img src="docs/images/pdfcraft-organize.png" alt="The Organize pages grid with the showcase's pages as thumbnails, three of them selected, and the page toolbar above" width="100%">
-  <br>
-  <sub>Organize pages with three pages selected and the page tools in the toolbar above.</sub>
+  <a href="#1-what-this-app-really-is">Overview</a> ·
+  <a href="#2-flagship-pdf-image-editing--image-studio">Image Studio</a> ·
+  <a href="#3-9-curated-viewer-themes--7-accent-colours--crisp-white-pages-always">Themes</a> ·
+  <a href="#4-high-fidelity-font-matched-text-editing--inline-format-bar">Text Editing</a> ·
+  <a href="#5-world-class-offline-66-language-ocr--in-place-scan-enhancement">OCR &amp; Scans</a> ·
+  <a href="#6-multi-document--light-table-power-workflows">Split &amp; Search</a> ·
+  <a href="#7-signing-printing-compression--verified-smart-redaction">Sign &amp; Redact</a> ·
+  <a href="#8-deep-windows-11--64-bit-classic-outlook-integration">Windows &amp; Outlook</a> ·
+  <a href="#9-agent-native-control-for-claude--antigravity-zero-in-app-llm-bloat">MCP &amp; Agents</a> ·
+  <a href="#10-deployment-1-click-self-updater--homework-profile-sync">Install &amp; Sync</a> ·
+  <a href="#11-architecture-credits-license--upstream-attribution">Credits</a>
 </p>
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
-**Undo that goes the distance.** Each change is one step in a history you can walk backwards and forwards. The Edit menu names the step ("Undo Rotate pages"), and undo still works after you save.
-
-**Saves you can trust:**
-- *Incremental:* the original bytes stay byte-for-byte intact.
-- *Atomic:* the file is written to a temporary copy, then swapped in.
-- *Verified:* independently checked with qpdf.
-
-When open documents exceed the window width, scroll over the tab strip with the mouse wheel or trackpad, or use its horizontal scrollbar. Opening or switching to a document brings its tab into view.
-
-Unsaved documents carry a dot on their tab, and closing or quitting asks before anything is lost. Changes are autosaved every minute. If PdfCraft ever quits unexpectedly, it offers to recover your work the next time it opens. Encrypted documents stay encrypted on disk.
-
-</td>
-<td width="50%" valign="top"><img src="docs/images/pdfcraft-split.png" alt="The Split document dialog over the organize view, set to one page per file and reporting that it creates 13 files from 13 pages"><br><sub>Split document: one page per file makes 13 files.</sub></td>
-</tr>
-</table>
-
-## Combine and split without losing a thing
-
-**Combine files** merges any number of PDFs into one. Each file gets a bookmark, with its own bookmarks nested underneath.
-
-**Extract** copies the pages you select into a new document. **Split** divides a document every *n* pages, or before the pages you choose.
-
-Nothing quietly disappears along the way:
-- links and named destinations are rewired to the copied pages;
-- form fields stay interactive;
-- layers keep their on/off defaults;
-- attachments come along.
-
-Every page of a combined document renders pixel-identical to its source.
-
-```sh
-pdfcraft-cli combine report.pdf appendix.pdf --out combined.pdf
-pdfcraft-cli extract report.pdf --pages 1,3,5 --out highlights.pdf
-pdfcraft-cli split   report.pdf --every 10 --out-dir parts/
-```
-
 ---
 
-## Open protected documents and respect their rules
+## 1. What This App Really Is
 
-PdfCraft implements the PDF standard security handler completely:
-- every revision, from 40-bit RC4 to AES-256;
-- user and owner passwords, including Unicode passwords normalised with SASLprep;
-- crypt filters and attachment-only encryption.
+**PdfCraft Workstation** is a fast, local-first, pure-Rust PDF editor, viewer, OCR workbench, and shell suite engineered for serious daily Windows, Classic Outlook, and AI-assisted document workflows — without subscriptions, accounts, telemetry, or bloated in-app LLM sidebars.
 
-Documents restricted by their author show a clear notice, and PdfCraft honours their permissions. Enter the owner password and the restrictions lift. Edits to encrypted documents are saved encrypted, under the same keys.
-
-<table>
-<tr>
-<td width="50%" valign="top"><img src="docs/images/pdfcraft-properties.png" alt="The Document Properties dialog on its Description tab, with editable title, author, subject and keywords, and tabs for Security, Fonts and Advanced"><br><sub>Document Properties, Description tab</sub></td>
-<td width="50%" valign="top">
-
-**Document Properties** shows:
-- the document's title, author, subject and keywords, which you can edit;
-- the fonts it uses and whether each is embedded;
-- PDF version, page size, tags, fields, layers and attachments;
-- the full security picture: encryption method, which password opened it, and each permission.
-
-</td>
-</tr>
-</table>
-
-## Comments, forms, layers and attachments
-
-<table>
-<tr>
-<td width="50%"><img src="docs/images/pdfcraft-forms.png" alt="The Interactive Form page with highlighted text fields, checkboxes, radio buttons, a list and a signature field, and the Fields panel listing all 13 fields and their values"></td>
-<td width="50%"><img src="docs/images/pdfcraft-layers.png" alt="The Review and Markup page with highlights, shapes, ink and an APPROVED stamp under a DRAFT watermark, and the Layers panel with Draft watermark and Print-only notes"></td>
-</tr>
-<tr>
-<td valign="top"><b>Forms</b>: every field with its current value, field highlighting, and checkboxes, radio buttons, lists and signatures drawn the way their author designed them.</td>
-<td valign="top"><b>Layers</b>: switch optional content on and off and the page re-renders instantly. <b>Comments</b> appear as threaded conversations, and <b>attachments</b> can be opened or saved.</td>
-</tr>
-</table>
-
-## Every tool, one keystroke away
-
-Press <kbd>⌘K</kbd> to search every tool and command, or browse the **All tools** catalogue. Tools that are still in development are marked with the milestone that will ship them.
-
-<table>
-<tr>
-<td width="50%"><img src="docs/images/pdfcraft-palette.png" alt="The command palette searching for 'page', listing Page grid, Page labels, Rotate pages, Insert pages, Delete pages, Extract pages and more, each with the tool it belongs to"></td>
-<td width="50%"><img src="docs/images/pdfcraft-tools.png" alt="The Welcome to PdfCraft home screen with recommended tools, a recent file, a privacy note, and the full tool catalogue in the side panel"></td>
-</tr>
-<tr>
-<td align="center"><sub>The <kbd>⌘K</kbd> command palette</sub></td>
-<td align="center"><sub>The home screen and the All tools catalogue</sub></td>
-</tr>
-</table>
-
----
-
-## Runs everywhere, stays yours
-
-- **Native on macOS, Windows, Linux and FreeBSD**, and **in the browser** through WebAssembly, from the same Rust codebase. Windows builds come for x64, x86 and ARM64 (Windows on ARM, no emulation); every ARM64 change is tested on ARM64 hardware in CI.
-- **Private by design.** Documents never leave your machine. There's no account, no telemetry and no cloud processing.
-- **Engine first.** Parsing, rendering and editing live in reusable library crates. The interface is one swappable layer on top.
-- **Scriptable.** The `pdfcraft-cli` tool (see [Built for agents, too](#built-for-agents-too)) covers inspecting, rendering, extracting text, editing, combining, extracting pages and splitting. Robustness sweeps run on the same engine as the app.
-
-```sh
-pdfcraft-cli info  form.pdf                                  # structure as JSON
-pdfcraft-cli text  paper.pdf --page 3                        # reading-order text
-pdfcraft-cli edit  in.pdf --rotate 1,2:90 --delete 5 --title "Q3" --out out.pdf
-```
-
----
-
-## Built for agents, too
-
-Every engine feature is reachable without the GUI, through one table of JSON-Schema-described tools: open, inspect, render pages to PNG, extract and find text, rotate, delete, move and insert pages, edit bookmarks and page labels, add, reply to, restyle and delete comments (highlight a phrase just by naming it), list and fill in form fields, protect with passwords, set metadata, undo and redo, save, combine, extract and split. Three front doors share it:
-
-- **`pdfcraft-cli run`**, for one-off calls and JSON scripts:
-
-  ```sh
-  pdfcraft-cli tools                                        # every tool and its JSON Schema
-  pdfcraft-cli run text_find doc=1 query=invoice            # key=value; values parse as JSON
-  pdfcraft-cli run --script review.json                     # e.g. comment_add {"type": "highlight", "find": "total due"}
-  pdfcraft-cli run --script steps.json --root ./work        # several steps in one session
-  ```
-
-  With `--root`, every file the script's steps read or write stays in that directory, including the PNG a step saves with `"out"` (the script itself is read from wherever you name it).
-
-- **An MCP server**, for AI agents such as Claude. **It is opt-in:** PdfCraft never starts it on its own, and it opens no network port. It runs only while an agent launches `pdfcraft-cli mcp`, talks over stdin/stdout, and stops when the agent disconnects. To enable it, add it to your agent's MCP configuration:
-
-  ```json
-  { "mcpServers": { "pdfcraft": { "command": "pdfcraft-cli", "args": ["mcp", "--root", "/path/to/your/pdfs"] } } }
-  ```
-
-  `--compact` shrinks the tool list the agent has to read: `tools/list` returns about ten core tools plus `tool_search` and `tool_call`, which find and run every other tool, so the list costs far fewer tokens. Every tool still works.
-
-  `--root` confines every file the agent can read or write to one directory. Builds that should not include the server at all can use `cargo build -p pdfcraft-cli --no-default-features`.
-
-- **The Rust API** (`pdfcraft_automation::Automation::call`), for embedding.
-
-Edits stay in memory, undoable, until `doc_save`. Saving to the same file appends an incremental update, so the original bytes are preserved, and the write is atomic. Unsaved changes are never discarded silently.
-
-### Driving the app itself
-
-Start the desktop app with `pdfcraft --control ~/.pdfcraft-control.json` and an agent can see and operate the real interface: the widget tree with labels and positions (from the accessibility tree), clicks, typing, keys, commands, view options and screenshots. This is also off by default. It listens only on loopback, and every connection must present the random token written to that file, which only you can read.
-
-Keep the control file in a folder only you can write, not a shared one such as `/tmp`: another user could create the file there first and receive your commands. `pdfcraft-cli ui` refuses a control file that is a symbolic link, and on macOS, Linux and FreeBSD one that another user owns or can read or write. The app doesn't start if it can't write the file.
-
-```sh
-pdfcraft-cli ui --control ~/.pdfcraft-control.json inspect query=rotate      # find widgets
-pdfcraft-cli ui --control ~/.pdfcraft-control.json click label="Organize pages"
-pdfcraft-cli ui --control ~/.pdfcraft-control.json key key=K modifiers='["command"]'
-pdfcraft-cli ui --control ~/.pdfcraft-control.json command id=comment.square   # pick a tool, then draw:
-pdfcraft-cli ui --control ~/.pdfcraft-control.json drag from='[400,300]' to='[600,420]'
-pdfcraft-cli ui --control ~/.pdfcraft-control.json screenshot --out window.png
-pdfcraft-cli ui --control ~/.pdfcraft-control.json resize width=1200 height=800
-pdfcraft-cli ui --control ~/.pdfcraft-control.json focus label="Read"
-pdfcraft-cli ui --control ~/.pdfcraft-control.json inspect focused=true
-pdfcraft-cli ui --control ~/.pdfcraft-control.json quit
-```
-
-`ui.dock` arranges the `tools` and `inspector` panels; `canvas` is the protected document view.
-Each per-panel request requires a `panel` ID and an `operation`: `open`, `close`,
-`activate`, `float` with `rect: [x, y, width, height]`, or `move` with `target` and
-`zone: center|left|right|top|bottom`. For example,
-`{"operation":"float","panel":"tools","rect":[100,100,320,440]}` floats Tools.
-`ui.dock.reset` restores the default
-arrangement. The control channel accepts these methods directly; `ui.command` also accepts
-`{"id":"ui.dock","params":{...}}`. Saved preferences retain groups, active tabs, visibility
-and floating geometry. Invalid requests return an error without changing the document or layout.
-
-
-`resize` requests a native inner-window size in logical points (each dimension must be between 320 and 8192); the window manager may constrain it. `state` reports the observed `window.width`, `window.height` and `window.pixels_per_point`. `focus` accepts exactly one widget `id` or unique enabled, focusable `label`; subsequent `key` requests traverse or activate the actual widgets. `inspect` includes focusability and accepts a `focused` filter. `quit` takes no parameters: clean documents exit normally, while unsaved edits or typing open the existing Save/Don't save/Cancel prompt and return `quitting: false, needs_confirmation: true`. It never silently discards work. Window resizing and application quit are native-only.
-
----
-
-## How it's built
-
-PdfCraft is a Cargo workspace of focused crates, layered so the core never depends on the UI:
-
-| Crate | What it does |
+| Design Principle | What It Means in Practice |
 |---|---|
-| `pdfcraft-filters` | Every PDF stream filter (Flate, LZW, ASCII85, RunLength, predictors), encode and decode, property-tested |
-| `pdfcraft-crypt` | The standard security handler: RC4, AES-128/256, revisions 2–6, permissions |
-| `pdfcraft-cos` | The PDF object layer: tolerant parsing, repair, copy-on-write edits, incremental and full writing |
-| `pdfcraft-organize` | Page operations, combine / extract / split, bookmarks, page labels, document information |
-| `pdfcraft-fonts` | Font metrics and encodings for generated appearances |
-| `pdfcraft-annot` | Comments: builders and appearance streams for notes, text markup, shapes, ink and text boxes; replies, status, edits |
-| `pdfcraft-forms` | Interactive forms: the field model, filling with regenerated appearances, Clear form |
-| `pdfcraft-render` | Rendering, inspection and text extraction with reading order |
-| `pdfcraft-engine` | The façade every frontend uses: sessions, edits, undo, saving, the tool catalogue |
-| `pdfcraft-automation` | Agent control: the headless tool table, `pdfcraft-cli run`, and the opt-in MCP server |
-| `pdfcraft-ui-egui` | The desktop and web interface |
-
-**Quality gates.** Every change passes the same automated checks:
-- formatting, and Clippy with warnings as errors;
-- 200+ unit, property and UI tests;
-- crate-layering rules and a WebAssembly build check;
-- an asset-licence audit.
-
-On top of those, two corpus sweeps run over real-world files:
-- **Opening and rendering:** of the 983 pdf.js test files, 963 open and render cleanly, with 0 crashes.
-- **Open, edit and save round trips:** 958 succeed.
-
-The output is verified with independent tools: hayro, qpdf and poppler.
-
-PdfCraft is a clean-room implementation. Its behaviour comes from the ISO 32000 specification and black-box observation, never from anyone else's code. Every icon, font and image is openly licensed and listed in [ATTRIBUTION.md](ATTRIBUTION.md).
-
-## Get started
-
-Building needs Rust 1.95 or later.
-
-```sh
-git clone https://github.com/storytold/pdfcraft
-cd pdfcraft
-cargo xtask models                                # fetch the OCR models Scan & OCR needs (release builds include them)
-cargo run --release -p pdfcraft -- some.pdf     # desktop app
-cargo xtask demo-pdf                              # build the showcase PDF used in these screenshots
-cargo xtask screenshots                           # regenerate every screenshot in this README
-```
-
-The interface language is chosen in **Menu → Edit → Preferences…** (Command-comma on macOS,
-Ctrl-comma elsewhere, also with no document open; Auto follows the system language;
-see [docs/localization.md](docs/localization.md)) and saved. Japanese covers commands,
-dialogs, panels and keyboard shortcuts. Command search accepts the translated label, the
-English label and the stable command id; filenames, PDF contents, author names, custom
-action names and error details from the engine or the operating system keep their own text.
-
-Japanese fonts come from [craft-fonts](https://github.com/storytold/craft-fonts), an optional build
-input that every release includes. To build with them (Japanese interface text, and Japanese text in
-edited PDFs):
-
-```sh
-git clone https://github.com/storytold/craft-fonts ../craft-fonts
-CRAFT_FONTS_DIR=../craft-fonts cargo run --release -p pdfcraft -- some.pdf
-```
-
-Each [GitHub release](https://github.com/storytold/pdfcraft/releases) has ready-made builds for macOS,
-Windows, Linux (AppImage, Flatpak, `.deb`, `.rpm` and a tarball), FreeBSD and the web; see
-[Downloads](#downloads). On Gentoo, the community [::snakebyte
-overlay](https://github.com/switch87/snakebyte-overlay) packages the Linux release as
-`app-text/pdfcraft-bin` (not maintained by the PdfCraft team):
-
-```sh
-eselect repository add snakebyte git https://github.com/switch87/snakebyte-overlay.git
-emaint sync -r snakebyte
-echo 'app-text/pdfcraft-bin ~amd64' >> /etc/portage/package.accept_keywords/pdfcraft
-emerge --ask app-text/pdfcraft-bin
-```
-
-Logs, environment variables and other development notes are in [docs/development.md](docs/development.md).
-
-## What's next
-
-PdfCraft is young and moving fast. The aim is a workbench where you can view, organize, annotate, fill, sign and edit PDFs, at parity with Acrobat Pro.
-
-**Where it stands (October 2026), honestly:** PdfCraft is **alpha**. Most of Acrobat Pro's offline features exist in some form (57% of all tracked features, 94% of the must-haves). For everyday work (viewing, commenting, filling and signing forms, organizing pages) it is about 55% of the way to replacing Acrobat; against all of Acrobat Pro, about 49%; for someone who only needs the essentials, about 66%. Every everyday workflow can be completed, but converting and sharing is weak: no Office-to-PDF, and Word export that loses layout.
-
-- **Good today:** viewing and search; organizing, combining and splitting; most kinds of comment; filling and authoring forms (with sandboxed JavaScript); passwords, redaction and sanitizing; basic digital signatures; printing; the Accessibility Checker; agent control through the CLI and MCP.
-- **Still borrowed:** pages are drawn by the `hayro` crate while our own renderer is built.
-- **Thin or missing:** reliable editing of existing text (especially CJK and right-to-left), OCR beyond Latin script, Office import/export, signature tokens and online long-term validation, Preflight and PDF/X/UA, printing from the web build, physical printer fidelity, and full XFA forms.
-- **Hardening:** fuzzing still turns up crashes and hangs on hostile files; each one is fixed with a regression test. Quality has not yet been compared with Acrobat side by side.
-
-**Next, in order:** Office-to-PDF and a Word export that keeps layout, the reported bugs and the Chinese interface font, a fidelity harness against Acrobat and the renderer, editing existing content, then the Pro workflows (OCR, Office, Preflight, signatures, accessibility tagging) and 1.0 polish.
-
-The summary is in **[ROADMAP.md](ROADMAP.md)**; the full assessment by dimension and area is in [docs/target-app-parity.md](docs/target-app-parity.md), the ranked gaps in [docs/gaps.md](docs/gaps.md), and the milestones in [docs/roadmap.md](docs/roadmap.md).
+| **Zero subscriptions, zero cloud, zero telemetry** | Every render, edit, OCR pass, redaction, signature, table extraction, and image adjustment executes 100% locally on your CPU/GPU. No background network calls at startup. |
+| **Memory-safe clean-room Rust core** | Workspace-wide `unsafe_code = "forbid"` across all PDF parsing, rendering, editing, OCR, redaction, signing, and UI crates (only the thin Win32 COM shell boundary in `pdfcraft-preview` uses documented FFI, while its rendering core forbids `unsafe`). |
+| **Fearless atomic & incremental saves** | Standard edits append clean incremental updates leaving original bytes untouched; atomic temp-file swaps, deep multi-step undo/redo across saves, and crash recovery keep documents safe. |
+| **Zero in-app AI bloat — Agent-Native instead** | Rather than embedding proprietary cloud LLMs inside your PDF reader, PdfCraft exposes an opt-in stdio **MCP server** (`pdfcraft-cli mcp --compact`) and an authenticated loopback **Live GUI Bridge** (`--ai-bridge`) for **Claude Desktop**, **Claude Code**, and **Google Antigravity**. |
+| **Built for daily Windows 11 & Classic Outlook work** | Ships with a native 64-bit COM Preview Handler (`pdfcraft-preview.dll`) for Outlook & File Explorer, Explorer cover thumbnails, right-click PDF actions, Outlook temp-cache save protection, and 1-click *Email This PDF*. |
 
 ---
 
-## Downloads
+## 2. Flagship PDF Image Editing & Image Studio
 
-**New to PdfCraft?** Download it from the [PdfCraft page on getartcraft.com](https://getartcraft.com/apps/pdfcraft). That's the easiest way to install it.
+Most PDF editors treat embedded images as static boxes you can barely nudge or delete. PdfCraft turns **Edit a PDF** into a real **Image Studio** operating directly on native PDF raster XObjects and nested Form XObjects (from Word, PowerPoint, Canva, Figma, Chrome, and InDesign).
 
-**Want a specific build or format?** On GitHub, the [latest release](https://github.com/storytold/pdfcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/pdfcraft/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
+<p align="center">
+  <img src="docs/images/showcase/02-image-studio.png" alt="Flagship Image Studio showing an architectural hero photo selected with 8 resize handles, top rotation knob, floating contextual action bar, live DPI quality badge, and Image Studio left panel" width="100%">
+  <br>
+  <sub><b>Flagship Image Studio</b> — 1st-click selection with 8 resize handles, top rotation knob, floating contextual toolbar, and real-time Image Studio side panel showing native resolution &amp; DPI sharpness badge.</sub>
+</p>
 
-### Windows
+### Direct On-Canvas Manipulation
+- **Smart 1st-Click Selection:** Click any embedded photo, logo, chart, or pasted image to select it immediately whenever the click does not land on editable text above it. Full-page scanned backgrounds and vector templates stay safely locked behind <kbd>Alt</kbd>+Click so clicking margins never drags the page background.
+- **Nested Form XObject Transparency:** Word, PowerPoint, Figma, Canva, and Chrome routinely wrap images inside single-image **Form XObjects**. PdfCraft inspects nested streams and exposes their inner raster seamlessly for **Replace**, **Save As**, **Image Studio adjustments**, **Remove White BG**, **Crop**, and **DPI diagnostics** without touching sibling placements or other pages.
+- **8 Resize Handles + Top Rotation Knob:** Corner handles lock aspect ratio by default (hold <kbd>Shift</kbd> to unlock free stretch); edge midpoint pills scale cleanly along one axis. Drag the top rotation knob smoothly to any angle (hold <kbd>Shift</kbd> for `15°` snap increments).
+- **Live Pixel Texture Preview & Magnetic Snap Guides:** Dragging, resizing, or rotating renders the real bitmap pixels live alongside a floating size/DPI or angle pill and magnetic alignment guides to page edges, centres, `0.5 in` margins, and sibling objects (hold <kbd>Alt</kbd> to bypass snapping).
+- **Floating Contextual Action Bar:** Hovers directly above any selected image with 1-click **Crop**, **Adjust**, **Remove White BG**, **Rotate 90° CCW/CW**, **Flip H/V**, **Arrange Z-Order**, **Duplicate**, **Copy Image**, **Replace**, **Save As**, and **Delete**.
 
-| Build | Installer | Portable |
+### Interactive On-Canvas Visual Crop Mode
+
+<p align="center">
+  <img src="docs/images/showcase/03-image-interactive-crop.png" alt="Interactive On-Canvas Crop Mode in Obsidian Dark with Emerald Teal accent showing dimmed outer mask, crisp white corner L-brackets, rule-of-thirds guides, and floating aspect-ratio & Apply/Discard control bar" width="100%">
+  <br>
+  <sub><b>Interactive On-Canvas Crop Mode</b> — White L-bracket corners, rule-of-thirds guides, aspect-ratio presets (<code>Free</code>, <code>Original</code>, <code>1:1</code>, <code>4:3</code>, <code>16:9</code>), and non-destructive <b>Apply</b> vs destructive <b>Discard</b> pixel trim.</sub>
+</p>
+
+- **Non-Destructive Clip (`Apply`):** Writes a clean PDF clip path so hidden pixels remain recoverable and original XObjects stay intact.
+- **Destructive Pixel Trim (`Discard`):** Physically crops the raster bitmap and embeds a smaller image to permanently strip hidden borders and shrink PDF size — without affecting other placements of the same XObject.
+
+### Real Engine Before & After: Feathered `/SMask` Background Removal, Auto-Enhance & Rounded Corners
+
+<p align="center">
+  <img src="docs/images/showcase/04-image-bg-removal-before-after.png" alt="Side-by-side real pdfcraft-cli render comparing original embedded white-box emblem and hazy square photo against feathered /SMask transparent background removal, Auto-Enhance, and 12% rounded corners" width="100%">
+  <br>
+  <sub><b>Genuine Engine Output</b> — Rendered directly via <code>pdfcraft-cli</code> before and after a single <code>pdfcraft_engine::ImageEdit::Adjust</code> pass: solid white square removed via feathered PDF <code>/SMask</code>, plus 1st–99th percentile Auto-Enhance, sharpening, saturation lift, and antialiased rounded corners.</sub>
+</p>
+
+### Image Studio Panel, Clipboard & Keyboard Shortcuts
+
+| Category | Capabilities |
+|---|---|
+| **DPI & Resolution Card** | Live native pixels, physical dimensions, effective DPI, colour-coded tier (`Low res` / `Acceptable` / `Sharp` / `Oversized`), plus 1-click **Optimize 150 DPI** when an image exceeds 300 DPI. |
+| **Quick Magic** | **Auto-Enhance** (1st–99th percentile histogram auto-levels + clarity), **Remove White BG** (edge-flood or global with tolerance, edge feathering, target colour & real `/SMask`), **Greyscale**, **B&W Scan** (Sauvola adaptive threshold), and **Invert**. |
+| **Tone, Clarity & Style** | Brightness, Contrast, Saturation, Exposure, Sharpness, live **Opacity (`5–100%`)**, antialiased **Corner Radius (`0–50%`, circle/oval mask at 50%)**, and vector **Border** (point width + RGB colour). |
+| **Clipboard & Drag-and-Drop** | <kbd>Ctrl</kbd>+<kbd>V</kbd> pastes OS clipboard screenshots directly onto the page; <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the selected image's real RGBA bitmap to paste into Outlook/Word/Slack; <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicates (`+18 pt` offset); <kbd>Arrow</kbd> nudges `1 pt` (<kbd>Shift</kbd>+<kbd>Arrow</kbd> `10 pt`); drag-and-drop `PNG/JPG/WebP/TIFF/GIF/BMP/JP2` straight onto any open page. |
+
+See [docs/editing-images.md](docs/editing-images.md) for the full technical reference and automation schema.
+
+---
+
+## 3. 9 Curated Viewer Themes × 7 Accent Colours — Crisp White Pages Always
+
+Long document sessions demand comfortable viewer chrome **without corrupting the colours of the PDF pages themselves**. PdfCraft ships **9 curated viewer themes** paired with **7 WCAG AA-verified accent colours** (**63 verified combinations**) — and syncs the native Windows 11 DWM title bar automatically.
+
+<p align="center">
+  <img src="docs/images/showcase/05-themes-picker.png" alt="Live Viewer Theme and Accent Colour popover showing 5 Dark themes, 4 Light themes, 7 accent swatches with Midnight Navy and Warm Amber active, and the Pages stay white guarantee" width="100%">
+  <br>
+  <sub><b>Viewer Theme &amp; Accent Switcher</b> — 5 Dark themes, 4 Light themes, and 7 accents with instant live preview and the <b>Pages stay white</b> guarantee (optional Reading Colours remain separately controllable).</sub>
+</p>
+
+| Dark Themes (`5`) | Light Themes (`4`) | Accent Colours (`7` WCAG AA-Verified) |
 |---|---|---|
-| x64 (64-bit Intel/AMD) | `pdfcraft-<ver>-windows-x64.msi` | `pdfcraft-<ver>-windows-x64-portable.zip` |
-| arm64 (Snapdragon and other ARM PCs) | `pdfcraft-<ver>-windows-arm64.msi` | `pdfcraft-<ver>-windows-arm64-portable.zip` |
-| x86 (32-bit) | `pdfcraft-<ver>-windows-x86.msi` | `pdfcraft-<ver>-windows-x86-portable.zip` |
+| **Obsidian Dark** — Modern Fluent 11 deep charcoal | **Porcelain Slate** — Crisp Fluent cool porcelain | **Fluent Blue** · **Royal Indigo** |
+| **Midnight Navy** — Executive deep sapphire-navy | **Classic Silver** — Colour-neutral print-proofing grey | **Emerald Teal** · **Forest Green** |
+| **Graphite Pro** — Neutral studio grey (zero blue tint) | **Warm Alabaster** — Soft daytime paper-warm chrome | **Warm Amber** · **Crimson Ruby** |
+| **Pure Pitch (OLED)** — True deep black focus mode | **Nordic Frost** — Cool airy mist-blue workspace | **Monochrome Slate** |
+| **Warm Charcoal** — Low-blue-light espresso charcoal | | |
 
-Installers and executables are code-signed.
+---
 
-The portable zip runs from any folder, a USB stick included. Its `portable.txt` keeps the settings,
-logs and crash recovery in a `PdfCraftData` folder next to `pdfcraft.exe`, so nothing is written to
-`%APPDATA%`; delete that file to use the normal per-user folders.
+## 4. High-Fidelity Font-Matched Text Editing & Inline Format Bar
 
-The MSI installs for all users and requires administrator privileges. It adds "Edit with PdfCraft"
-to the right-click menu of PDF files in File Explorer (on Windows 11, under "Show more options"),
-without changing which app opens PDFs by default. For unattended deployment without a desktop
-shortcut, run from an elevated terminal:
+Editing existing PDF text normally fails by substituting mismatched system fonts, corrupting spacing, or mangling neighbouring glyphs. PdfCraft rewrites inline text directly in the **document's own fonts** and renders live drafts through the real PDF engine so what you see while typing matches what gets saved.
+
+- **Measured Fidelity:** **`98.9%`** retype fidelity on the real-world `pdf.js` corpus, **`99.0%`** on generated multi-font documents, and **`100.0%`** pixel identity on every untouched pixel of the page.
+- **Scanned-Word Inline Editing (`91.1%` measured):** Recognises covered OCR text layers (including Microsoft Lens and scanner PDFs) and edits the underlying scanned photo cleanly without colliding with adjacent words.
+- **Live Document-Font Preview & Format Panel:** Shows the page's real active font, weight, size, colour, and alignment in the inline Format bar; forced-justified lines absorb longer edits into natural word gaps while preserving right margins; restricted documents clearly explain which permission flags forbid modification.
+- **Find & Replace:** Document-wide search and inline replacement with full single-step undo/redo.
+
+---
+
+## 5. World-Class Offline 66-Language OCR & In-Place Scan Enhancement
+
+Scanned contracts, receipts, and crooked multi-page invoices become razor-sharp, deskewed, searchable PDFs in one click — **100% offline** using SHA-256 verified `.rten` pure-Rust PP-OCR tensor models (zero Python runtime, zero cloud uploads).
+
+<p align="center">
+  <img src="docs/images/showcase/09-scan-enhance-ocr.png" alt="Auto-detected scan banner at top and Enhance Scanned File modal dialog showing Colour/Greyscale/B&W modes, Clean-up strength, Auto-deskew, border shadow removal, text sharpening, and despeckling" width="100%">
+  <br>
+  <sub><b>Auto-Detected Scan Banner &amp; Enhance Scanned File</b> — Automatically detects image-only scanned PDFs and offers 1-click deskew, copier border shadow removal, Sauvola adaptive B&amp;W, sharpening, and searchable OCR.</sub>
+</p>
+
+- **66-Language Parallel Offline OCR:** Multi-worker parallel PP-OCR engine with high-resolution **small-print footnote recovery** and multilingual script support (`cargo xtask models` fetches all SHA-256 pinned models; release bundles ship them pre-installed).
+- **ABBYY-Style 2.5× Zoomed OCR Suspect Strip:** Review low-confidence OCR words rapidly at 2.5× magnified context crop and correct them inline before saving.
+- **In-Place Scan Enhancement:** Auto-deskew crooked pages, strip dark scanner margins & binding shadows, sharpen text edges, despeckle dust, or convert to crisp **Sauvola adaptive B&W** while preserving existing text layers, links, and comments.
+- **Unattended Batch Processing:**
+  ```powershell
+  pdfcraft-cli batch-scan "C:\RawScans" "C:\CleanPDFs" --deskew --bw --ocr --lang auto --json
+  ```
+
+---
+
+## 6. Multi-Document & Light-Table Power Workflows
+
+Built for reviewing multi-document packs side-by-side, searching entire project folders, and reorganizing pages effortlessly across tabs.
+
+<p align="center">
+  <img src="docs/images/showcase/06-split-view.png" alt="Horizontal Dual-Pane Split View displaying independent page navigation, zoom, scroll sync, swap, and pop-out controls on the right pane" width="100%">
+  <br>
+  <sub><b>Dual-Pane Split View (<kbd>Ctrl</kbd>+<kbd>\</kbd>)</b> — Compare clauses, appendices, or two different open PDFs side-by-side (horizontal or vertical) with optional scroll sync, swap, or 1-click <b>Open in New Window</b>.</sub>
+</p>
+
+<table>
+<tr>
+<td width="50%" valign="top">
+  <img src="docs/images/showcase/07-folder-search.png" alt="3-Scope Cross-Folder Search Inspector panel showing This file, Open tabs, and recursive Folder search scopes" width="100%">
+  <br>
+  <sub><b>3-Scope Search</b> — Switch seamlessly between <b>This file</b>, <b>Open tabs</b>, and multi-threaded recursive <b>Folder</b> search with whole-word and case-sensitive filters.</sub>
+</td>
+<td width="50%" valign="top">
+  <img src="docs/images/showcase/08-pages-lighttable.png" alt="Light-Table Pages Inspector panel in Graphite Pro + Warm Amber showing 100% thumbnail zoom slider and crisp previews of all 3 pages" width="100%">
+  <br>
+  <sub><b>Light-Table Pages Panel</b> — Live thumbnail zoom slider (<code>50–150%</code>), drag-and-drop page reordering <b>within or across tabs</b>, and 1-click <b>Extract to Desktop</b>.</sub>
+</td>
+</tr>
+</table>
+
+- **Keyboard & Workspace Flow:** <kbd>Ctrl</kbd>+<kbd>\</kbd> toggles Split View; <kbd>Ctrl</kbd>+<kbd>K</kbd> opens the instant Command Palette; <kbd>Ctrl</kbd>+<kbd>F</kbd> searches the current document; panels can be docked, tabbed, split, or floated anywhere inside the window and persist across restarts.
+- **Lossless Organize / Combine / Split / Extract:** Combining or extracting pages preserves bookmarks (nested automatically per source file), links, named destinations, interactive AcroForm fields, optional content layers, and file attachments — rendering pixel-identical to the originals.
+
+---
+
+## 7. Signing, Printing, Compression & Verified Smart Redaction
+
+Everything needed to execute, optimize, redact, and dispatch finished PDFs without switching apps.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+  <img src="docs/images/showcase/10-compress-email.png" alt="PDF Optimizer dialog displaying Quick Presets (Email <= 5 MB, Balanced 150 DPI, Print 300 DPI) with real-time estimated size savings from 2.1 MB down to 827.8 KB" width="100%">
+  <br>
+  <sub><b>PDF Optimizer Quick Presets</b> — 1-click <b>Email (≤ 5 MB)</b>, <b>Balanced (150 DPI)</b>, and <b>Print (300 DPI)</b> presets with live output size estimation and green <code>Email-ready</code> verification badge.</sub>
+</td>
+<td width="50%" valign="top">
+  <img src="docs/images/showcase/11-smart-redaction.png" alt="Redact a PDF tool panel displaying Smart Patterns quick chips for Emails, Phones/AU, Credit Cards, ABN/ACN, Dates, and SSN/TFN alongside permanent redaction actions" width="100%">
+  <br>
+  <sub><b>Smart Pattern Redaction</b> — Instant 1-click PII detection across Emails, AU Phones, Luhn-validated Credit Cards, Mod-89 verified AU ABN/ACN, Dates, and SSN/TFN, followed by true structural removal.</sub>
+</td>
+</tr>
+</table>
+
+- **Toolbar Sign & Send Quick-Vault:** Store reusable drawn, typed, or phone-scanned handwritten signatures (up to **20 MiB / 32 MP** phone photos with ink-sensitivity background stripping) and initials, stamp auto-dated office stamps (`APPROVED`, `RECEIVED`, `DRAFT`, custom stamps), click **Flatten & Save Signed Copy** to bake all signatures/annotations/forms into static page streams, or click **Email This PDF (Outlook)** to attach directly to a new Outlook draft.
+- **Reliable Native Windows Printing (<kbd>Ctrl</kbd>+<kbd>P</kbd>):** Features TrueType spooler font isolation, selective GDI transparency flattening (so transparent stamps and signatures never print as black boxes), searchable printer selector, Fit / Actual / Custom scale, N-up, Booklet, Poster, and a **Print as image** fallback for legacy drivers.
+- **True Structural Redaction + Verification Receipt:** Unlike unsafe "black box" overlays, PdfCraft physically strips underlying text, vector strokes, and clipped image pixels under redaction regions and outputs a **0-residual-match Verification Receipt**. Validate any PDF from the terminal with `pdfcraft-cli audit <file.pdf>` to catch faux redactions.
+- **Complete PDF Security:** Full ISO 32000 standard security handler (RC4-40/128, AES-128, AES-256, revisions 2–6, Unicode SASLprep passwords, crypt filters, attachment-only encryption) plus Metadata Sanitizer.
+
+---
+
+## 8. Deep Windows 11 & 64-Bit Classic Outlook Integration
+
+Engineered specifically to eliminate the daily friction of reading and processing PDFs inside Windows 11 and 64-bit Classic Outlook:
+
+- **Native 64-Bit COM Preview Handler (`pdfcraft-preview.dll`):**
+  - Renders PDFs directly inside **Classic Outlook's Reading Pane** and **Windows File Explorer's Preview Pane** using PdfCraft's own engine, safely isolated inside `prevhost.exe` (zero `unsafe` inside the renderer/layout/cache core).
+  - Features **asynchronous background page rendering** (instant scroll responsiveness), full **HiDPI crispness**, inline mini-toolbar with **Rotate 90°**, **Zoom** (`Ctrl+Scroll`, `Ctrl++`/`-`/`0`), **Find (<kbd>Ctrl</kbd>+<kbd>F</kbd>)**, **Copy text (<kbd>Ctrl</kbd>+<kbd>C</kbd>)**, and 1-click **Open in PdfCraft**.
+- **Explorer Cover Thumbnails (`IThumbnailProvider`):** Displays sharp page-1 PDF cover previews directly in Windows File Explorer icon & tile views.
+- **Per-User Explorer Context Menu (No Admin Required):** Registers clean HKCU right-click actions on `.pdf` files — **Open in PdfCraft**, **Combine in PdfCraft**, **OCR with PdfCraft**, and **Compress for Email**.
+- **Outlook Temp-Cache Save-As Safety Guard:** Detects when a PDF was opened from Outlook's ephemeral `Content.Outlook` / `OLK*` temporary attachment cache and automatically steers <kbd>Ctrl</kbd>+<kbd>S</kbd> into a safe **Save As** dialog so edits are never silently lost when Outlook purges its cache.
+
+---
+
+## 9. Agent-Native Control for Claude & Antigravity (Zero In-App LLM Bloat)
+
+PdfCraft contains **zero embedded LLMs**. Instead, external AI assistants (**Claude Desktop**, **Claude Code**, **Google Antigravity**, or any MCP client) connect cleanly over two strictly opt-in interfaces:
+
+1. **Headless Offline MCP Server (`pdfcraft-cli mcp --compact`):**
+   - Communicates over `stdin`/`stdout` (opens **no network port**), terminating automatically when the client disconnects.
+   - `--compact` exposes **24 high-signal tools** (22 core tools + `tool_search` and `tool_call`) to keep agent context lean while unlocking all **178** PdfCraft automation tools (including `page_images`, `image_edit`, `image_save`, `folder_search`, `table_extract`, `ocr`, `redact`, `sign`, `forms`, `comments`, `optimize`, and `doc_combine`/`split`).
+   - Supports `--root <DIR>` to strictly confine every file read, write, folder search, and GUI open path to one directory.
+2. **Opt-In Live GUI Bridge (`pdfcraft --ai-bridge`):**
+   - Disabled by default. When enabled via `--ai-bridge` or **Settings**, binds strictly to loopback (`127.0.0.1`) with a per-session 128-bit random auth token stored in a private control file.
+   - Enables agents to call `gui_status`, `gui_open`, `gui_navigate`, `gui_screenshot`, and `gui_reload_active` to visually inspect, navigate, and live-reload documents right in your open desktop window.
+
+### 1-Command MCP Setup & Bundled Agent Skill
 
 ```powershell
-msiexec /i "pdfcraft-<ver>-windows-x64.msi" /qn /norestart INSTALLDESKTOPSHORTCUT=0
+# Merge PdfCraft MCP config cleanly into Claude Desktop, Claude Code, or Antigravity
+pdfcraft-cli install-mcp --target claude-desktop
+pdfcraft-cli install-mcp --target claude-code
+pdfcraft-cli install-mcp --target antigravity
+
+# Confine agent file access to one working directory
+pdfcraft-cli install-mcp --target antigravity --root "C:\Users\You\Documents\PDFs"
+
+# Preview the generated JSON without modifying any file
+pdfcraft-cli install-mcp --target print
 ```
 
-Add `INSTALLPDFCONTEXTMENU=0` to leave out the right-click menu entry. Pass both on upgrades too,
-since each install applies its own choices. Use the MSI for your architecture. Per-user
-installation overrides are not supported.
+### Offline CLI Power Commands
 
-### macOS
+```powershell
+# Multi-threaded recursive folder search across hundreds of PDFs
+pdfcraft-cli search-folder "C:\Contracts" "indemnity" --json --max-matches 50
 
-| Build | File | Notes |
-|---|---|---|
-| App, universal (Apple silicon + Intel) | `pdfcraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `pdfcraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+# Deterministic offline structured table extraction (JSON, CSV, or Markdown)
+pdfcraft-cli extract-tables statement.pdf --pages 1-3 --format markdown
+pdfcraft-cli extract-tables invoice.pdf --format csv > invoice.csv
 
-### Linux
+# Headless Image Studio edits (remove white BG, auto-enhance, rounded corners, resize, crop)
+pdfcraft-cli run --script image_cleanup.json --root "C:\Work"
 
-| Format | x86_64 | aarch64 (ARM64) | Notes |
-|---|---|---|---|
-| AppImage | `pdfcraft-<ver>-linux-x86_64.AppImage` | `pdfcraft-<ver>-linux-aarch64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
-| Flatpak | `pdfcraft-<ver>-linux-x86_64.flatpak` | `pdfcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>` |
-| Debian/Ubuntu | `pdfcraft-<ver>-linux-x86_64.deb` | `pdfcraft-<ver>-linux-aarch64.deb` | |
-| Fedora/RHEL/openSUSE | `pdfcraft-<ver>-linux-x86_64.rpm` | `pdfcraft-<ver>-linux-aarch64.rpm` | |
-| Tarball | `pdfcraft-<ver>-linux-x86_64.tar.gz` | `pdfcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
-| Command-line tool | `pdfcraft-cli-<ver>-linux-x86_64.tar.gz` | `pdfcraft-cli-<ver>-linux-aarch64.tar.gz` | `pdfcraft-cli` alone (and its opt-in MCP server), for servers, CI and agents |
+# Batch deskew, adaptive B&W cleanup & offline OCR
+pdfcraft-cli batch-scan "C:\RawScans" "C:\SearchablePDFs" --deskew --bw --ocr --lang auto
 
-RISC-V (riscv64) builds come as tarballs only: `pdfcraft-<ver>-linux-riscv64.tar.gz` and `pdfcraft-cli-<ver>-linux-riscv64.tar.gz`. They are cross-compiled and need glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+).
+# Audit any PDF for fake visual-only redactions
+pdfcraft-cli audit redacted_release.pdf
+```
 
-Every other Linux build needs glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+, RHEL 10).
+See [docs/ai-connectors/README.md](docs/ai-connectors/README.md) and the bundled Agent Skill at [docs/ai-connectors/pdfcraft-agent/SKILL.md](docs/ai-connectors/pdfcraft-agent/SKILL.md) for complete setup templates and recipes.
 
-### FreeBSD
+---
 
-| Build | File |
+## 10. Deployment, 1-Click Self-Updater & Home↔Work Profile Sync
+
+- **Per-User Windows Install (Zero Admin Rights):** Run `scripts\install-windows.ps1` (or follow our verified SHA-256 + Windows Defender deployment guide in [WORK-PC-SETUP.md](WORK-PC-SETUP.md)) to install `pdfcraft.exe`, `pdfcraft-cli.exe`, `pdfcraft-preview.dll`, offline OCR/font models, Start Menu shortcuts, `.pdf` file association, Explorer context menu, and Outlook/Explorer previewers cleanly into `%LOCALAPPDATA%\Programs\PdfCraftDev`.
+- **SHA-256 Verified 1-Click Self-Updater:** Click **Help → Check for updates** (strictly on-demand — zero background checks at startup). Downloads the release zip + `SHA256SUMS.txt` from GitHub Releases (supporting private repositories via authenticated token/gh), verifies every binary's SHA-256 checksum, and stages a clean in-place update.
+- **Home ↔ Work Portable Profile Sync:** Open **Settings → Export Profile… / Import Profile…** to transfer your curated theme, accent colour, quick-vault signatures, custom stamps, pinned folders, panel docking layout, and preferences between machines via a single portable JSON bundle.
+
+### Building from Source (Rust 1.95+)
+
+```powershell
+git clone https://github.com/TPZZ759/rust-pdf-editor.git
+cd rust-pdf-editor
+
+# Optional: verify all SHA-256 asset records and fetch offline OCR + look-alike edit fonts
+cargo xtask assets
+cargo xtask models
+
+# Build desktop app, CLI/MCP server, and 64-bit Windows Outlook/Explorer previewer
+cargo build -j 2 --release -p pdfcraft -p pdfcraft-cli -p pdfcraft-preview
+
+# Run the desktop workstation
+cargo run --release -p pdfcraft -- path\to\document.pdf
+```
+
+> To include optional Japanese & Arabic interface/edit fonts from upstream [`storytold/craft-fonts`](https://github.com/storytold/craft-fonts), set `CRAFT_FONTS_DIR` before building (see [WORK-PC-SETUP.md](WORK-PC-SETUP.md) for the pinned commit).
+
+---
+
+## 11. Architecture, Credits, License & Upstream Attribution
+
+### Layered Cargo Workspace
+
+The workspace cleanly separates PDF parsing, rendering, editing, OCR, signing, automation, and native shell integration into focused crates with strict dependency boundaries:
+
+| Crate / App | Responsibility |
 |---|---|
-| x86_64 | `pdfcraft-<ver>-freebsd-x86_64.tar.gz` |
+| `pdfcraft-cos`, `pdfcraft-filters`, `pdfcraft-crypt` | Tolerant PDF object parsing, repair, streams/filters, RC4/AES-256 standard security, copy-on-write incremental & full writer |
+| `pdfcraft-render`, `pdfcraft-fonts`, `pdfcraft-model` | High-fidelity page rendering, text extraction in reading order, font metrics & subsetting |
+| `pdfcraft-edit`, `pdfcraft-content`, `pdfcraft-organize` | Font-matched inline text rewriting, Image Studio pixel/XObject/`/SMask` ops, page organize/combine/split/extract |
+| `pdfcraft-ocr`, `pdfcraft-optimize`, `pdfcraft-redact`, `pdfcraft-audit` | 66-language offline PP-OCR, scan enhancement & Sauvola B&W, PDF compression presets, verified structural redaction & faux-redaction audit |
+| `pdfcraft-annot`, `pdfcraft-forms`, `pdfcraft-xfa`, `pdfcraft-sign`, `pdfcraft-print` | Threaded comments, interactive AcroForms + sandboxed JS, digital signatures & visual signing, reliable Windows/cross-platform printing |
+| `pdfcraft-engine`, `pdfcraft-automation`, `pdfcraft-cli` | Unified session/undo façade, 178 JSON-Schema automation tools, `table_extract`, `folder_search`, `batch-scan`, opt-in MCP server & live GUI bridge |
+| `pdfcraft-ui-egui`, `apps/pdfcraft`, `apps/pdfcraft-preview` | Cross-platform `egui`/`wgpu` workstation shell and native 64-bit Windows COM Outlook & Explorer Previewer + `IThumbnailProvider` |
 
-### Web (WebAssembly)
+### Upstream Credit & Open-Source Attribution
 
-| Build | File | Notes |
-|---|---|---|
-| Static site | `pdfcraft-web-<ver>.zip` | Runs in a modern browser; host it on any static server |
+This workstation stands on the shoulders of an extraordinary clean-room open-source project:
 
----
+- **Upstream Foundation:** [**PdfCraft (`storytold/pdfcraft`)**](https://github.com/storytold/pdfcraft) — created by the **ArtCraft Team and the PdfCraft open-source contributors**. Their clean-room Rust architecture, ISO 32000 object engine, `egui` workbench, corpus testing discipline, and permissive dual licensing (`MIT OR Apache-2.0`) made every workflow in this repository possible.
+- **Third-Party Assets, Fonts, Icons & Models:** Every bundled icon (Lucide ISC), font (OFL-1.1), OCR model (`.rten`), and screenshot in this repository is hash-verified and attributed with its author, source, and license in **[ATTRIBUTION.md](ATTRIBUTION.md)** (generated from `ATTRIBUTION.toml` and verified by `cargo xtask assets`).
 
-## The Crafting Apps
+### License & Trademark Notice
 
-PdfCraft is one of the **Crafting Apps**: free, open-source creative tools from the
-[ArtCraft](https://getartcraft.com/) team, each written from scratch in Rust and each able to
-stand on its own.
-
-| | App | What it's for | Code | Learn more |
-|:-:|---|---|---|---|
-| <img src="https://raw.githubusercontent.com/storytold/photocraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.photocraft.png" alt="" width="32" height="32"> | **PhotoCraft** | Image editing: layers, masks, type and real PSD files | [GitHub](https://github.com/storytold/photocraft) | [Website](https://getartcraft.com/apps/photocraft) |
-| <img src="https://raw.githubusercontent.com/storytold/vectorcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.vectorcraft.png" alt="" width="32" height="32"> | **VectorCraft** | Vector illustration | [GitHub](https://github.com/storytold/vectorcraft) | [Website](https://getartcraft.com/apps/vectorcraft) |
-| <img src="https://raw.githubusercontent.com/storytold/filmcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.filmcraft.png" alt="" width="32" height="32"> | **FilmCraft** | Video editing, color and sound | [GitHub](https://github.com/storytold/filmcraft) | [Website](https://getartcraft.com/apps/filmcraft) |
-| <img src="https://raw.githubusercontent.com/storytold/lightcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.lightcraft.png" alt="" width="32" height="32"> | **LightCraft** | Photo library and raw development | [GitHub](https://github.com/storytold/lightcraft) | [Website](https://getartcraft.com/apps/lightcraft) |
-| <img src="https://raw.githubusercontent.com/storytold/pdfcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.pdfcraft.png" alt="" width="32" height="32"> | **PdfCraft** | **Reading, organizing and protecting PDFs · you are here** | [GitHub](https://github.com/storytold/pdfcraft) | [Website](https://getartcraft.com/apps/pdfcraft) |
-| <img src="https://raw.githubusercontent.com/storytold/effectcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.effectcraft.png" alt="" width="32" height="32"> | **EffectCraft** | Motion graphics and visual effects | [GitHub](https://github.com/storytold/effectcraft) | [Website](https://getartcraft.com/apps/effectcraft) |
-| <img src="https://raw.githubusercontent.com/storytold/designcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.designcraft.png" alt="" width="32" height="32"> | **DesignCraft** | Page layout and publishing | [GitHub](https://github.com/storytold/designcraft) | [Website](https://getartcraft.com/apps/designcraft) |
-
-And [**ArtCraft**](https://getartcraft.com/) itself, our AI image and video studio for artists who want real control.
-
-<br>
-
-<p align="center">
-  <a href="https://discord.gg/artcraft"><img alt="Join the ArtCraft community on Discord" src="https://img.shields.io/badge/Join%20us%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="40"></a>
-</p>
-
-<h3 align="center">Come make things with us</h3>
-
-<p align="center">
-  Our Discord is where artists of every kind hang out: people who paint, shoot, draw, cut film,
-  set type, and people still figuring out what they like to make. Share what you're working on,
-  ask for help, tell us what's broken, or tell us what you wish these tools could do.
-  Whatever your medium and however long you've been at it, you're welcome here.
-</p>
-
-<p align="center">
-  <a href="https://discord.gg/artcraft"><b>discord.gg/artcraft</b></a> ·
-  <a href="https://getartcraft.com/">getartcraft.com</a> ·
-  <a href="https://getartcraft.com/apps">The Crafting Apps</a> ·
-  <a href="https://getartcraft.com/apps/pdfcraft">PdfCraft</a>
-</p>
-
----
-
-## License and credits
-
-PdfCraft is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
-Copyright (c) 2026 ArtCraft Team and the PdfCraft contributors. Required notices are in [NOTICE](NOTICE).
-
-Bundled fonts, icons, images and other assets keep their own open licenses; each one is listed
-with its author, source and license in [ATTRIBUTION.md](ATTRIBUTION.md). Release builds also embed
-the Japanese fonts of [craft-fonts](https://github.com/storytold/craft-fonts/blob/main/ATTRIBUTION.md)
-(SIL Open Font License 1.1).
-
-The ArtCraft name, wordmark and logos in [`docs/brand/`](docs/brand/) are trademarks of the
-ArtCraft Team and are not covered by this license. They may be used only unmodified, and only as
-part of this repository and PdfCraft, under [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt).
-Forks and modified versions must remove them.
-
-<sub>Adobe, Photoshop, Illustrator, Premiere Pro, Lightroom, Acrobat, After Effects and InDesign are trademarks or registered trademarks of Adobe Inc. in the United States and/or other countries. PdfCraft is an independent, open-source project and is not affiliated with, sponsored by or endorsed by Adobe Inc.; these names are used only to describe the workflows it is compatible with.</sub>
-
-<p align="center">
-  <a href="https://getartcraft.com/"><img alt="ArtCraft" src="docs/brand/artcraft-mark.svg" width="28"></a><br>
-  <sub>Made by the <a href="https://getartcraft.com/">ArtCraft</a> team and community.</sub>
-</p>
-
-Tools and Inspector panels can be dragged into tab groups, split beside the PDF, or floated within the app window. Read and full-screen modes keep their existing focused document view. Drag a panel header to a target edge or another header. Its context menu offers Float panel, Move to group, and Close panel. Existing panel toggles reopen panels at their saved location; Reset Panel Layout restores the app layout. Floating panels remain inside the current app window.
-
-Advanced `ui.dock` operations use the same validated transaction as pointer gestures:
-`moveFloating` updates `rect`, `resizeSplit` accepts a boolean child `path` and
-`size` (`{"Ratio":0.5}`, `{"FixedFirst":280}`, or `{"FixedSecond":280}`),
-`setStackOpen` takes `open`, and `resizeStack` takes a point `height` or null.
-A center `move` can include `before` (panel ID or null to append) for tab order.
-The equivalent `{"action": ...}` form accepts a serialized shared docking action;
-this is also the form emitted by the renderer. Protected-canvas and app-specific panel
-rules apply equally to both forms.
+- **Code License:** Dual-licensed under [**MIT**](LICENSE-MIT) or [**Apache-2.0**](LICENSE-APACHE), at your option. Required upstream copyright notices are preserved in [NOTICE](NOTICE).
+- **Trademarks:** The ArtCraft name, wordmark, and marks in [`docs/brand/`](docs/brand/) are trademarks of the ArtCraft Team and are **not** covered by the open-source license (see [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt)); they are not used in this fork's branding. Adobe, Acrobat, Windows, and Outlook are trademarks of their respective owners; this project is independent and not affiliated with or endorsed by Adobe Inc., Microsoft Corp., or ArtCraft.
