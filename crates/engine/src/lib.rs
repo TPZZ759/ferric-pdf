@@ -68,6 +68,7 @@ pub use pdfcraft_xfa::Report as XfaLayout;
 
 pub use object_layout::ObjectAlign;
 pub use pdfcraft_edit::{Arrange, EditableObject, MAX_MOVE_OBJECTS, ObjectKind, ObjectTarget, PathChange, PathObject, PathStyle};
+pub use pdfcraft_edit::{DpiRating, ImageAdjustments, ImageQualityInfo, RemoveBgOptions, effective_dpi, process_rgba};
 pub use pdfcraft_edit::{rect_to_rect, rotate_about_centre, turn_about_centre};
 
 /// A change to an existing page image.
@@ -90,6 +91,20 @@ pub enum ImageEdit {
     Replace {
         name: String,
         bytes: Arc<Vec<u8>>,
+    },
+    /// Apply pixel adjustments (tone, auto-enhance, greyscale, Sauvola B&W, invert, background
+    /// removal, rounded corners, optional DPI downscale) to this raster image or single-image Form.
+    Adjust(ImageAdjustments),
+    /// Set placed image opacity (`0.02..=1.0`).
+    SetOpacity(f64),
+    /// Duplicate this image placement shifted by `offset` user-space points.
+    Duplicate {
+        offset: [f64; 2],
+    },
+    /// Draw (or clear when `width <= 0.0`) a stroked vector border around this placed image.
+    SetBorder {
+        width: f64,
+        color: [f64; 3],
     },
     Delete,
 }
@@ -256,6 +271,7 @@ fn scope_of(edit: &Edit) -> Scope {
         | Edit::UpdateContent { .. }
         | Edit::DeleteContent { .. }
         | Edit::ReplaceImage { .. }
+        | Edit::AdjustAddedImage { .. }
         | Edit::AddHeaderFooter { .. }
         | Edit::AddWatermark { .. }
         | Edit::AddBackground { .. }
@@ -471,15 +487,43 @@ impl Document {
         Ok(offset)
     }
 
-    /// Save image as: image `index` on `page` as a file (extension, bytes).
+    /// Save image as: image `index` on `page` as a file (extension, bytes). Supports both direct
+    /// raster Image XObjects and single-image Form XObjects.
     pub fn page_image_file(&self, page: usize, index: usize) -> Result<(&'static str, Vec<u8>), String> {
         self.check_copying().map_err(|e| e.to_string())?;
         let editor = self.editor.as_ref().ok_or("the document can't be read")?;
         let img = self.page_images(page).into_iter().nth(index).ok_or_else(|| format!("page {} has no image {}", page + 1, index + 1))?;
-        if img.is_form {
-            return Err("grouped Form artwork is not a bitmap; Save Image As is only available for raster images".into());
-        }
-        pdfcraft_create::image_file(&editor.cos, img.object.ok_or("the image has no object")?)
+        let obj = img.raster_object().ok_or_else(|| {
+            if img.is_form {
+                "grouped Form artwork is not a bitmap; Save Image As is only available for raster images".to_string()
+            } else {
+                "the image has no object".to_string()
+            }
+        })?;
+        pdfcraft_create::image_file(&editor.cos, obj)
+    }
+
+    /// Decode existing page image `index` on `page` (direct raster or single-image Form) to 8-bit
+    /// straight-alpha RGBA for live Image Studio preview or clipboard copy.
+    pub fn page_image_rgba(&self, page: usize, index: usize) -> Result<(u32, u32, Vec<u8>), String> {
+        let editor = self.editor.as_ref().ok_or("the document can't be read")?;
+        let img = self.page_images(page).into_iter().nth(index).ok_or_else(|| format!("page {} has no image {}", page + 1, index + 1))?;
+        let obj = img.raster_object().ok_or_else(|| {
+            if img.is_form { "grouped Form artwork has no single raster bitmap to decode".to_string() } else { "the image has no object".to_string() }
+        })?;
+        pdfcraft_edit::decode_image_xobject_rgba(&editor.cos, obj).map_err(|e| e.to_string())
+    }
+
+    /// Decode added image `index` on `page` to 8-bit straight-alpha RGBA for live Image Studio
+    /// preview or clipboard copy.
+    pub fn added_image_rgba(&self, page: usize, index: usize) -> Result<(u32, u32, Vec<u8>), String> {
+        let editor = self.editor.as_ref().ok_or("the document can't be read")?;
+        let item =
+            self.added.iter().filter(|a| a.page == page).nth(index).ok_or_else(|| format!("page {} has no added item {}", page + 1, index + 1))?;
+        let AddedContent::Image(img) = &item.content else {
+            return Err("that added item is not an image".into());
+        };
+        pdfcraft_edit::decode_image_xobject_rgba(&editor.cos, img.image).map_err(|e| e.to_string())
     }
 
     /// Edit a PDF ▸ Edit text: the paragraphs on `page` (0-based).
@@ -1536,6 +1580,12 @@ pub enum Edit {
         name: String,
         bytes: Arc<Vec<u8>>,
     },
+    /// Apply Image Studio pixel adjustments to an added image in one undoable step.
+    AdjustAddedImage {
+        page: usize,
+        index: usize,
+        adjustments: ImageAdjustments,
+    },
     /// Apply redaction marks (all, or those on `pages`): remove what they cover for good.
     ApplyRedactions {
         pages: Option<Vec<usize>>,
@@ -1917,6 +1967,10 @@ impl Edit {
                 ImageEdit::Crop(_) | ImageEdit::CropPixels(_) => "Crop image",
                 ImageEdit::Flip { .. } => "Flip image",
                 ImageEdit::Replace { .. } => "Replace image",
+                ImageEdit::Adjust(_) => "Adjust image",
+                ImageEdit::SetOpacity(_) => "Change image opacity",
+                ImageEdit::Duplicate { .. } => "Duplicate image",
+                ImageEdit::SetBorder { .. } => "Change image border",
                 ImageEdit::Delete => "Delete image",
             }),
             Edit::AddHeaderFooter { replace: false, .. } => Label::of("Add header & footer"),
@@ -1933,6 +1987,7 @@ impl Edit {
             Edit::UpdateContent { .. } => Label::of("Edit content"),
             Edit::DeleteContent { .. } => Label::of("Delete content"),
             Edit::ReplaceImage { .. } => Label::of("Replace image"),
+            Edit::AdjustAddedImage { .. } => Label::of("Adjust image"),
             Edit::ApplyRedactions { .. } => Label::of("Apply redactions"),
             Edit::ClearRedactions => Label::of("Remove redaction marks"),
             Edit::RemoveHidden { .. } => Label::of("Remove hidden information"),
@@ -2073,6 +2128,7 @@ fn check_permission(edit: &Edit, p: &pdfcraft_cos::Permissions) -> Result<(), Ed
         | Edit::EditPageShape { .. }
         | Edit::DeleteContent { .. }
         | Edit::ReplaceImage { .. }
+        | Edit::AdjustAddedImage { .. }
         | Edit::ClearRedactions
         | Edit::RemoveHidden { .. }
         | Edit::ImportData { .. }
@@ -2449,13 +2505,27 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
                     !*horizontal,
                 )),
                 ImageEdit::Replace { name, bytes } => {
-                    if img.is_form {
+                    if img.raster_object().is_none() {
                         return Err(EditError::Edit(pdfcraft_edit::EditError::Invalid(
                             "grouped Form artwork cannot be replaced with a bitmap".into(),
                         )));
                     }
                     pdfcraft_edit::ImageChange::Replace(embed_image(doc, name, bytes)?.0)
                 }
+                ImageEdit::Adjust(adjustments) => {
+                    let obj = img.raster_object().ok_or_else(|| {
+                        EditError::Edit(pdfcraft_edit::EditError::Invalid("grouped Form artwork has no single raster bitmap to adjust".into()))
+                    })?;
+                    let (w, h, rgba) = pdfcraft_edit::decode_image_xobject_rgba(doc, obj)?;
+                    let placed = img.visible_rect.unwrap_or(img.rect);
+                    let (nw, nh, out_rgba) = pdfcraft_edit::process_rgba(w, h, &rgba, adjustments, Some(placed));
+                    let jpeg_q = (!adjustments.bw_sauvola && is_jpeg_xobject(doc, obj)).then_some(90);
+                    let new_ref = pdfcraft_edit::embed_rgba_xobject(doc, nw, nh, &out_rgba, jpeg_q)?;
+                    pdfcraft_edit::ImageChange::Replace(new_ref)
+                }
+                ImageEdit::SetOpacity(opacity) => pdfcraft_edit::ImageChange::SetOpacity(*opacity),
+                ImageEdit::Duplicate { offset } => pdfcraft_edit::ImageChange::Duplicate { offset: *offset },
+                ImageEdit::SetBorder { width, color } => pdfcraft_edit::ImageChange::SetBorder { width: *width, color: *color },
                 ImageEdit::RotateBy(degrees) => {
                     pdfcraft_edit::ImageChange::Transform(pdfcraft_edit::rotate_about_centre(img.visible_rect.unwrap_or(img.rect), *degrees))
                 }
@@ -2528,6 +2598,17 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
                 return Err(EditError::Edit(pdfcraft_edit::EditError::Invalid("that item is not an image".into())));
             };
             let (image, _) = embed_image(doc, name, bytes)?;
+            pdfcraft_edit::update_content(doc, *page, *index, &AddedContent::Image(pdfcraft_edit::AddedImage { image, ..old }))?;
+        }
+        Edit::AdjustAddedImage { page, index, adjustments } => {
+            let item = pdfcraft_edit::list_added(doc).into_iter().filter(|a| a.page == *page).nth(*index);
+            let Some(AddedContent::Image(old)) = item.map(|a| a.content) else {
+                return Err(EditError::Edit(pdfcraft_edit::EditError::Invalid("that item is not an image".into())));
+            };
+            let (w, h, rgba) = pdfcraft_edit::decode_image_xobject_rgba(doc, old.image)?;
+            let (nw, nh, out_rgba) = pdfcraft_edit::process_rgba(w, h, &rgba, adjustments, Some(old.rect));
+            let jpeg_q = (!adjustments.bw_sauvola && is_jpeg_xobject(doc, old.image)).then_some(90);
+            let image = pdfcraft_edit::embed_rgba_xobject(doc, nw, nh, &out_rgba, jpeg_q)?;
             pdfcraft_edit::update_content(doc, *page, *index, &AddedContent::Image(pdfcraft_edit::AddedImage { image, ..old }))?;
         }
         Edit::ApplyRedactions { pages } => {
@@ -3650,7 +3731,12 @@ impl Session {
         let touches_added = edit.is_none_or(|e| {
             matches!(
                 e,
-                Edit::AddText { .. } | Edit::AddImage { .. } | Edit::UpdateContent { .. } | Edit::DeleteContent { .. } | Edit::ReplaceImage { .. }
+                Edit::AddText { .. }
+                    | Edit::AddImage { .. }
+                    | Edit::UpdateContent { .. }
+                    | Edit::DeleteContent { .. }
+                    | Edit::ReplaceImage { .. }
+                    | Edit::AdjustAddedImage { .. }
             ) || matches!(e, Edit::MoveObjects { objects, .. } if objects.iter().any(|o| o.kind == ObjectKind::Added))
                 || matches!(e, Edit::MoveObjectsEach { moves, .. } if moves.iter().any(|(o, _)| o.kind == ObjectKind::Added))
         });
@@ -4525,6 +4611,19 @@ pub struct MarkFile {
     pub page: usize,
 }
 
+/// Returns `true` when `r` is a plain JPEG (`DCTDecode`) Image XObject.
+fn is_jpeg_xobject(doc: &pdfcraft_cos::Document, r: pdfcraft_cos::ObjRef) -> bool {
+    let obj = doc.get(r);
+    let pdfcraft_cos::Object::Stream(s) = &*obj else { return false };
+    match s.dict.get(b"Filter").map(|f| doc.resolve(f)).as_deref() {
+        Some(pdfcraft_cos::Object::Name(n)) => matches!(n.as_slice(), b"DCTDecode" | b"DCT"),
+        Some(pdfcraft_cos::Object::Array(a)) if a.len() == 1 => {
+            a.first().and_then(|o| doc.resolve(o).as_name().map(<[u8]>::to_vec)).is_some_and(|n| matches!(n.as_slice(), b"DCTDecode" | b"DCT"))
+        }
+        _ => false,
+    }
+}
+
 /// Embed an image that is placed on a page, turned the way its EXIF Orientation says.
 fn embed_image(
     doc: &mut pdfcraft_cos::Document,
@@ -4687,6 +4786,264 @@ pub fn comment_summary(name: &str, all: &[pdfcraft_render::Annotation], sort: Su
 
 #[cfg(test)]
 mod find_replace_tests;
+#[cfg(test)]
+mod image_studio_tests {
+    use super::*;
+    use pdfcraft_cos::{Dict, Object, SaveOptions, Stream, write_full};
+
+    fn render_pixel(bytes: &Arc<Vec<u8>>, x: u32, y_from_top: u32) -> [u8; 3] {
+        let mut r = pdfcraft_render::PageRenderer::new(bytes.clone(), Default::default());
+        let out = r.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+        let i = ((y_from_top * out.width + x) * 4) as usize;
+        [out.rgba[i], out.rgba[i + 1], out.rgba[i + 2]]
+    }
+
+    fn png_from_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(rgba).unwrap();
+        }
+        out
+    }
+
+    /// Build a 200×200 PDF page filled solid red (`1 0 0 rg`), with `extra_ops` drawn on top
+    /// and `xobjects` in its `/Resources`.
+    fn red_backdrop_pdf(mut doc: pdfcraft_cos::Document, extra_ops: &[u8], xobjects: Dict) -> Arc<Vec<u8>> {
+        let pages = doc.root().and_then(|r| doc.get(r).as_dict().and_then(|d| d.reference(b"Pages"))).unwrap();
+        let mut content = b"q 1 0 0 rg 0 0 200 200 re f Q\n".to_vec();
+        content.extend_from_slice(extra_ops);
+        let cs = doc.add(Object::Stream(Stream::flate(Dict::new(), &content)));
+        let mut res = Dict::new();
+        if !xobjects.is_empty() {
+            res.set(b"XObject".to_vec(), Object::Dict(xobjects));
+        }
+        let mut page = Dict::new();
+        page.set(b"Type".to_vec(), Object::name("Page"));
+        page.set(b"Parent".to_vec(), Object::Ref(pages));
+        page.set(b"MediaBox".to_vec(), Object::Array([0, 0, 200, 200].map(Object::Int).to_vec()));
+        page.set(b"Resources".to_vec(), Object::Dict(res));
+        page.set(b"Contents".to_vec(), Object::Ref(cs));
+        let pr = doc.add(Object::Dict(page));
+        doc.update_dict(pages, |d| {
+            d.set(b"Count".to_vec(), Object::Int(1));
+            d.set(b"Kids".to_vec(), Object::Array(vec![Object::Ref(pr)]));
+        })
+        .unwrap();
+        Arc::new(write_full(&doc, &SaveOptions::default()).unwrap())
+    }
+
+    #[test]
+    fn transparent_smask_xobject_shows_coloured_pdf_background_through_alpha() {
+        // 40×40 image: left half transparent blue, right half opaque green.
+        let (w, h) = (40u32, 40u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                if x < 20 {
+                    rgba.extend_from_slice(&[0, 0, 255, 0]);
+                } else {
+                    rgba.extend_from_slice(&[0, 220, 0, 255]);
+                }
+            }
+        }
+        let mut doc = pdfcraft_cos::Document::new_empty();
+        let img = pdfcraft_edit::embed_rgba_xobject(&mut doc, w, h, &rgba, None).unwrap();
+        let mut xo = Dict::new();
+        xo.set(b"Im0".to_vec(), Object::Ref(img));
+        let pdf = red_backdrop_pdf(doc, b"q 100 0 0 100 50 50 cm /Im0 Do Q", xo);
+
+        // Left half of placed image [50..100, 50..150] -> red backdrop shows right through!
+        let left = render_pixel(&pdf, 70, 100);
+        assert!(left[0] > 220 && left[1] < 30 && left[2] < 30, "expected red backdrop, got {left:?}");
+        // Right half [100..150, 50..150] -> opaque green!
+        let right = render_pixel(&pdf, 130, 100);
+        assert!(right[1] > 180 && right[0] < 30 && right[2] < 30, "expected green image, got {right:?}");
+    }
+
+    #[test]
+    fn page_image_adjust_remove_bg_opacity_border_and_duplicate_render_pixels() {
+        // 40×40 white-background image with a thick black ring and a white interior centre.
+        let (w, h) = (40u32, 40u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let in_ring = (8..32).contains(&x) && (8..32).contains(&y);
+                let in_center = (15..25).contains(&x) && (15..25).contains(&y);
+                if in_ring && !in_center {
+                    rgba.extend_from_slice(&[10, 10, 10, 255]);
+                } else {
+                    rgba.extend_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let mut cos = pdfcraft_cos::Document::new_empty();
+        let img = pdfcraft_edit::embed_rgba_xobject(&mut cos, w, h, &rgba, None).unwrap();
+        let mut xo = Dict::new();
+        xo.set(b"Im0".to_vec(), Object::Ref(img));
+        // Placed at [20..100, 100..180] (y_from_top = 20..100).
+        let pdf = red_backdrop_pdf(cos, b"q 80 0 0 80 20 100 cm /Im0 Do Q", xo);
+
+        let mut s = Session::new();
+        let id = s.open("studio.pdf", None, pdf, None).unwrap();
+
+        // Live preview decoder matches original dimensions & pixels.
+        let (pw, ph, prgba) = s.get(id).unwrap().page_image_rgba(0, 0).unwrap();
+        assert_eq!((pw, ph), (40, 40));
+        assert_eq!(prgba, rgba);
+
+        // Remove white background with border flood -> outer corners become transparent (red shows
+        // through), while interior white centre stays opaque white!
+        let adj = ImageAdjustments {
+            remove_bg: Some(RemoveBgOptions { target_rgb: [255, 255, 255], tolerance: 0.15, feather: 0.05, border_flood: true }),
+            ..Default::default()
+        };
+        s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Adjust(adj) }).unwrap();
+        let bytes = s.get(id).unwrap().bytes.clone();
+        // Outer corner of image at (24, y_from_top=24): transparent -> red backdrop!
+        let corner = render_pixel(&bytes, 24, 24);
+        assert!(corner[0] > 210 && corner[1] < 40 && corner[2] < 40, "expected red through removed bg, got {corner:?}");
+        // Interior centre at (60, y_from_top=60): protected white!
+        let center = render_pixel(&bytes, 60, 60);
+        assert!(center[0] > 220 && center[1] > 220 && center[2] > 220, "expected protected white interior, got {center:?}");
+
+        // SetOpacity(0.5) blends white interior over red backdrop -> pinkish (~255, 128, 128).
+        s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::SetOpacity(0.5) }).unwrap();
+        let bytes = s.get(id).unwrap().bytes.clone();
+        let blended = render_pixel(&bytes, 60, 60);
+        assert!(blended[0] > 220 && (90..170).contains(&blended[1]) && (90..170).contains(&blended[2]), "expected ~50% blend, got {blended:?}");
+
+        // SetBorder draws a crisp blue stroke along the bottom edge (y_user = 100 -> y_from_top = 100);
+        // inside the 50% opacity wrapper it blends cleanly over the red backdrop (~[127, 0, 128]).
+        s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::SetBorder { width: 6.0, color: [0.0, 0.0, 1.0] } }).unwrap();
+        let bytes = s.get(id).unwrap().bytes.clone();
+        let border_px = render_pixel(&bytes, 60, 100);
+        assert!(
+            (100..155).contains(&border_px[0]) && border_px[1] < 20 && (100..155).contains(&border_px[2]),
+            "expected 50%-opacity blue border over red, got {border_px:?}"
+        );
+
+        // Restoring opacity to 1.0 makes the border solid pure blue!
+        s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::SetOpacity(1.0) }).unwrap();
+        let bytes = s.get(id).unwrap().bytes.clone();
+        let solid_border = render_pixel(&bytes, 60, 100);
+        assert!(solid_border[2] > 210 && solid_border[0] < 30, "expected solid blue border at opacity 1.0, got {solid_border:?}");
+
+        // Duplicate shifted right by +90 pt -> second image appears around x=110..190!
+        s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Duplicate { offset: [90.0, 0.0] } }).unwrap();
+        assert_eq!(s.get(id).unwrap().page_images(0).len(), 2);
+        let bytes = s.get(id).unwrap().bytes.clone();
+        let dup_center = render_pixel(&bytes, 150, 60);
+        assert!(dup_center[0] > 210 && dup_center[1] > 210 && dup_center[2] > 210, "expected duplicated image at x=150, got {dup_center:?}");
+
+        // Undo removes the duplicate cleanly in one step.
+        s.undo(id).unwrap();
+        assert_eq!(s.get(id).unwrap().page_images(0).len(), 1);
+
+        // Clearing border with width 0.0 restores the red backdrop along the outer bottom edge.
+        s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::SetBorder { width: 0.0, color: [0.0; 3] } }).unwrap();
+        let bytes = s.get(id).unwrap().bytes.clone();
+        let cleared = render_pixel(&bytes, 60, 100);
+        assert!(cleared[0] > 210 && cleared[2] < 40, "expected border cleared back to red, got {cleared:?}");
+    }
+
+    #[test]
+    fn nested_form_image_adjust_replace_and_save_as_preserve_other_placement() {
+        let mut cos = pdfcraft_cos::Document::new_empty();
+        // Solid blue 16×16 raster wrapped inside a Form XObject placed twice on the page.
+        let blue = vec![0u8, 0, 255, 255].repeat(16 * 16);
+        let img = pdfcraft_edit::embed_rgba_xobject(&mut cos, 16, 16, &blue, None).unwrap();
+        let mut f_xo = Dict::new();
+        f_xo.set(b"Im1".to_vec(), Object::Ref(img));
+        let mut f_res = Dict::new();
+        f_res.set(b"XObject".to_vec(), Object::Dict(f_xo));
+        let mut f_dict = Dict::new();
+        f_dict.set(b"Subtype".to_vec(), Object::name("Form"));
+        f_dict.set(b"BBox".to_vec(), Object::Array([0, 0, 60, 60].map(Object::Int).to_vec()));
+        f_dict.set(b"Resources".to_vec(), Object::Dict(f_res));
+        let form = cos.add(Object::Stream(Stream::flate(f_dict, b"q 60 0 0 60 0 0 cm /Im1 Do Q")));
+        let mut page_xo = Dict::new();
+        page_xo.set(b"Fm1".to_vec(), Object::Ref(form));
+        // Placement 0 at x=20..80, y=70..130; Placement 1 at x=120..180, y=70..130.
+        let pdf = red_backdrop_pdf(cos, b"q 1 0 0 1 20 70 cm /Fm1 Do Q q 1 0 0 1 120 70 cm /Fm1 Do Q", page_xo);
+
+        let mut s = Session::new();
+        let id = s.open("form_img.pdf", None, pdf, None).unwrap();
+
+        let imgs = s.get(id).unwrap().page_images(0);
+        assert_eq!(imgs.len(), 2);
+        assert!(imgs[0].is_form && imgs[0].inner_image.is_some());
+        assert_eq!(imgs[0].pixel_dimensions(), (16, 16));
+
+        // Save Image As & RGBA preview both work on single-image Form XObjects!
+        let (ext, file_bytes) = s.get(id).unwrap().page_image_file(0, 0).unwrap();
+        assert_eq!(ext, "png");
+        assert!(!file_bytes.is_empty());
+        let (rw, rh, _) = s.get(id).unwrap().page_image_rgba(0, 0).unwrap();
+        assert_eq!((rw, rh), (16, 16));
+
+        // Invert placement 0 (blue -> yellow [255, 255, 0]); placement 1 MUST stay blue!
+        let invert = ImageAdjustments { invert: true, ..Default::default() };
+        s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Adjust(invert) }).unwrap();
+        let bytes = s.get(id).unwrap().bytes.clone();
+        let p0 = render_pixel(&bytes, 50, 100);
+        let p1 = render_pixel(&bytes, 150, 100);
+        assert!(p0[0] > 220 && p0[1] > 220 && p0[2] < 30, "placement 0 should be inverted yellow, got {p0:?}");
+        assert!(p1[2] > 220 && p1[0] < 30 && p1[1] < 30, "placement 1 must remain blue, got {p1:?}");
+    }
+
+    #[test]
+    fn added_image_adjust_opacity_angle_and_border_render_and_round_trip() {
+        // 20×20 pure green PNG added on top of a red backdrop.
+        let green = vec![0u8, 220, 0, 255].repeat(20 * 20);
+        let png = png_from_rgba(20, 20, &green);
+        let cos = pdfcraft_cos::Document::new_empty();
+        let pdf = red_backdrop_pdf(cos, b"", Dict::new());
+
+        let mut s = Session::new();
+        let id = s.open("added_studio.pdf", None, pdf, None).unwrap();
+        s.apply(id, Edit::AddImage { page: 0, rect: Some([50.0, 50.0, 150.0, 150.0]), name: "g.png".into(), bytes: Arc::new(png) }).unwrap();
+
+        // added_image_rgba returns the exact decoded pixels.
+        let (aw, ah, argba) = s.get(id).unwrap().added_image_rgba(0, 0).unwrap();
+        assert_eq!((aw, ah), (20, 20));
+        assert_eq!(&argba[..4], &[0, 220, 0, 255]);
+
+        // AdjustAddedImage with 50% rounded corners -> corners become transparent (red shows through!).
+        s.apply(id, Edit::AdjustAddedImage { page: 0, index: 0, adjustments: ImageAdjustments { corner_radius_pct: 50.0, ..Default::default() } })
+            .unwrap();
+        assert_eq!(
+            Session::content_refresh_lists(Some(&Edit::AdjustAddedImage { page: 0, index: 0, adjustments: Default::default() })),
+            (true, false)
+        );
+        let bytes = s.get(id).unwrap().bytes.clone();
+        let corner = render_pixel(&bytes, 54, 54);
+        let center = render_pixel(&bytes, 100, 100);
+        assert!(corner[0] > 200 && corner[1] < 50, "rounded corner should show red backdrop, got {corner:?}");
+        assert!(center[1] > 180 && center[0] < 50, "centre should stay green, got {center:?}");
+
+        // Update opacity, arbitrary angle, and border, then save & reopen to verify round-trip.
+        let AddedContent::Image(mut img) = s.get(id).unwrap().added[0].content.clone() else { panic!() };
+        img.opacity = 0.5;
+        img.angle_deg = 35.0;
+        img.border_width = 4.0;
+        img.border_color = [0.0, 0.0, 1.0];
+        s.apply(id, Edit::UpdateContent { page: 0, index: 0, content: AddedContent::Image(img) }).unwrap();
+
+        let saved = s.save_bytes(id).unwrap();
+        let id2 = s.open("reopened.pdf", None, saved, None).unwrap();
+        let AddedContent::Image(back) = &s.get(id2).unwrap().added[0].content else { panic!() };
+        assert!((back.opacity - 0.5).abs() < 1e-6);
+        assert!((back.angle_deg - 35.0).abs() < 1e-6);
+        assert!((back.border_width - 4.0).abs() < 1e-6);
+        assert!(back.border_color.iter().zip([0.0, 0.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-6));
+        // Semi-transparent green over red at centre yields blended olive/brown (~128, ~110, 0).
+        let blended = render_pixel(&s.get(id2).unwrap().bytes, 100, 100);
+        assert!((90..170).contains(&blended[0]) && (70..160).contains(&blended[1]), "expected blended green/red, got {blended:?}");
+    }
+}
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]

@@ -724,6 +724,10 @@ pub use pageobj::{PathChange, PathObject, PathStyle, edit_path, edit_paths, path
 
 mod flatten;
 pub use flatten::{flatten, flatten_fill_sign};
+pub mod image_studio;
+pub use image_studio::{
+    DpiRating, ImageAdjustments, ImageQualityInfo, RemoveBgOptions, decode_image_xobject_rgba, effective_dpi, embed_rgba_xobject, process_rgba,
+};
 pub mod images;
 pub use images::{ImageChange, PageImage, change_image, page_images, reading_images, rect_to_rect, rotate_about_centre, turn_about_centre};
 pub mod bidi;
