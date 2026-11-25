@@ -130,11 +130,30 @@ pub struct AddedImage {
     pub flip_v: bool,
     /// The fraction trimmed from each side of the image: left, bottom, right, top.
     pub crop: [f64; 4],
+    /// Opacity (`0.0..=1.0`, default `1.0`). Emits `/ExtGState` `/ca`/`/CA` when `< 0.999`.
+    pub opacity: f64,
+    /// Arbitrary smooth clockwise rotation in degrees in addition to 90° `rotation` (default `0.0`).
+    pub angle_deg: f64,
+    /// Optional stroked rectangle border width in display points (default `0.0`).
+    pub border_width: f64,
+    /// Stroked border RGB colour (`0.0..=1.0`, default black `[0.0, 0.0, 0.0]`).
+    pub border_color: [f64; 3],
 }
 
 impl AddedImage {
     pub fn new(rect: [f64; 4], image: ObjRef) -> Self {
-        AddedImage { rect, image, rotation: 0, flip_h: false, flip_v: false, crop: [0.0; 4] }
+        AddedImage {
+            rect,
+            image,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
+            crop: [0.0; 4],
+            opacity: 1.0,
+            angle_deg: 0.0,
+            border_width: 0.0,
+            border_color: [0.0, 0.0, 0.0],
+        }
     }
 
     /// The matrix from image space (the unit square) to display space: crop, flip, rotate,
@@ -178,7 +197,7 @@ impl Content {
         match self {
             _ if factor == 1.0 => self,
             Content::Text(t) => Content::Text(AddedText { rect: t.rect.map(|v| v * factor), size: t.size * factor, ..t }),
-            Content::Image(i) => Content::Image(AddedImage { rect: i.rect.map(|v| v * factor), ..i }),
+            Content::Image(i) => Content::Image(AddedImage { rect: i.rect.map(|v| v * factor), border_width: i.border_width * factor, ..i }),
         }
     }
 
@@ -843,11 +862,31 @@ fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict, existing:
             let mut xo = Dict::new();
             xo.set(name.clone().into_bytes(), Object::Ref(i.image));
             res.set(b"XObject".to_vec(), Object::Dict(xo));
+
+            let opacity = i.opacity.clamp(0.0, 1.0);
+            if opacity < 0.999 {
+                let gs_name = format!("PCAddOp{}", (opacity * 1000.0).round() as u32);
+                let mut gs_entry = Dict::new();
+                gs_entry.set(b"Type".to_vec(), Object::name("ExtGState"));
+                gs_entry.set(b"ca".to_vec(), Object::Real(opacity));
+                gs_entry.set(b"CA".to_vec(), Object::Real(opacity));
+                let mut gs = Dict::new();
+                gs.set(gs_name.clone().into_bytes(), Object::Dict(gs_entry));
+                res.set(b"ExtGState".to_vec(), Object::Dict(gs));
+                out.extend(format!("/{gs_name} gs\n").bytes());
+            }
+
+            if i.angle_deg.abs() > 1e-4 {
+                let [ra, rb, rc, rd, re, rf] = crate::images::rotate_about_centre(r, i.angle_deg);
+                out.extend(format!("{} {} {} {} {} {} cm\n", n(ra), n(rb), n(rc), n(rd), n(re), n(rf)).bytes());
+            }
+
             let [a, b, c, d, e, f] = i.matrix().0;
-            // Clip to the box: the cropped-away parts stay hidden.
+            // Clip to the box: the cropped-away parts stay hidden; wrap in q/Q so an optional border
+            // drawn right after isn't clipped in half.
             out.extend(
                 format!(
-                    "{} {} {} {} re W n {} {} {} {} {} {} cm /{name} Do\n",
+                    "q {} {} {} {} re W n {} {} {} {} {} {} cm /{name} Do Q\n",
                     n(r[0]),
                     n(r[1]),
                     n(r[2] - r[0]),
@@ -861,6 +900,24 @@ fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict, existing:
                 )
                 .bytes(),
             );
+
+            if i.border_width > 1e-4 {
+                let [br, bg, bb] = i.border_color.map(|v| v.clamp(0.0, 1.0));
+                out.extend(
+                    format!(
+                        "{} w {} {} {} RG {} {} {} {} re S\n",
+                        n(i.border_width),
+                        n(br),
+                        n(bg),
+                        n(bb),
+                        n(r[0]),
+                        n(r[1]),
+                        n(r[2] - r[0]),
+                        n(r[3] - r[1])
+                    )
+                    .bytes(),
+                );
+            }
         }
     }
     out.extend_from_slice(b"Q\n");
@@ -904,6 +961,17 @@ fn params(c: &Content) -> Dict {
             if i.crop != [0.0; 4] {
                 d.set(b"Crop".to_vec(), arr(&i.crop));
             }
+            let opacity = i.opacity.clamp(0.0, 1.0);
+            if (opacity - 1.0).abs() > 1e-4 {
+                d.set(b"Opacity".to_vec(), Object::Real(opacity));
+            }
+            if i.angle_deg.abs() > 1e-4 {
+                d.set(b"Angle".to_vec(), Object::Real(i.angle_deg));
+            }
+            if i.border_width > 1e-4 {
+                d.set(b"BorderWidth".to_vec(), Object::Real(i.border_width));
+                d.set(b"BorderColor".to_vec(), arr(&i.border_color.map(|v| v.clamp(0.0, 1.0))));
+            }
         }
     }
     d
@@ -934,6 +1002,18 @@ fn parse(doc: &Document, d: &Dict) -> Option<Content> {
         }
         b"Image" => {
             let crop = nums(doc, d.get(b"Crop"));
+            let opacity = d
+                .get(b"Opacity")
+                .map(|v| doc.resolve(v))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            let angle_deg = d.get(b"Angle").map(|v| doc.resolve(v)).and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(0.0);
+            let border_width =
+                d.get(b"BorderWidth").map(|v| doc.resolve(v)).and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+            let bc = nums(doc, d.get(b"BorderColor"));
+            let border_color = if bc.len() == 3 { [bc[0].clamp(0.0, 1.0), bc[1].clamp(0.0, 1.0), bc[2].clamp(0.0, 1.0)] } else { [0.0, 0.0, 0.0] };
             Some(Content::Image(AddedImage {
                 rect,
                 image: d.get(b"Image")?.as_ref()?,
@@ -941,6 +1021,10 @@ fn parse(doc: &Document, d: &Dict) -> Option<Content> {
                 flip_h: matches!(d.get(b"FlipH"), Some(Object::Bool(true))),
                 flip_v: matches!(d.get(b"FlipV"), Some(Object::Bool(true))),
                 crop: crop.try_into().unwrap_or([0.0; 4]),
+                opacity,
+                angle_deg,
+                border_width,
+                border_color,
             }))
         }
         _ => None,
@@ -1051,9 +1135,18 @@ fn validate(c: &Content) -> Result<(), EditError> {
                 return Err(crate::undrawable(c));
             }
         }
-        Content::Image(_) => {
+        Content::Image(i) => {
             if (r[2] - r[0]).abs() < 1.0 || (r[3] - r[1]).abs() < 1.0 {
                 return Err(EditError::Invalid("the image is too small".into()));
+            }
+            if !i.opacity.is_finite()
+                || !i.angle_deg.is_finite()
+                || !i.border_width.is_finite()
+                || i.border_width < 0.0
+                || i.border_width > 200.0
+                || !i.border_color.iter().all(|v| v.is_finite())
+            {
+                return Err(EditError::Invalid("invalid image style settings".into()));
             }
         }
     }
@@ -1183,3 +1276,73 @@ fn drop_fonts(doc: &Document, res: &mut Dict, names: &[Vec<u8>]) {
 
 #[cfg(test)]
 mod arabic_tests;
+
+#[cfg(test)]
+mod studio_style_tests {
+    use super::*;
+    use pdfcraft_cos::{SaveOptions, write_full};
+
+    fn blank_doc() -> Document {
+        let mut doc = Document::new_empty();
+        let pages = doc.root().and_then(|r| doc.get(r).as_dict().and_then(|d| d.reference(b"Pages"))).unwrap();
+        let mut page = Dict::new();
+        page.set(b"Type".to_vec(), Object::name("Page"));
+        page.set(b"Parent".to_vec(), Object::Ref(pages));
+        page.set(b"MediaBox".to_vec(), Object::Array([0, 0, 300, 300].map(Object::Int).to_vec()));
+        let pr = doc.add(Object::Dict(page));
+        doc.update_dict(pages, |d| {
+            d.set(b"Count".to_vec(), Object::Int(1));
+            d.set(b"Kids".to_vec(), Object::Array(vec![Object::Ref(pr)]));
+        })
+        .unwrap();
+        doc
+    }
+
+    #[test]
+    fn added_image_opacity_angle_and_border_round_trip_and_legacy_defaults() {
+        let mut doc = blank_doc();
+        let mut d = Dict::new();
+        d.set(b"Type".to_vec(), Object::name("XObject"));
+        d.set(b"Subtype".to_vec(), Object::name("Image"));
+        d.set(b"Width".to_vec(), Object::Int(2));
+        d.set(b"Height".to_vec(), Object::Int(2));
+        d.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
+        d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+        let img = doc.add(Object::Stream(Stream::flate(d, &[255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0])));
+
+        let styled = AddedImage {
+            rect: [40.0, 60.0, 140.0, 160.0],
+            image: img,
+            rotation: 1,
+            flip_h: false,
+            flip_v: true,
+            crop: [0.1, 0.0, 0.0, 0.0],
+            opacity: 0.65,
+            angle_deg: 27.5,
+            border_width: 3.0,
+            border_color: [0.2, 0.4, 0.8],
+        };
+        add_content(&mut doc, 0, &Content::Image(styled.clone())).unwrap();
+        let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
+        let reopened = Document::open(std::sync::Arc::new(bytes)).unwrap();
+        let listed = list_added(&reopened);
+        assert_eq!(listed.len(), 1);
+        let Content::Image(back) = &listed[0].content else { panic!("expected image") };
+        assert!((back.opacity - 0.65).abs() < 1e-6);
+        assert!((back.angle_deg - 27.5).abs() < 1e-6);
+        assert!((back.border_width - 3.0).abs() < 1e-6);
+        assert!(back.border_color.iter().zip([0.2, 0.4, 0.8]).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert_eq!((back.rotation, back.flip_v), (1, true));
+
+        // Legacy /PCAdded without the new optional keys parses with clean defaults.
+        let mut legacy = Dict::new();
+        legacy.set(b"Kind".to_vec(), Object::name("Image"));
+        legacy.set(b"Image".to_vec(), Object::Ref(img));
+        legacy.set(b"Rect".to_vec(), Object::Array([10.0, 20.0, 50.0, 60.0].map(Object::Real).to_vec()));
+        let Content::Image(parsed_legacy) = parse(&reopened, &legacy).unwrap() else { panic!() };
+        assert_eq!(parsed_legacy.opacity, 1.0);
+        assert_eq!(parsed_legacy.angle_deg, 0.0);
+        assert_eq!(parsed_legacy.border_width, 0.0);
+        assert_eq!(parsed_legacy.border_color, [0.0, 0.0, 0.0]);
+    }
+}
