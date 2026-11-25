@@ -179,24 +179,6 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
         });
         ui.add_space(6.0);
     }
-    // Edit a PDF shows Format text at the top while text is selected or being added.
-    if g.id == "edit" {
-        if app.quick_tool == crate::QuickTool::EditText {
-            let count = app.active_ids().map_or(0, |(i, _)| app.views[i].objects.count());
-            if count > 0 {
-                ui.label(crate::i18n::trn(crate::i18n::current(), count as u64, "{n} object selected", "{n} objects selected"));
-                ui.label(tl!("Drag the selection to move it. Esc clears the selection."));
-            } else {
-                ui.label(tl!("Shift-click to select several objects. Drag empty space to select an area."));
-                ui.label(egui::RichText::new(tl!("Alt-click selects artwork that covers the whole page.")).small().color(t.text_faint));
-            }
-            ui.add_space(6.0);
-            crate::object_panel::section(app, ui, t);
-        }
-        format_section(app, ui, t);
-        crate::ocr_review_ui::show_suspects_toggle(ui, app, t);
-        ui.add_space(6.0);
-    }
     let mut run = None;
     let mut picked_smart_pattern = None;
     // Redact a PDF has Acrobat's footer: Clear all / Redact all.
@@ -204,6 +186,26 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
     let marks = if footer { app.active_ids().and_then(|(_, id)| app.session.get(id)).map_or(0, |d| d.redaction_marks()) } else { 0 };
     let list_h = if footer { (ui.available_height() - 52.0).max(80.0) } else { ui.available_height() };
     egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
+        // Edit a PDF shows Object / Image Studio / Format text inside the scroll area so tall
+        // inspector panels never clip controls on smaller windows.
+        if g.id == "edit" {
+            let has_image_sel = app.active_ids().is_some_and(|(i, _)| app.views[i].image_selection.is_some());
+            if app.quick_tool == crate::QuickTool::EditText || has_image_sel {
+                let count = app.active_ids().map_or(0, |(i, _)| app.views[i].objects.count());
+                if count > 0 {
+                    ui.label(crate::i18n::trn(crate::i18n::current(), count as u64, "{n} object selected", "{n} objects selected"));
+                    ui.label(tl!("Drag the selection to move it. Esc clears the selection."));
+                } else {
+                    ui.label(tl!("Shift-click to select several objects. Drag empty space to select an area."));
+                    ui.label(egui::RichText::new(tl!("Alt-click selects artwork that covers the whole page.")).small().color(t.text_faint));
+                }
+                ui.add_space(6.0);
+                crate::object_panel::section(app, ui, t);
+            }
+            format_section(app, ui, t);
+            crate::ocr_review_ui::show_suspects_toggle(ui, app, t);
+            ui.add_space(6.0);
+        }
         if g.id == "redact" {
             if let Some(receipt) = app.last_redaction_receipt.clone() {
                 if crate::redact_ui::verification_receipt_banner(ui, &receipt, t) {
@@ -450,15 +452,7 @@ fn format_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     });
     if let Some((page, index, img)) = image {
-        match crate::content_ui::image_panel(ui, t, &img) {
-            Some(crate::content_ui::ImageAction::Update(content)) => {
-                app.apply_edit(pdfcraft_engine::Edit::UpdateContent { page, index, content });
-            }
-            Some(crate::content_ui::ImageAction::Replace) => app.replace_image_dialog(page, index),
-            None => {}
-        }
-        ui.add_space(6.0);
-        ui.separator();
+        crate::object_panel::added_image_studio_section(app, ui, t, page, index, &img);
         return;
     }
     let selected = app.active_ids().and_then(|(i, id)| {

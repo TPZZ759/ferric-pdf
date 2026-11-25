@@ -408,6 +408,13 @@ pub struct DocView {
     pub(crate) edit_images: HashMap<usize, (u64, Vec<pdfcraft_engine::PageImage>)>,
     pub(crate) objects: crate::object_ui::ObjectSelection,
     pub image_selection: Option<crate::edit_text_ui::ImageSelection>,
+    /// Interactive on-canvas visual crop mode for the selected image (existing or added).
+    pub image_crop: Option<crate::image_toolbar::InteractiveCropState>,
+    /// Executive Image Studio side-panel state for the selected image.
+    pub image_studio: crate::image_studio_ui::ImageStudioState,
+    /// Cached live-preview texture + original pixel dimensions for the selected/dragged image:
+    /// `(cache_key, Option<(orig_w, orig_h, TextureHandle)>)`.
+    pub(crate) image_preview_tex: Option<(u64, Option<(u32, u32, TextureHandle)>)>,
     /// A paragraph box being dragged (moved, or resized from its right edge) in Edit text.
     pub block_drag: Option<crate::edit_text_ui::BlockDrag>,
     /// Commenting state: selected comment, gestures, composer.
@@ -563,6 +570,161 @@ impl DocView {
         self.screen_xforms.iter().find(|(p, _)| *p == page).map(|(_, xf)| xf.rect)
     }
 
+    /// Lazily decode and cache a small RGBA preview texture (at most 512 px per side) plus the
+    /// source image's original pixel dimensions for the selected page image or added image.
+    ///
+    /// Memoizes decode failures (such as pure vector Form XObjects) per `(generation, kind, page, index)`
+    /// so subsequent frames never re-attempt decoding.
+    pub(crate) fn ensure_image_preview(
+        &mut self,
+        ctx: &egui::Context,
+        doc: &pdfcraft_engine::Document,
+        is_added: bool,
+        page: usize,
+        index: usize,
+    ) -> Option<(u32, u32, egui::TextureId)> {
+        let key = image_preview_key(doc.edit_generation(), is_added, page, index);
+        if let Some((cached_key, cached)) = &self.image_preview_tex
+            && *cached_key == key
+        {
+            return cached.as_ref().map(|(w, h, tex)| (*w, *h, tex.id()));
+        }
+        let decoded = if is_added { doc.added_image_rgba(page, index) } else { doc.page_image_rgba(page, index) };
+        let entry = match decoded {
+            Ok((orig_w, orig_h, rgba)) if orig_w > 0 && orig_h > 0 => {
+                let (dw, dh, scaled) = downscale_preview_rgba(orig_w, orig_h, &rgba, 512);
+                let tex = ctx.load_texture(
+                    "image-live-preview",
+                    egui::ColorImage::from_rgba_unmultiplied([dw as usize, dh as usize], &scaled),
+                    egui::TextureOptions::LINEAR,
+                );
+                Some((orig_w, orig_h, tex))
+            }
+            _ => None,
+        };
+        let out = entry.as_ref().map(|(w, h, tex)| (*w, *h, tex.id()));
+        self.image_preview_tex = Some((key, entry));
+        out
+    }
+
+    /// Activate interactive on-canvas visual crop mode on the currently selected image (existing
+    /// `PageImage` with an underlying raster or newly added `AddedImage`).
+    pub(crate) fn start_image_crop(&mut self, doc: &pdfcraft_engine::Document) -> Result<(), String> {
+        if let Some(sel) = self.image_selection.as_ref() {
+            let page = sel.page;
+            let index = sel.index;
+            let imgs = doc.page_images(page);
+            let Some(im) = imgs.get(index) else {
+                return Err("selected image no longer exists".into());
+            };
+            if im.raster_object().is_none() {
+                return Err("crop is only available for raster images".into());
+            }
+            let Some(vis) = im.visible_rect else {
+                return Err("selected image is fully clipped".into());
+            };
+            let Some(pg) = doc.info.pages.get(page) else {
+                return Err("page info unavailable".into());
+            };
+            let (a, b) = (pg.user_to_view(vis[0] as f32, vis[1] as f32), pg.user_to_view(vis[2] as f32, vis[3] as f32));
+            let view_rect = Rect::from_min_max(pos2(a[0].min(b[0]), a[1].min(b[1])), pos2(a[0].max(b[0]), a[1].max(b[1])));
+            let key = image_target_key(false, page, index);
+            self.image_crop = Some(crate::image_toolbar::InteractiveCropState::new(page, key, view_rect));
+            return Ok(());
+        }
+        if let Some((page, index)) = self.content.selected
+            && let Some(item) = doc.added.iter().filter(|a| a.page == page).nth(index)
+            && let pdfcraft_engine::AddedContent::Image(img) = &item.content
+        {
+            let Some(pg) = doc.info.pages.get(page) else {
+                return Err("page info unavailable".into());
+            };
+            let r = img.rect;
+            let ph = f64::from(pg.height);
+            let view_rect = Rect::from_min_max(
+                pos2(r[0].min(r[2]) as f32, (ph - r[1].max(r[3])) as f32),
+                pos2(r[0].max(r[2]) as f32, (ph - r[1].min(r[3])) as f32),
+            );
+            let key = image_target_key(true, page, index);
+            self.image_crop = Some(crate::image_toolbar::InteractiveCropState::new(page, key, view_rect));
+            return Ok(());
+        }
+        Err("select a raster image first".into())
+    }
+
+    /// Commit the active interactive crop session as a single undoable engine edit and exit crop mode.
+    pub(crate) fn apply_interactive_crop(&mut self, doc: &pdfcraft_engine::Document, discard_pixels: bool) {
+        let Some(crop) = self.image_crop.take() else { return };
+        if !crop.is_cropped() {
+            return;
+        }
+        let (is_added, page, index) = decode_image_target_key(crop.target_key);
+        let Some(pg) = doc.info.pages.get(page) else { return };
+        let keep_view = crop.crop_rect_view();
+        if !is_added {
+            let (u, v) = (pg.view_to_user(keep_view.left(), keep_view.top()), pg.view_to_user(keep_view.right(), keep_view.bottom()));
+            let user = [u[0].min(v[0]), u[1].min(v[1]), u[0].max(v[0]), u[1].max(v[1])].map(f64::from);
+            let change = if discard_pixels { pdfcraft_engine::ImageEdit::CropPixels(user) } else { pdfcraft_engine::ImageEdit::Crop(user) };
+            self.pending_edit = Some(Edit::EditPageImage { page, index, change });
+        } else if let Some(item) = doc.added.iter().filter(|a| a.page == page).nth(index)
+            && let pdfcraft_engine::AddedContent::Image(img) = &item.content
+        {
+            let updated = crate::content_ui::apply_visual_crop_to_added(img, crop.crop_norm);
+            self.pending_edit = Some(Edit::UpdateContent { page, index, content: pdfcraft_engine::AddedContent::Image(updated) });
+        }
+    }
+}
+
+/// Stable selection key encoding `(is_added, page, index)` for `InteractiveCropState` and
+/// `ImageStudioState`.
+pub(crate) fn image_target_key(is_added: bool, page: usize, index: usize) -> u64 {
+    (u64::from(is_added) << 63) | (((page as u64) & 0x7FFF_FFFF) << 32) | ((index as u64) & 0xFFFF_FFFF)
+}
+
+/// Decode a key created by [`image_target_key`] back to `(is_added, page, index)`.
+pub(crate) fn decode_image_target_key(key: u64) -> (bool, usize, usize) {
+    let is_added = (key >> 63) != 0;
+    let page = ((key >> 32) & 0x7FFF_FFFF) as usize;
+    let index = (key & 0xFFFF_FFFF) as usize;
+    (is_added, page, index)
+}
+
+/// Cache key combining document generation and image identity so pixel edits invalidate cached
+/// live preview textures automatically.
+pub(crate) fn image_preview_key(generation: u64, is_added: bool, page: usize, index: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for v in [generation, u64::from(is_added), page as u64, index as u64] {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Fast, zero-unsafe RGBA downscaler keeping the live drag/rotate preview texture compact.
+fn downscale_preview_rgba(w: u32, h: u32, rgba: &[u8], max_side: u32) -> (u32, u32, Vec<u8>) {
+    let max_dim = w.max(h);
+    if max_dim <= max_side || max_side == 0 {
+        return (w, h, rgba.to_vec());
+    }
+    let scale = f64::from(max_side) / f64::from(max_dim);
+    let dw = ((f64::from(w) * scale).round() as u32).max(1);
+    let dh = ((f64::from(h) * scale).round() as u32).max(1);
+    let mut out = vec![0u8; (dw as usize).saturating_mul(dh as usize).saturating_mul(4)];
+    for dy in 0..dh {
+        let sy = ((u64::from(dy) * u64::from(h)) / u64::from(dh)).min(u64::from(h - 1)) as usize;
+        for dx in 0..dw {
+            let sx = ((u64::from(dx) * u64::from(w)) / u64::from(dw)).min(u64::from(w - 1)) as usize;
+            let src_i = (sy * w as usize + sx) * 4;
+            let dst_i = (dy as usize * dw as usize + dx as usize) * 4;
+            if let (Some(src), Some(dst)) = (rgba.get(src_i..src_i + 4), out.get_mut(dst_i..dst_i + 4)) {
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+    (dw, dh, out)
+}
+
+impl DocView {
     /// The document area on screen.
     pub fn viewport_rect(&self) -> Rect {
         self.viewport_screen
@@ -658,6 +820,9 @@ impl DocView {
             edit_images: HashMap::new(),
             objects: Default::default(),
             image_selection: None,
+            image_crop: None,
+            image_studio: Default::default(),
+            image_preview_tex: None,
             block_drag: None,
             pending_action: None,
             insert_at: None,
@@ -832,6 +997,7 @@ impl DocView {
         self.waiting_since.clear();
         self.last_queue.clear();
         self.selection = None;
+        self.image_preview_tex = None;
         if let Some(f) = self.find.as_mut() {
             f.matches.clear();
             f.current = None;
@@ -867,6 +1033,7 @@ impl DocView {
         self.text_failed.remove(&page);
         self.errors.remove(&page);
         self.last_queue.clear();
+        self.image_preview_tex = None;
         if self.selection.is_some_and(|s| s.page == page) {
             self.selection = None;
         }
@@ -2095,8 +2262,12 @@ pub fn shortcuts(view: &mut DocView, ctx: &egui::Context) {
     }
     let key = |k| ctx.input(|i| i.key_pressed(k));
     if key(Key::Escape) {
-        if view.camera.is_some() || view.camera_done.is_some() {
+        if view.image_crop.is_some() {
+            view.image_crop = None;
+        } else if view.camera.is_some() || view.camera_done.is_some() {
             view.pending_action = Some(ViewAction::CancelCamera);
+        } else if view.image_selection.is_some() {
+            view.image_selection = None;
         } else if view.selection.is_some() {
             view.selection = None;
         } else {
@@ -2795,6 +2966,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let by_line = app.session.stamp_by_line(&author);
     let mut stamp_placed = false;
     let mut image_action: Option<crate::edit_text_ui::ImageAction> = None;
+    let mut floating_image_action: Option<(bool, usize, usize, crate::image_toolbar::ImageToolbarAction)> = None;
+    let dialog_open = app.dialog.is_some();
     let custom_stamp = match app.quick_tool {
         QuickTool::CustomStamp(i) => app.custom_stamps.get(i).cloned(),
         _ => None,
@@ -3152,15 +3325,30 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                 };
                 crate::redact_ui::page_input(ui, &resp, &xf, i, info, over_text, view)
             };
-            let image_owns_pointer = tool == QuickTool::EditText && crate::edit_text_ui::image_owns_pointer(ui, &xf, i, info, view);
-            let on_objects =
-                !image_owns_pointer && tool == QuickTool::EditText && can_modify && crate::object_ui::page_input(ui, &resp, &xf, i, doc, view);
-            let on_content = !on_objects && editing_content && can_modify && {
+            // Interactive visual crop mode takes priority over all other page gestures on its page.
+            let crop_consumed = if can_modify && let Some(crop) = view.image_crop.as_mut().filter(|c| c.page == i) {
+                let img_screen = xf.view_rect_to_screen(crop.image_rect_view);
+                let (p_pos, p_pressed, p_down) = ui
+                    .input(|inp| (inp.pointer.hover_pos().or(inp.pointer.interact_pos()), inp.pointer.primary_pressed(), inp.pointer.primary_down()));
+                if let Some(cursor) = crop.handle_pointer(img_screen, p_pos, p_pressed, p_down) {
+                    ui.ctx().set_cursor_icon(cursor);
+                }
+                true
+            } else {
+                false
+            };
+            let image_owns_pointer = !crop_consumed && tool == QuickTool::EditText && crate::edit_text_ui::image_owns_pointer(ui, &xf, i, info, view);
+            let on_objects = !crop_consumed
+                && !image_owns_pointer
+                && tool == QuickTool::EditText
+                && can_modify
+                && crate::object_ui::page_input(ui, &resp, &xf, i, doc, view);
+            let on_content = !crop_consumed && !on_objects && editing_content && can_modify && {
                 crate::content_ui::page_input(ui, &resp, &xf, i, info, &added, tool == QuickTool::AddText, &text_style, view)
                     || tool == QuickTool::AddText
             };
             // Added content owns its gesture; its source text must not queue a second edit.
-            let on_edit_text = !on_objects && !on_content && tool == QuickTool::EditText && can_modify && {
+            let on_edit_text = !crop_consumed && !on_objects && !on_content && tool == QuickTool::EditText && can_modify && {
                 let generation = doc.edit_generation();
                 let lines = match view.edit_lines.get(&i) {
                     Some((g, l)) if *g == generation => l.clone(),
@@ -3181,6 +3369,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                 // Editable text takes precedence over background/overlapping artwork. Both
                 // inventories are painted every frame, even when text owns the pointer.
                 let text_lines = view.edit_text.lines(doc, i);
+                let has_scanned_text = lines.iter().any(|b| b.scanned);
                 let text_used =
                     crate::edit_text_ui::page_input(ui, &resp, &xf, i, doc, &lines, &text_lines, !images.is_empty(), view, !image_owns_pointer);
                 let image_used = crate::edit_text_ui::image_input(
@@ -3188,17 +3377,21 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                     &resp,
                     &xf,
                     i,
-                    info,
+                    doc,
                     &images,
                     view,
                     &mut image_action,
                     image_owns_pointer || !text_used,
                     !lines.is_empty(),
+                    has_scanned_text,
+                    units,
                 );
                 text_used || image_used
             };
-            let on_link = tool == QuickTool::Link && can_modify && crate::link_ui::page_input(ui, &resp, &xf, i, info, &doc_links, view);
-            if tool == QuickTool::Select
+            let on_link =
+                !crop_consumed && tool == QuickTool::Link && can_modify && crate::link_ui::page_input(ui, &resp, &xf, i, info, &doc_links, view);
+            if !crop_consumed
+                && tool == QuickTool::Select
                 && resp.secondary_clicked()
                 && can_modify
                 && let Some(p) = pointer.filter(|p| xf.rect.contains(*p))
@@ -3206,7 +3399,14 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             {
                 view.links.context = Some((i, l.index));
             }
-            let consumed = on_objects || on_edit_text || on_link || on_content || boxing || on_field || comments::page_input(ui, &resp, &pcx, view);
+            let consumed = crop_consumed
+                || on_objects
+                || on_edit_text
+                || on_link
+                || on_content
+                || boxing
+                || on_field
+                || comments::page_input(ui, &resp, &pcx, view);
 
             let preview_target =
                 (matches!(tool, QuickTool::Select | QuickTool::Fill(_)) && !comments_hidden).then_some(view.comments.selected).flatten();
@@ -3367,10 +3567,14 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             }
             comments::paint_page(ui, painter, &pcx, view);
             if editing_content {
-                crate::content_ui::paint_page(ui, painter, &xf, i, info, &added, view);
+                crate::content_ui::paint_page(ui, painter, &xf, i, doc, &added, units, view);
             }
             if tool == QuickTool::EditText {
                 crate::object_ui::paint(painter, &xf, i, info, &view.objects);
+            }
+            if let Some(crop) = view.image_crop.as_ref().filter(|c| c.page == i) {
+                let img_screen = xf.view_rect_to_screen(crop.image_rect_view);
+                crop.paint_overlay(painter, img_screen, Color32::from_rgb(0x14, 0x73, 0xE6));
             }
             if tool == QuickTool::EnhanceCamera {
                 crate::camera_ui::paint(painter, &xf, i, view);
@@ -3703,6 +3907,78 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     if typed.is_some() {
         view.pending_edit = typed;
     }
+    // Interactive visual crop controls bar OR floating contextual image action bar.
+    if can_modify && !dialog_open && !view.organize {
+        let tokens = Tokens::get(ui.ctx());
+        let crop_xf = view.image_crop.as_ref().and_then(|c| view.page_xform(c.page));
+        let crop_action = if let (Some(crop), Some(xf)) = (view.image_crop.as_mut(), crop_xf) {
+            let img_screen = xf.view_rect_to_screen(crop.image_rect_view);
+            let crop_screen = crop.crop_rect_in(img_screen);
+            crate::image_toolbar::show_crop_controls_bar(ui.ctx(), egui::Id::new(("image-crop-bar", view.id.0)), crop_screen, avail, crop, &tokens)
+        } else {
+            None
+        };
+        match crop_action {
+            Some(crate::image_toolbar::CropBarAction::ApplyClip) => view.apply_interactive_crop(doc, false),
+            Some(crate::image_toolbar::CropBarAction::ApplyDiscardPixels) => view.apply_interactive_crop(doc, true),
+            Some(crate::image_toolbar::CropBarAction::Reset) => {
+                if let Some(crop) = view.image_crop.as_mut() {
+                    crop.reset();
+                }
+            }
+            Some(crate::image_toolbar::CropBarAction::Cancel) => view.image_crop = None,
+            None => {}
+        }
+
+        if view.image_crop.is_none() {
+            // Single selected existing PageImage (not dragging) OR single selected AddedImage (not dragging).
+            let floating_target: Option<(bool, usize, usize, Rect, bool)> =
+                if let Some(sel) = view.image_selection.as_ref().filter(|s| !s.is_dragging()) {
+                    let im = view
+                        .edit_images
+                        .get(&sel.page)
+                        .and_then(|(_, imgs)| imgs.get(sel.index))
+                        .cloned()
+                        .or_else(|| doc.page_images(sel.page).into_iter().nth(sel.index));
+                    im.and_then(|im| {
+                        let vis = im.visible_rect?;
+                        let xf = view.page_xform(sel.page)?;
+                        let r = xf.user_rect(info, sel.page, vis.map(|v| v as f32));
+                        Some((false, sel.page, sel.index, r, im.raster_object().is_some()))
+                    })
+                } else if !view.content.is_dragging()
+                    && view.content.draft.is_none()
+                    && let Some((page, idx)) = view.content.selected
+                {
+                    added.iter().filter(|a| a.page == page).nth(idx).and_then(|a| {
+                        let pdfcraft_engine::AddedContent::Image(img) = &a.content else { return None };
+                        let xf = view.page_xform(page)?;
+                        let pg = info.pages.get(page)?;
+                        let ph = f64::from(pg.height);
+                        let r = img.rect;
+                        let screen_r = xf.view_rect([r[0] as f32, (ph - r[3]) as f32, r[2] as f32, (ph - r[1]) as f32]);
+                        Some((true, page, idx, screen_r, true))
+                    })
+                } else {
+                    None
+                };
+            if let Some((is_added, page, idx, img_rect, is_raster)) = floating_target
+                && img_rect.is_positive()
+                && img_rect.intersects(avail)
+                && let Some(act) = crate::image_toolbar::show_floating_toolbar(
+                    ui.ctx(),
+                    egui::Id::new(("image-floating-bar", view.id.0)),
+                    img_rect,
+                    avail,
+                    is_raster,
+                    false,
+                    &tokens,
+                )
+            {
+                floating_image_action = Some((is_added, page, idx, act));
+            }
+        }
+    }
     if let Some(why) = view.objects.notice.take() {
         refused = Some(why);
     }
@@ -3824,9 +4100,19 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         app.recognize_then_edit(index, page, at);
     }
     match image_action {
-        Some(crate::edit_text_ui::ImageAction::Replace(page, index)) => app.replace_page_image_dialog(page, index),
-        Some(crate::edit_text_ui::ImageAction::Save(page, index)) => app.save_page_image(page, index),
+        Some(crate::edit_text_ui::ImageAction::Replace(page, img_idx)) => app.replace_page_image_dialog(page, img_idx),
+        Some(crate::edit_text_ui::ImageAction::Save(page, img_idx)) => app.save_page_image(page, img_idx),
         None => {}
+    }
+    if let Some((is_added, page, img_idx, act)) = floating_image_action {
+        handle_floating_image_action(app, index, is_added, page, img_idx, act);
+    }
+    // Dismiss the "Click text or an image to edit it" hint once the user has clicked one,
+    // so it never obscures text or images near the bottom of the viewport.
+    if (app.views[index].line_editor.is_some() || app.views[index].image_selection.is_some())
+        && app.toast.as_ref().is_some_and(|(m, _)| m == tl!("Click text or an image to edit it"))
+    {
+        app.toast = None;
     }
     if let Some(why) = refused {
         app.notify_error(why);
@@ -3853,6 +4139,133 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     quick_bar(app, avail, ui);
     if let Some((source, file, destination)) = remote_open {
         app.open_remote_link(source, file, destination);
+    }
+}
+
+/// Dispatch all 14 contextual floating image toolbar actions for both existing `PageImage` and
+/// newly added `AddedImage` selections.
+fn handle_floating_image_action(
+    app: &mut PdfCraftApp,
+    view_index: usize,
+    is_added: bool,
+    page: usize,
+    img_idx: usize,
+    act: crate::image_toolbar::ImageToolbarAction,
+) {
+    use crate::image_toolbar::ImageToolbarAction as A;
+    use pdfcraft_engine::{AddedContent, Arrange, ImageAdjustments, ImageEdit, ObjectKind, ObjectTarget, RemoveBgOptions};
+
+    let Some(doc_id) = app.views.get(view_index).map(|v| v.id) else { return };
+    match act {
+        A::ToggleCrop => {
+            let res = app.session.get(doc_id).map(|doc| app.views[view_index].start_image_crop(doc));
+            if let Some(Err(e)) = res {
+                app.notify(e);
+            }
+        }
+        A::RotateCw => {
+            if is_added {
+                if let Some(AddedContent::Image(img)) =
+                    app.session.get(doc_id).and_then(|d| d.added.iter().filter(|a| a.page == page).nth(img_idx).map(|a| a.content.clone()))
+                {
+                    let turned = crate::content_ui::turn_added_image(&img, 3);
+                    app.views[view_index].pending_edit = Some(Edit::UpdateContent { page, index: img_idx, content: AddedContent::Image(turned) });
+                }
+            } else {
+                app.views[view_index].pending_edit = Some(Edit::EditPageImage { page, index: img_idx, change: ImageEdit::Rotate(1) });
+            }
+        }
+        A::RotateCcw => {
+            if is_added {
+                if let Some(AddedContent::Image(img)) =
+                    app.session.get(doc_id).and_then(|d| d.added.iter().filter(|a| a.page == page).nth(img_idx).map(|a| a.content.clone()))
+                {
+                    let turned = crate::content_ui::turn_added_image(&img, 1);
+                    app.views[view_index].pending_edit = Some(Edit::UpdateContent { page, index: img_idx, content: AddedContent::Image(turned) });
+                }
+            } else {
+                app.views[view_index].pending_edit = Some(Edit::EditPageImage { page, index: img_idx, change: ImageEdit::Rotate(3) });
+            }
+        }
+        A::FlipH => {
+            if is_added {
+                if let Some(AddedContent::Image(mut img)) =
+                    app.session.get(doc_id).and_then(|d| d.added.iter().filter(|a| a.page == page).nth(img_idx).map(|a| a.content.clone()))
+                {
+                    img.flip_h = !img.flip_h;
+                    app.views[view_index].pending_edit = Some(Edit::UpdateContent { page, index: img_idx, content: AddedContent::Image(img) });
+                }
+            } else {
+                app.views[view_index].pending_edit = Some(Edit::EditPageImage { page, index: img_idx, change: ImageEdit::Flip { horizontal: true } });
+            }
+        }
+        A::FlipV => {
+            if is_added {
+                if let Some(AddedContent::Image(mut img)) =
+                    app.session.get(doc_id).and_then(|d| d.added.iter().filter(|a| a.page == page).nth(img_idx).map(|a| a.content.clone()))
+                {
+                    img.flip_v = !img.flip_v;
+                    app.views[view_index].pending_edit = Some(Edit::UpdateContent { page, index: img_idx, content: AddedContent::Image(img) });
+                }
+            } else {
+                app.views[view_index].pending_edit =
+                    Some(Edit::EditPageImage { page, index: img_idx, change: ImageEdit::Flip { horizontal: false } });
+            }
+        }
+        A::QuickRemoveBg => {
+            let adj = ImageAdjustments { remove_bg: Some(RemoveBgOptions::default()), ..Default::default() };
+            app.views[view_index].pending_edit = Some(if is_added {
+                Edit::AdjustAddedImage { page, index: img_idx, adjustments: adj }
+            } else {
+                Edit::EditPageImage { page, index: img_idx, change: ImageEdit::Adjust(adj) }
+            });
+        }
+        A::OpenAdjust => {
+            app.left = crate::LeftPanel::Tool("edit");
+            app.left_open = true;
+            app.views[view_index].image_studio.expanded_adjust = true;
+        }
+        A::Replace => {
+            if is_added {
+                app.replace_image_dialog(page, img_idx);
+            } else {
+                app.replace_page_image_dialog(page, img_idx);
+            }
+        }
+        A::Duplicate => {
+            app.duplicate_selected_image();
+        }
+        A::CopyImage => {
+            app.copy_selected_image_to_clipboard();
+        }
+        A::BringForward | A::SendBackward => {
+            if is_added {
+                app.notify("Added images always appear above page content");
+            } else {
+                let how = if act == A::BringForward { Arrange::Forward } else { Arrange::Backward };
+                app.views[view_index].image_selection = None;
+                app.views[view_index].image_crop = None;
+                app.views[view_index].pending_edit =
+                    Some(Edit::ArrangeObjects { page, objects: vec![ObjectTarget { kind: ObjectKind::Image, index: img_idx }], how });
+            }
+        }
+        A::SaveAs => {
+            if is_added {
+                app.save_added_image(page, img_idx);
+            } else {
+                app.save_page_image(page, img_idx);
+            }
+        }
+        A::Delete => {
+            app.views[view_index].image_crop = None;
+            if is_added {
+                app.views[view_index].content.selected = None;
+                app.views[view_index].pending_edit = Some(Edit::DeleteContent { page, index: img_idx });
+            } else {
+                app.views[view_index].image_selection = None;
+                app.views[view_index].pending_edit = Some(Edit::EditPageImage { page, index: img_idx, change: ImageEdit::Delete });
+            }
+        }
     }
 }
 

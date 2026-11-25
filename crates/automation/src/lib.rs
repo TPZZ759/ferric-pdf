@@ -439,12 +439,36 @@ impl Automation {
                     .iter()
                     .enumerate()
                     .map(|(i, im)| {
-                        let (u, v) = (info.user_to_view(im.rect[0] as f32, im.rect[1] as f32), info.user_to_view(im.rect[2] as f32, im.rect[3] as f32));
+                        let (u, v) =
+                            (info.user_to_view(im.rect[0] as f32, im.rect[1] as f32), info.user_to_view(im.rect[2] as f32, im.rect[3] as f32));
                         let visible = im.visible_rect.map(|rect| {
                             let (u, v) = (info.user_to_view(rect[0] as f32, rect[1] as f32), info.user_to_view(rect[2] as f32, rect[3] as f32));
                             [r(u[0].min(v[0])), r(u[1].min(v[1])), r(u[0].max(v[0])), r(u[1].max(v[1]))]
                         });
-                        json!({ "visible_rect": visible, "image": i + 1, "rect": [r(u[0].min(v[0])), r(u[1].min(v[1])), r(u[0].max(v[0])), r(u[1].max(v[1]))], "pixels": [im.width, im.height], "name": im.name, "kind": if im.is_form { "form" } else { "image" } })
+                        let (pw, ph) = im.pixel_dimensions();
+                        let (effective_dpi, dpi_rating) = if im.raster_object().is_some() && pw > 0 && ph > 0 {
+                            let q = pdfcraft_engine::effective_dpi(pw, ph, im.rect);
+                            let rating = match q.rating {
+                                pdfcraft_engine::DpiRating::LowRes => "low_res",
+                                pdfcraft_engine::DpiRating::Acceptable => "acceptable",
+                                pdfcraft_engine::DpiRating::Sharp => "sharp",
+                                pdfcraft_engine::DpiRating::Oversized => "oversized",
+                            };
+                            (json!((q.min_dpi * 10.0).round() / 10.0), json!(rating))
+                        } else {
+                            (Value::Null, Value::Null)
+                        };
+                        json!({
+                            "visible_rect": visible,
+                            "image": i + 1,
+                            "rect": [r(u[0].min(v[0])), r(u[1].min(v[1])), r(u[0].max(v[0])), r(u[1].max(v[1]))],
+                            "pixels": [pw, ph],
+                            "name": im.name,
+                            "kind": if im.is_form { "form" } else { "image" },
+                            "has_inner_raster": im.inner_image.is_some(),
+                            "effective_dpi": effective_dpi,
+                            "dpi_rating": dpi_rating,
+                        })
                     })
                     .collect();
                 json!({ "page": page + 1, "count": list.len(), "images": list })
@@ -471,7 +495,7 @@ impl Automation {
                     write_atomic(&path, &bytes)?;
                     json!({ "path": path.to_string_lossy(), "format": ext, "bytes": bytes.len() })
                 } else {
-                    use pdfcraft_engine::ImageEdit;
+                    use pdfcraft_engine::{ImageAdjustments, ImageEdit, RemoveBgOptions};
                     let change = match a.str("action")? {
                         "move" => {
                             let r: Vec<f64> =
@@ -506,6 +530,88 @@ impl Automation {
                                 name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                                 bytes: Arc::new(bytes),
                             }
+                        }
+                        "opacity" => {
+                            let op =
+                                a.opt_num("opacity")?.ok_or_else(|| ToolError::InvalidArgs("opacity action needs opacity (0.0..=1.0)".into()))?;
+                            if !op.is_finite() || !(0.0..=1.0).contains(&op) {
+                                return Err(ToolError::InvalidArgs("opacity must be between 0.0 and 1.0".into()));
+                            }
+                            ImageEdit::SetOpacity(op)
+                        }
+                        "duplicate" => {
+                            let dx = a.opt_num("dx")?.unwrap_or(18.0);
+                            let dy = a.opt_num("dy")?.unwrap_or(18.0);
+                            if !dx.is_finite() || !dy.is_finite() {
+                                return Err(ToolError::InvalidArgs("dx and dy must be finite numbers".into()));
+                            }
+                            let offset = self.doc(&a)?.object_move_offset(page, [dx, dy]).map_err(failed)?;
+                            ImageEdit::Duplicate { offset }
+                        }
+                        "border" => {
+                            let width =
+                                a.opt_num("width")?.ok_or_else(|| ToolError::InvalidArgs("border action needs width (0 removes border)".into()))?;
+                            if !width.is_finite() || !(0.0..=200.0).contains(&width) {
+                                return Err(ToolError::InvalidArgs("border width must be between 0 and 200 pt".into()));
+                            }
+                            let color = match a.get("color") {
+                                None | Some(Value::Null) => [0.0, 0.0, 0.0],
+                                Some(Value::String(s)) => comments::parse_color(s)?,
+                                Some(Value::Array(arr)) if arr.len() == 3 => {
+                                    let vals: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
+                                    let [r, g, b] = <[f64; 3]>::try_from(vals)
+                                        .map_err(|_| ToolError::InvalidArgs("color array must have 3 finite numbers".into()))?;
+                                    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                                        return Err(ToolError::InvalidArgs("color components must be finite".into()));
+                                    }
+                                    if r > 1.0 || g > 1.0 || b > 1.0 {
+                                        [(r / 255.0).clamp(0.0, 1.0), (g / 255.0).clamp(0.0, 1.0), (b / 255.0).clamp(0.0, 1.0)]
+                                    } else {
+                                        [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
+                                    }
+                                }
+                                Some(_) => return Err(ToolError::InvalidArgs("color must be a hex/named colour string or [r, g, b] array".into())),
+                            };
+                            ImageEdit::SetBorder { width, color }
+                        }
+                        "adjust" => {
+                            let norm_unit = |v: f64| if v > 1.0 && v <= 100.0 { (v / 100.0) as f32 } else { v as f32 };
+                            let remove_white_bg = a.opt_bool("remove_white_bg")?.unwrap_or(false);
+                            let bg_tolerance = a.opt_num("bg_tolerance")?;
+                            let bg_feather = a.opt_num("bg_feather")?;
+                            let bg_border_flood = a.opt_bool("bg_border_flood")?;
+                            let remove_bg = remove_white_bg.then(|| {
+                                let d = RemoveBgOptions::default();
+                                RemoveBgOptions {
+                                    target_rgb: d.target_rgb,
+                                    tolerance: bg_tolerance.map(norm_unit).unwrap_or(d.tolerance).clamp(0.0, 1.0),
+                                    feather: bg_feather.map(norm_unit).unwrap_or(d.feather).clamp(0.0, 1.0),
+                                    border_flood: bg_border_flood.unwrap_or(d.border_flood),
+                                }
+                            });
+                            let target_max_dpi = match a.opt_int("target_max_dpi")? {
+                                Some(d) if (1..=2400).contains(&d) => Some(d as u32),
+                                Some(_) => return Err(ToolError::InvalidArgs("target_max_dpi must be between 1 and 2400".into())),
+                                None => None,
+                            };
+                            let adj = ImageAdjustments {
+                                brightness: a.opt_num("brightness")?.unwrap_or(0.0).clamp(-1.0, 1.0) as f32,
+                                contrast: a.opt_num("contrast")?.unwrap_or(0.0).clamp(-1.0, 1.0) as f32,
+                                saturation: a.opt_num("saturation")?.unwrap_or(0.0).clamp(-1.0, 1.0) as f32,
+                                exposure: a.opt_num("exposure")?.unwrap_or(0.0).clamp(-1.0, 1.0) as f32,
+                                sharpen: a.opt_num("sharpen")?.unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                                auto_enhance: a.opt_bool("auto_enhance")?.unwrap_or(false),
+                                greyscale: a.opt_bool("greyscale")?.unwrap_or(false),
+                                bw_sauvola: a.opt_bool("bw_sauvola")?.unwrap_or(false),
+                                invert: a.opt_bool("invert")?.unwrap_or(false),
+                                remove_bg,
+                                corner_radius_pct: a.opt_num("corner_radius_pct")?.unwrap_or(0.0).clamp(0.0, 50.0) as f32,
+                                target_max_dpi,
+                            };
+                            if adj.is_identity() {
+                                return Err(ToolError::InvalidArgs("adjust requires at least one non-neutral adjustment".into()));
+                            }
+                            ImageEdit::Adjust(adj)
                         }
                         other => return Err(ToolError::InvalidArgs(format!("unknown action {other:?}"))),
                     };
@@ -2754,6 +2860,162 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(&target, perms).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_images_reports_dpi_and_inner_raster_and_image_edit_supports_studio_actions() {
+        use pdfcraft_cos::{Dict, Document, Object, SaveOptions, Stream, write_incremental};
+
+        // Build a PDF containing:
+        // 1. A 300×300 direct raster image placed at 1×1 inch (72×72 pt -> 300 DPI -> "sharp").
+        // 2. A single-image Form XObject wrapping a 16×16 white-bordered blue raster placed at 72×72 pt (16 DPI -> "low_res").
+        // 3. A pure vector Form XObject (effective_dpi = null, dpi_rating = null, has_inner_raster = false).
+        let mut cos = Document::open(Arc::new(numbered_pages(1))).unwrap();
+        let page = pdfcraft_model::pages(&cos)[0].obj;
+        let mut img1_dict = Dict::new();
+        img1_dict.set(b"Type".to_vec(), Object::name("XObject"));
+        img1_dict.set(b"Subtype".to_vec(), Object::name("Image"));
+        img1_dict.set(b"Width".to_vec(), Object::Int(300));
+        img1_dict.set(b"Height".to_vec(), Object::Int(300));
+        img1_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
+        img1_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+        let img1_pixels = vec![40u8, 120, 220].repeat(300 * 300);
+        let img1 = cos.add(Object::Stream(Stream::flate(img1_dict, &img1_pixels)));
+
+        let mut img2_dict = Dict::new();
+        img2_dict.set(b"Type".to_vec(), Object::name("XObject"));
+        img2_dict.set(b"Subtype".to_vec(), Object::name("Image"));
+        img2_dict.set(b"Width".to_vec(), Object::Int(16));
+        img2_dict.set(b"Height".to_vec(), Object::Int(16));
+        img2_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
+        img2_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+        let mut img2_pixels = vec![255u8; 16 * 16 * 3];
+        for y in 4..12 {
+            for x in 4..12 {
+                let i = (y * 16 + x) * 3;
+                img2_pixels[i] = 20;
+                img2_pixels[i + 1] = 80;
+                img2_pixels[i + 2] = 220;
+            }
+        }
+        let img2 = cos.add(Object::Stream(Stream::flate(img2_dict, &img2_pixels)));
+
+        let mut inner_xo = Dict::new();
+        inner_xo.set(b"Inner".to_vec(), Object::Ref(img2));
+        let mut form_res = Dict::new();
+        form_res.set(b"XObject".to_vec(), Object::Dict(inner_xo));
+        let mut form_dict = Dict::new();
+        form_dict.set(b"Type".to_vec(), Object::name("XObject"));
+        form_dict.set(b"Subtype".to_vec(), Object::name("Form"));
+        form_dict.set(b"BBox".to_vec(), Object::Array([0, 0, 72, 72].map(Object::Int).to_vec()));
+        form_dict.set(b"Resources".to_vec(), Object::Dict(form_res));
+        let form_raster = cos.add(Object::Stream(Stream::flate(form_dict, b"q 72 0 0 72 0 0 cm /Inner Do Q")));
+
+        let mut vec_dict = Dict::new();
+        vec_dict.set(b"Type".to_vec(), Object::name("XObject"));
+        vec_dict.set(b"Subtype".to_vec(), Object::name("Form"));
+        vec_dict.set(b"BBox".to_vec(), Object::Array([0, 0, 60, 40].map(Object::Int).to_vec()));
+        let form_vec = cos.add(Object::Stream(Stream::flate(vec_dict, b"0.2 0.4 0.8 rg 0 0 60 40 re f")));
+
+        let mut page_xo = Dict::new();
+        page_xo.set(b"Im1".to_vec(), Object::Ref(img1));
+        page_xo.set(b"FmImg".to_vec(), Object::Ref(form_raster));
+        page_xo.set(b"FmVec".to_vec(), Object::Ref(form_vec));
+        let mut res = Dict::new();
+        res.set(b"XObject".to_vec(), Object::Dict(page_xo));
+        let contents = cos.add(Object::Stream(Stream::flate(
+            Dict::new(),
+            b"q 72 0 0 72 20 200 cm /Im1 Do Q q 1 0 0 1 120 200 cm /FmImg Do Q q 1 0 0 1 20 80 cm /FmVec Do Q",
+        )));
+        cos.update_dict(page, |d| {
+            d.set(b"MediaBox".to_vec(), Object::Array([0, 0, 300, 300].map(Object::Int).to_vec()));
+            d.set(b"Resources".to_vec(), Object::Dict(res));
+            d.set(b"Contents".to_vec(), Object::Ref(contents));
+        })
+        .unwrap();
+        let pdf_bytes = write_incremental(&cos, &SaveOptions::default()).unwrap();
+
+        let dir = staging_dir("img-studio-auto");
+        let pdf_path = dir.join("studio.pdf");
+        std::fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+        let mut auto = Automation::new();
+        let call_json = |auto: &mut Automation, tool: &str, args: &Value| -> Value {
+            let out = auto.call(tool, args).unwrap();
+            let Content::Json(v) = &out[0] else { panic!("expected json from {tool}") };
+            v.clone()
+        };
+        let opened = call_json(&mut auto, "doc_open", &json!({ "path": pdf_path.to_string_lossy() }));
+        let doc_id = opened["doc"].as_u64().unwrap();
+
+        // 1. page_images reports effective_dpi, dpi_rating, and has_inner_raster accurately.
+        let list = call_json(&mut auto, "page_images", &json!({ "doc": doc_id, "page": 1 }));
+        assert_eq!(list["count"], 3);
+        let imgs = list["images"].as_array().unwrap();
+        assert_eq!(imgs[0]["kind"], "image");
+        assert_eq!(imgs[0]["has_inner_raster"], false);
+        assert_eq!(imgs[0]["effective_dpi"], 300.0);
+        assert_eq!(imgs[0]["dpi_rating"], "sharp");
+
+        assert_eq!(imgs[1]["kind"], "form");
+        assert_eq!(imgs[1]["has_inner_raster"], true);
+        assert_eq!(imgs[1]["pixels"], json!([16, 16]));
+        assert_eq!(imgs[1]["effective_dpi"], 16.0);
+        assert_eq!(imgs[1]["dpi_rating"], "low_res");
+
+        assert_eq!(imgs[2]["kind"], "form");
+        assert_eq!(imgs[2]["has_inner_raster"], false);
+        assert!(imgs[2]["effective_dpi"].is_null());
+        assert!(imgs[2]["dpi_rating"].is_null());
+
+        // 2. opacity, border, adjust (remove_white_bg + corner_radius + target_max_dpi), duplicate.
+        auto.call("image_edit", &json!({ "doc": doc_id, "page": 1, "image": 1, "action": "opacity", "opacity": 0.6 })).unwrap();
+        auto.call("image_edit", &json!({ "doc": doc_id, "page": 1, "image": 1, "action": "border", "width": 2.0, "color": "#1e293b" })).unwrap();
+        auto.call(
+            "image_edit",
+            &json!({
+                "doc": doc_id,
+                "page": 1,
+                "image": 1,
+                "action": "adjust",
+                "brightness": 0.1,
+                "contrast": 0.15,
+                "saturation": -0.2,
+                "auto_enhance": true,
+                "corner_radius_pct": 25.0,
+                "target_max_dpi": 150
+            }),
+        )
+        .unwrap();
+        // Verify DPI dropped to ~150 DPI after target_max_dpi: 150.
+        let after_adj = call_json(&mut auto, "page_images", &json!({ "doc": doc_id, "page": 1 }));
+        assert_eq!(after_adj["images"][0]["pixels"], json!([150, 150]));
+
+        // Single-image Form XObject supports remove_white_bg adjust too!
+        auto.call(
+            "image_edit",
+            &json!({
+                "doc": doc_id,
+                "page": 1,
+                "image": 2,
+                "action": "adjust",
+                "remove_white_bg": true,
+                "bg_tolerance": 0.15,
+                "bg_feather": 0.08,
+                "bg_border_flood": true
+            }),
+        )
+        .unwrap();
+
+        // Duplicate image 1 with dx=20, dy=15 -> count becomes 4.
+        auto.call("image_edit", &json!({ "doc": doc_id, "page": 1, "image": 1, "action": "duplicate", "dx": 20.0, "dy": 15.0 })).unwrap();
+        let after_dup = call_json(&mut auto, "page_images", &json!({ "doc": doc_id, "page": 1 }));
+        assert_eq!(after_dup["count"], 4);
+
+        // Neutral adjust is rejected cleanly.
+        assert!(auto.call("image_edit", &json!({ "doc": doc_id, "page": 1, "image": 1, "action": "adjust" })).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

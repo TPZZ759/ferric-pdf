@@ -1167,7 +1167,27 @@ impl PdfCraftApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn open_dropped(&mut self, f: egui::DroppedFileHandle, _ctx: &egui::Context) {
+    fn open_dropped(&mut self, f: egui::DroppedFileHandle, ctx: &egui::Context) {
+        let in_edit = self.active.is_some() && (self.mode == Mode::Edit || (self.left_open && self.left == LeftPanel::Tool("edit")));
+        if in_edit && image_clipboard::is_supported_image_path(f.path()) {
+            let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image.png".into());
+            let bytes = if f.path().is_absolute() && f.path().exists() {
+                std::fs::read(f.path()).map_err(|e| e.to_string())
+            } else {
+                f.bytes().map_err(|e| e.to_string())
+            };
+            match bytes {
+                Ok(bytes) => {
+                    let rect = self.fit_image_drop_rect(&bytes, ctx);
+                    let page_num = self.active.map_or(1, |i| self.views[i].current + 1);
+                    if self.add_image_at(name, bytes, rect) {
+                        self.notify(format!("Added image to page {page_num}"));
+                    }
+                }
+                Err(e) => self.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e)]),
+            }
+            return;
+        }
         let p = f.path().to_string_lossy().into_owned();
         if !p.is_empty() && f.path().is_absolute() {
             self.open_path(&p);
@@ -1182,6 +1202,27 @@ impl PdfCraftApp {
             }
             Err(e) => self.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
         }
+    }
+
+    /// Compute a clean display-space rectangle for a dropped or clipboard-pasted image centred at
+    /// the pointer (if over the current page) or the page centre.
+    fn fit_image_drop_rect(&self, bytes: &[u8], ctx: &egui::Context) -> Option<[f64; 4]> {
+        let (vi, id) = self.active_ids()?;
+        let page = self.views[vi].current;
+        let pg = self.session.get(id)?.info.pages.get(page)?;
+        let (pw, ph) = (f64::from(pg.width), f64::from(pg.height));
+        let (img_w, img_h) = image_clipboard::probe_image_dimensions(bytes)?;
+        let pointer_view = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos())).and_then(|p| {
+            let xf = self.views[vi].page_xform(page)?;
+            xf.rect.contains(p).then(|| {
+                let (vx, vy) = xf.screen_to_view(p);
+                [f64::from(vx), f64::from(vy)]
+            })
+        });
+        let center = pointer_view.unwrap_or([pw * 0.5, ph * 0.5]);
+        let view_r = image_clipboard::fit_dropped_image_rect(img_w, img_h, center, pw, ph);
+        // View space (top-down) -> display space (bottom-up).
+        Some([view_r[0], (ph - view_r[3]).max(0.0), view_r[2], (ph - view_r[1]).min(ph)])
     }
 
     /// The document whose page grid is showing and may take pages, if any.
@@ -2483,6 +2524,39 @@ impl PdfCraftApp {
                     }
                 }
             }
+            ("select-image", _) => {
+                let (vi, id) = self.active_ids().ok_or("`select-image` needs an open document")?;
+                let idx: usize = value.parse().map_err(|_| "select-image expects a 0-based image index")?;
+                let page = self.views[vi].current;
+                let (generation, imgs) =
+                    self.session.get(id).map(|d| (d.edit_generation(), d.page_images(page))).ok_or("active document unavailable")?;
+                if idx >= imgs.len() {
+                    return Err(format!("image {idx} is out of range: page {} has {} images", page + 1, imgs.len()));
+                }
+                self.views[vi].edit_images.insert(page, (generation, imgs));
+                self.views[vi].image_selection = Some(edit_text_ui::ImageSelection::new(page, idx));
+                self.views[vi].content.selected = None;
+                self.views[vi].image_crop = None;
+                self.select_tool("edit");
+                self.quick_tool = QuickTool::EditText;
+            }
+            ("image-crop", _) => {
+                let (vi, id) = self.active_ids().ok_or("`image-crop` needs an open document")?;
+                match value {
+                    "on" => {
+                        let res = self
+                            .session
+                            .get(id)
+                            .ok_or_else(|| "active document unavailable".to_string())
+                            .and_then(|d| self.views[vi].start_image_crop(d));
+                        res?;
+                    }
+                    "off" => {
+                        self.views[vi].image_crop = None;
+                    }
+                    _ => return Err("image-crop must be on or off".into()),
+                }
+            }
             (k, None)
                 if [
                     "page",
@@ -2536,12 +2610,61 @@ impl PdfCraftApp {
         {
             return;
         }
+        // Duplicate selected image (Ctrl+D) takes priority over Document Properties while an image
+        // is selected and no text editor owns the keyboard.
+        if let Some(i) = self.active
+            && self.dialog.is_none()
+            && !self.palette_open
+            && !ctx.egui_wants_keyboard_input()
+            && self.views[i].forms.focus.is_none()
+            && self.has_selected_image(i)
+            && ctx.input_mut(|input| input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::D)))
+        {
+            self.duplicate_selected_image();
+        }
         self.registry_shortcuts(ctx);
         // (Esc closes a Combine file shown large first.)
         if self.full_screen && self.combine_tab.preview.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.set_full_screen(ctx, false);
         }
         if let Some(i) = self.active {
+            // Ctrl+V pastes an image from the system clipboard onto the active page when no text
+            // field owns keyboard input (outside Organize grid where Ctrl+V pastes pages).
+            if self.dialog.is_none()
+                && !self.palette_open
+                && !self.views[i].organize
+                && !ctx.egui_wants_keyboard_input()
+                && self.views[i].forms.focus.is_none()
+                && ctx.input_mut(|input| input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::V)))
+            {
+                self.paste_clipboard_image(ctx);
+            }
+            // Arrow keys nudge a selected image by 1 pt (or 10 pt with Shift) before canvas paging.
+            if self.dialog.is_none()
+                && !self.palette_open
+                && !self.views[i].organize
+                && self.views[i].image_crop.is_none()
+                && !ctx.egui_wants_keyboard_input()
+                && self.views[i].forms.focus.is_none()
+                && self.has_selected_image(i)
+                && !ctx.input(|input| input.modifiers.command || input.modifiers.ctrl || input.modifiers.alt)
+            {
+                let shift = ctx.input(|input| input.modifiers.shift);
+                let step = if shift { 10.0 } else { 1.0 };
+                let mods = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+                let mut delta = None;
+                for (key, dx, dy) in
+                    [(Key::ArrowLeft, -step, 0.0), (Key::ArrowRight, step, 0.0), (Key::ArrowUp, 0.0, -step), (Key::ArrowDown, 0.0, step)]
+                {
+                    if ctx.input_mut(|input| input.consume_key(mods, key)) {
+                        delta = Some((dx, dy));
+                        break;
+                    }
+                }
+                if let Some((dx, dy)) = delta {
+                    self.nudge_selected_image(dx, dy);
+                }
+            }
             // Ctrl+\ toggles Split View on the active document.
             if self.dialog.is_none()
                 && !self.palette_open
@@ -2590,17 +2713,62 @@ impl PdfCraftApp {
         false
     }
 
-    /// ⌘C copies the selected text, unless a text field has the keyboard (it copies its own).
+    /// Whether tab `i` currently has a single selected page image or newly added image.
+    fn has_selected_image(&self, i: usize) -> bool {
+        let Some(v) = self.views.get(i) else { return false };
+        if v.image_selection.is_some() {
+            return true;
+        }
+        if let Some((page, index)) = v.content.selected
+            && let Some(doc) = self.session.get(v.id)
+        {
+            return doc
+                .added
+                .iter()
+                .filter(|a| a.page == page)
+                .nth(index)
+                .is_some_and(|a| matches!(a.content, pdfcraft_engine::AddedContent::Image(_)));
+        }
+        false
+    }
+
+    /// Read an image from the OS clipboard (`Ctrl+V`) and place it cleanly on the current page.
+    fn paste_clipboard_image(&mut self, ctx: &egui::Context) {
+        let Some((vi, id)) = self.active_ids() else { return };
+        if !self.session.get(id).is_some_and(pdfcraft_engine::Document::allows_modification) {
+            return;
+        }
+        match image_clipboard::read_clipboard_image_png() {
+            Ok(Some((name, png))) => {
+                let rect = self.fit_image_drop_rect(&png, ctx);
+                let page_num = self.views[vi].current + 1;
+                if self.add_image_at(name, png, rect) {
+                    self.notify(format!("Pasted image onto page {page_num}"));
+                }
+            }
+            Ok(None) => {}
+            Err(e) if e.contains("unavailable") => {}
+            Err(e) => self.notify(e),
+        }
+    }
+
+    /// ⌘C copies the selected text (or selected image's real RGBA bitmap when no text is selected),
+    /// unless a text field has the keyboard.
     fn copy_key(&mut self, i: usize, ctx: &egui::Context) {
         // ⌘C arrives as a Copy event on most platforms.
-        let copy = ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+        let copy = ctx.input(|input| {
+            input.events.iter().any(|e| matches!(e, egui::Event::Copy)) || (input.modifiers.command && input.key_pressed(egui::Key::C))
+        });
         if !copy || ctx.egui_wants_keyboard_input() {
             return;
         }
-        let Some((id, text)) = self.views.get(i).and_then(|v| Some((v.id, v.selected_text()?))) else { return };
-        if self.may_copy(id) {
-            ctx.copy_text(text);
+        if let Some((id, text)) = self.views.get(i).and_then(|v| Some((v.id, v.selected_text()?))) {
+            if self.may_copy(id) {
+                ctx.copy_text(text);
+            }
+            return;
         }
+        self.copy_selected_image_to_clipboard();
     }
 
     /// The quick tools' keys, as in Acrobat: V selects, H pans, and holding Space pans until it

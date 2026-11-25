@@ -3,10 +3,12 @@
 //! so it is one undo step and available to automation as a tool.
 
 use egui::Ui;
-use pdfcraft_engine::{Arrange, Edit, EditableObject, ImageEdit, ObjectAlign, ObjectKind, ObjectTarget, PathChange, PathStyle};
+use pdfcraft_engine::{
+    AddedContent, AddedImage, Arrange, Edit, EditableObject, ImageAdjustments, ImageEdit, ObjectAlign, ObjectKind, ObjectTarget, PathChange,
+    PathStyle,
+};
 
 use crate::PdfCraftApp;
-use crate::object_ui::CropDraft;
 use crate::theme::Tokens;
 use crate::widgets;
 
@@ -35,7 +37,7 @@ fn from_u8(c: [u8; 3]) -> [f64; 3] {
 }
 
 /// The panel. Shown while an object, or several, are selected with the Edit tool.
-pub(crate) fn section(app: &mut PdfCraftApp, ui: &mut Ui, _t: &Tokens) {
+pub(crate) fn section(app: &mut PdfCraftApp, ui: &mut Ui, t: &Tokens) {
     let Some((vi, id)) = app.active_ids() else { return };
     let (page, selected, image_mode): (usize, Vec<EditableObject>, bool) = {
         let view = &app.views[vi];
@@ -53,30 +55,30 @@ pub(crate) fn section(app: &mut PdfCraftApp, ui: &mut Ui, _t: &Tokens) {
             };
             (sel.page, vec![object], true)
         } else {
-            app.views[vi].objects.crop_preview = None;
             return;
         }
     };
     let Some(first) = selected.first().cloned() else { return };
     let targets: Vec<ObjectTarget> = selected.iter().map(|o| o.target).collect();
     let single = selected.len() == 1;
+
+    // Single selected existing page image (direct raster, single-image Form, or vector Form):
+    // render the Executive Image Studio panel.
+    if single && first.target.kind == ObjectKind::Image {
+        page_image_studio_section(app, ui, t, vi, id, page, &first, image_mode);
+        return;
+    }
+
     let arrangeable = selected.iter().all(|o| matches!(o.target.kind, ObjectKind::Path | ObjectKind::Image));
     let mut action: Option<(Edit, Keep)> = None;
     let mut notice: Option<String> = None;
     let keep_loose = if image_mode { Keep::Image } else { Keep::Loose };
 
     widgets::section_title(ui, tl!("Object"));
-    // Turn and flip one shape or picture.
-    if single && matches!(first.target.kind, ObjectKind::Path | ObjectKind::Image) {
+    // Turn and flip one shape.
+    if single && first.target.kind == ObjectKind::Path {
         let turn = |q: i32, h: bool, v: bool| -> Edit {
-            match first.target.kind {
-                ObjectKind::Image => Edit::EditPageImage {
-                    page,
-                    index: first.target.index,
-                    change: if h || v { ImageEdit::Flip { horizontal: h } } else { ImageEdit::Rotate(q) },
-                },
-                _ => Edit::EditPageShape { page, index: first.target.index, change: PathChange::Transform(quarter(first.rect, q, h, v)) },
-            }
+            Edit::EditPageShape { page, index: first.target.index, change: PathChange::Transform(quarter(first.rect, q, h, v)) }
         };
         ui.horizontal_wrapped(|ui| {
             for (label, q, h, v) in [
@@ -96,13 +98,10 @@ pub(crate) fn section(app: &mut PdfCraftApp, ui: &mut Ui, _t: &Tokens) {
             ui.add(egui::DragValue::new(degrees).range(-360.0..=360.0).speed(1.0));
             if ui.button(tl!("Rotate")).clicked() {
                 let d = f64::from(*degrees);
-                let change = match first.target.kind {
-                    ObjectKind::Image => Edit::EditPageImage { page, index: first.target.index, change: ImageEdit::RotateBy(d) },
-                    _ => Edit::EditPageShape {
-                        page,
-                        index: first.target.index,
-                        change: PathChange::Transform(pdfcraft_engine::rotate_about_centre(first.rect, d)),
-                    },
+                let change = Edit::EditPageShape {
+                    page,
+                    index: first.target.index,
+                    change: PathChange::Transform(pdfcraft_engine::rotate_about_centre(first.rect, d)),
                 };
                 action = Some((change, keep_loose_clone(&keep_loose)));
             }
@@ -167,52 +166,6 @@ pub(crate) fn section(app: &mut PdfCraftApp, ui: &mut Ui, _t: &Tokens) {
                 };
                 action = Some((style(new), Keep::Loose));
             }
-        }
-    }
-
-    // Crop one picture: typed margins, shown on the page as they are typed.
-    app.views[vi].objects.crop_preview = None;
-    if single && first.target.kind == ObjectKind::Image && first.content_type == "image" {
-        let info_page = app.session.get(id).and_then(|d| d.info.pages.get(page).cloned());
-        if let Some(pg) = info_page {
-            let (a, b) = (pg.user_to_view(first.rect[0] as f32, first.rect[1] as f32), pg.user_to_view(first.rect[2] as f32, first.rect[3] as f32));
-            let view_box = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
-            let mut draft = app.views[vi].objects.crop.filter(|c| c.page == page && c.index == first.target.index).unwrap_or(CropDraft {
-                page,
-                index: first.target.index,
-                margins: [0.0; 4],
-            });
-            egui::CollapsingHeader::new(tl!("Crop image")).default_open(false).show(ui, |ui| {
-                ui.label(egui::RichText::new(tl!("Hides the rest. The pixels stay in the file.")).small());
-                let (w, h) = (view_box[2] - view_box[0], view_box[3] - view_box[1]);
-                ui.horizontal(|ui| {
-                    for (k, label) in [tl!("Left"), tl!("Top"), tl!("Right"), tl!("Bottom")].into_iter().enumerate() {
-                        ui.label(label);
-                        let limit = if k % 2 == 0 { w } else { h };
-                        ui.add(egui::DragValue::new(&mut draft.margins[k]).range(0.0..=limit * 0.95).speed(0.5));
-                    }
-                });
-                let m = draft.margins;
-                let keep = [view_box[0] + m[0], view_box[1] + m[1], view_box[2] - m[2], view_box[3] - m[3]];
-                let active = m.iter().any(|v| *v > 0.0) && keep[2] - keep[0] > 1.0 && keep[3] - keep[1] > 1.0;
-                if active {
-                    let (u, v) = (pg.view_to_user(keep[0], keep[1]), pg.view_to_user(keep[2], keep[3]));
-                    let user = [u[0].min(v[0]), u[1].min(v[1]), u[0].max(v[0]), u[1].max(v[1])].map(f64::from);
-                    app.views[vi].objects.crop_preview = Some(user);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(tl!("Crop")).clicked() {
-                            action = Some((Edit::EditPageImage { page, index: first.target.index, change: ImageEdit::Crop(user) }, Keep::Image));
-                            draft.margins = [0.0; 4];
-                        }
-                        if ui.button(tl!("Crop and discard hidden pixels")).clicked() {
-                            action =
-                                Some((Edit::EditPageImage { page, index: first.target.index, change: ImageEdit::CropPixels(user) }, Keep::Image));
-                            draft.margins = [0.0; 4];
-                        }
-                    });
-                }
-            });
-            app.views[vi].objects.crop = Some(draft);
         }
     }
 
@@ -307,5 +260,242 @@ fn keep_loose_clone(keep: &Keep) -> Keep {
         Keep::Image => Keep::Image,
         Keep::Exact => Keep::Exact,
         Keep::Nothing => Keep::Nothing,
+    }
+}
+
+/// Executive Image Studio side panel for a single selected existing page image (direct raster,
+/// single-image Form XObject, or pure vector Form).
+#[allow(clippy::too_many_arguments)]
+fn page_image_studio_section(
+    app: &mut PdfCraftApp,
+    ui: &mut Ui,
+    t: &Tokens,
+    vi: usize,
+    id: pdfcraft_engine::DocId,
+    page: usize,
+    first: &EditableObject,
+    image_mode: bool,
+) {
+    use crate::image_studio_ui::{ImageMeta, StudioPanelAction as A};
+
+    let index = first.target.index;
+    let page_img = app.views[vi]
+        .edit_images
+        .get(&page)
+        .and_then(|(_, imgs)| imgs.get(index))
+        .cloned()
+        .or_else(|| app.session.get(id).and_then(|d| d.page_images(page).into_iter().nth(index)));
+    let (pixel_w, pixel_h) = page_img.as_ref().map_or((0, 0), pdfcraft_engine::PageImage::pixel_dimensions);
+    let is_raster = page_img.as_ref().is_some_and(|im| im.raster_object().is_some());
+    let meta = ImageMeta {
+        pixel_w,
+        pixel_h,
+        width_pt: (first.rect[2] - first.rect[0]).abs(),
+        height_pt: (first.rect[3] - first.rect[1]).abs(),
+        is_raster,
+        is_added: false,
+        ..Default::default()
+    };
+    let key = crate::canvas::image_target_key(false, page, index);
+    app.views[vi].image_studio.ensure_synced(key, &meta);
+    let studio_action = crate::image_studio_ui::show_studio_panel(ui, t, app.units, &meta, &mut app.views[vi].image_studio);
+    ui.add_space(6.0);
+    ui.separator();
+
+    let Some(act) = studio_action else { return };
+    let keep_loose = if image_mode { Keep::Image } else { Keep::Loose };
+    let mut edit_action: Option<(Edit, Keep)> = None;
+    let mut reset_pixel_edits = false;
+    let mut success_toast: Option<String> = None;
+
+    match act {
+        A::ApplyAdjustments(draft) => {
+            let adj = draft.to_engine_adjustments();
+            if !adj.is_identity() {
+                edit_action = Some((Edit::EditPageImage { page, index, change: ImageEdit::Adjust(adj) }, keep_loose));
+                reset_pixel_edits = true;
+            }
+        }
+        A::SetOpacity(op) => {
+            edit_action = Some((Edit::EditPageImage { page, index, change: ImageEdit::SetOpacity(f64::from(op)) }, keep_loose));
+        }
+        A::SetBorder { width, color } => {
+            edit_action = Some((
+                Edit::EditPageImage { page, index, change: ImageEdit::SetBorder { width: f64::from(width), color: from_u8(color) } },
+                keep_loose,
+            ));
+        }
+        A::OptimizeDpi(dpi) => {
+            let adj = ImageAdjustments { target_max_dpi: Some(dpi), ..Default::default() };
+            edit_action = Some((Edit::EditPageImage { page, index, change: ImageEdit::Adjust(adj) }, keep_loose));
+            reset_pixel_edits = true;
+            success_toast = Some(format!("Optimized image to {dpi} DPI"));
+        }
+        A::EnterCrop => {
+            app.views[vi].image_selection = Some(crate::edit_text_ui::ImageSelection::new(page, index));
+            let res = app.session.get(id).map(|doc| app.views[vi].start_image_crop(doc));
+            if let Some(Err(e)) = res {
+                app.notify(e);
+            }
+        }
+        A::RotateCw => {
+            edit_action = Some((Edit::EditPageImage { page, index, change: ImageEdit::Rotate(1) }, keep_loose));
+        }
+        A::RotateCcw => {
+            edit_action = Some((Edit::EditPageImage { page, index, change: ImageEdit::Rotate(3) }, keep_loose));
+        }
+        A::RotateBy(deg) => {
+            edit_action = Some((Edit::EditPageImage { page, index, change: ImageEdit::RotateBy(f64::from(deg)) }, keep_loose));
+        }
+        A::FlipH => {
+            edit_action = Some((Edit::EditPageImage { page, index, change: ImageEdit::Flip { horizontal: true } }, keep_loose));
+        }
+        A::FlipV => {
+            edit_action = Some((Edit::EditPageImage { page, index, change: ImageEdit::Flip { horizontal: false } }, keep_loose));
+        }
+        A::Replace => app.replace_page_image_dialog(page, index),
+        A::Duplicate => {
+            app.views[vi].image_selection = Some(crate::edit_text_ui::ImageSelection::new(page, index));
+            app.duplicate_selected_image();
+        }
+        A::CopyToClipboard => {
+            if app.may_copy(id) {
+                let decoded = app.session.get(id).map(|d| d.page_image_rgba(page, index));
+                match decoded {
+                    Some(Ok((w, h, rgba))) => match crate::image_clipboard::write_clipboard_image_rgba(w, h, &rgba) {
+                        Ok(()) => app.notify("Copied image to clipboard"),
+                        Err(e) => app.notify(format!("Couldn't copy image: {e}")),
+                    },
+                    Some(Err(e)) => app.notify(format!("Couldn't copy image: {e}")),
+                    None => {}
+                }
+            }
+        }
+        A::SaveAs => app.save_page_image(page, index),
+        A::Arrange(how) => {
+            edit_action =
+                Some((Edit::ArrangeObjects { page, objects: vec![first.target], how }, if image_mode { Keep::Nothing } else { Keep::Exact }));
+        }
+        A::Delete => {
+            app.views[vi].image_crop = None;
+            edit_action = Some((Edit::EditPageImage { page, index, change: ImageEdit::Delete }, Keep::Nothing));
+        }
+    }
+
+    if let Some((edit, keep)) = edit_action {
+        match keep {
+            Keep::Loose => app.views[vi].objects.keep_through_edit(true),
+            Keep::Exact => app.views[vi].objects.keep_through_edit(false),
+            Keep::Image | Keep::Nothing => {}
+        }
+        if matches!(keep, Keep::Nothing) {
+            app.views[vi].image_selection = None;
+            app.views[vi].image_crop = None;
+        }
+        if app.apply_edit(edit) {
+            if reset_pixel_edits {
+                app.views[vi].image_studio.draft.reset_pixel_edits();
+            }
+            if let Some(msg) = success_toast {
+                app.notify(msg);
+            }
+        }
+    }
+}
+
+/// Executive Image Studio side panel for a single selected newly added [`AddedImage`].
+pub(crate) fn added_image_studio_section(app: &mut PdfCraftApp, ui: &mut Ui, t: &Tokens, page: usize, index: usize, img: &AddedImage) {
+    use crate::image_studio_ui::{ImageMeta, StudioPanelAction as A};
+
+    let Some((vi, id)) = app.active_ids() else { return };
+    let (pixel_w, pixel_h) =
+        app.session.get(id).and_then(|doc| app.views[vi].ensure_image_preview(ui.ctx(), doc, true, page, index)).map_or((0, 0), |(w, h, _)| (w, h));
+    let meta = ImageMeta {
+        pixel_w,
+        pixel_h,
+        width_pt: (img.rect[2] - img.rect[0]).abs(),
+        height_pt: (img.rect[3] - img.rect[1]).abs(),
+        is_raster: true,
+        is_added: true,
+        current_opacity: img.opacity as f32,
+        current_angle_deg: img.angle_deg as f32,
+        current_border_width: img.border_width as f32,
+        current_border_color: to_u8(img.border_color),
+    };
+    let key = crate::canvas::image_target_key(true, page, index);
+    app.views[vi].image_studio.ensure_synced(key, &meta);
+    let studio_action = crate::image_studio_ui::show_studio_panel(ui, t, app.units, &meta, &mut app.views[vi].image_studio);
+    ui.add_space(6.0);
+    ui.separator();
+
+    let Some(act) = studio_action else { return };
+    match act {
+        A::ApplyAdjustments(draft) => {
+            let adj = draft.to_engine_adjustments();
+            if !adj.is_identity() && app.apply_edit(Edit::AdjustAddedImage { page, index, adjustments: adj }) {
+                app.views[vi].image_studio.draft.reset_pixel_edits();
+            }
+        }
+        A::SetOpacity(op) => {
+            let mut next = img.clone();
+            next.opacity = f64::from(op).clamp(0.05, 1.0);
+            app.apply_edit(Edit::UpdateContent { page, index, content: AddedContent::Image(next) });
+        }
+        A::SetBorder { width, color } => {
+            let mut next = img.clone();
+            next.border_width = f64::from(width).max(0.0);
+            next.border_color = from_u8(color);
+            app.apply_edit(Edit::UpdateContent { page, index, content: AddedContent::Image(next) });
+        }
+        A::OptimizeDpi(dpi) => {
+            let adj = ImageAdjustments { target_max_dpi: Some(dpi), ..Default::default() };
+            if app.apply_edit(Edit::AdjustAddedImage { page, index, adjustments: adj }) {
+                app.views[vi].image_studio.draft.reset_pixel_edits();
+                app.notify(format!("Optimized image to {dpi} DPI"));
+            }
+        }
+        A::EnterCrop => {
+            let res = app.session.get(id).map(|doc| app.views[vi].start_image_crop(doc));
+            if let Some(Err(e)) = res {
+                app.notify(e);
+            }
+        }
+        A::RotateCw => {
+            let next = crate::content_ui::turn_added_image(img, 3);
+            app.apply_edit(Edit::UpdateContent { page, index, content: AddedContent::Image(next) });
+        }
+        A::RotateCcw => {
+            let next = crate::content_ui::turn_added_image(img, 1);
+            app.apply_edit(Edit::UpdateContent { page, index, content: AddedContent::Image(next) });
+        }
+        A::RotateBy(deg) => {
+            let mut next = img.clone();
+            next.angle_deg = crate::content_ui::normalize_angle_deg(next.angle_deg + f64::from(deg));
+            app.apply_edit(Edit::UpdateContent { page, index, content: AddedContent::Image(next) });
+        }
+        A::FlipH => {
+            let mut next = img.clone();
+            next.flip_h = !next.flip_h;
+            app.apply_edit(Edit::UpdateContent { page, index, content: AddedContent::Image(next) });
+        }
+        A::FlipV => {
+            let mut next = img.clone();
+            next.flip_v = !next.flip_v;
+            app.apply_edit(Edit::UpdateContent { page, index, content: AddedContent::Image(next) });
+        }
+        A::Replace => app.replace_image_dialog(page, index),
+        A::Duplicate => {
+            app.duplicate_selected_image();
+        }
+        A::CopyToClipboard => {
+            app.copy_selected_image_to_clipboard();
+        }
+        A::SaveAs => app.save_added_image(page, index),
+        A::Arrange(_) => app.notify("Added images always appear above page content"),
+        A::Delete => {
+            app.views[vi].content.selected = None;
+            app.views[vi].image_crop = None;
+            app.apply_edit(Edit::DeleteContent { page, index });
+        }
     }
 }

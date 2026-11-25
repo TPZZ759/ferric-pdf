@@ -391,18 +391,46 @@ pub(crate) fn editor_fill(text: Color32) -> Color32 {
     if contrast(text, Color32::WHITE) >= contrast(text, DARK_EDITOR_FILL) { Color32::WHITE } else { DARK_EDITOR_FILL }
 }
 
+/// Active pointer gesture on a selected page image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ImageDrag {
+    Move { start: Pos2 },
+    Resize { handle: crate::image_toolbar::ImageHandle, start: Pos2 },
+    Rotate { start: Pos2 },
+}
+
+impl ImageDrag {
+    fn start(self) -> Pos2 {
+        match self {
+            Self::Move { start } | Self::Resize { start, .. } | Self::Rotate { start } => start,
+        }
+    }
+}
+
 /// A selected page image, and what the pointer is doing to it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageSelection {
     pub page: usize,
     pub index: usize,
-    /// Dragging: the start point and, for a corner, the opposite corner (screen).
-    drag: Option<(Pos2, Option<Pos2>)>,
+    drag: Option<ImageDrag>,
 }
 
-/// Once a selected corner is grabbed, text under it cannot take over the gesture. The same
-/// applies after the pointer leaves the image/page while dragging.
+impl ImageSelection {
+    pub fn new(page: usize, index: usize) -> Self {
+        Self { page, index, drag: None }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+}
+
+/// Once a selected handle or rotation knob is grabbed, text under it cannot take over the gesture.
+/// The same applies during interactive crop mode or after the pointer leaves the image/page while dragging.
 pub(crate) fn image_owns_pointer(ui: &egui::Ui, xf: &PageXform, page: usize, info: &DocInfo, view: &DocView) -> bool {
+    if view.image_crop.as_ref().is_some_and(|c| c.page == page) {
+        return true;
+    }
     let Some(selection) = view.image_selection.as_ref().filter(|s| s.page == page) else { return false };
     if selection.drag.is_some() {
         return true;
@@ -411,7 +439,7 @@ pub(crate) fn image_owns_pointer(ui: &egui::Ui, xf: &PageXform, page: usize, inf
     let Some(rect) = image.visible_rect else { return false };
     let b = xf.user_rect(info, page, rect.map(|v| v as f32));
     let p = ui.input(|i| if i.pointer.primary_down() { i.pointer.press_origin() } else { i.pointer.hover_pos() });
-    p.is_some_and(|p| [b.left_top(), b.right_top(), b.left_bottom(), b.right_bottom()].iter().any(|c| c.distance(p) < 8.0))
+    p.is_some_and(|p| crate::image_toolbar::hit_test_handle(b, p).is_some())
 }
 
 /// What a drag on a paragraph box takes hold of.
@@ -526,13 +554,27 @@ pub(crate) enum ImageAction {
 }
 
 /// Whether a picture or grouped artwork on screen at `b` is the page's background: it covers
-/// nearly the whole page (a scanned form, a letterhead drawn as one Form XObject). On a page
-/// with editable text a plain click or drag never takes it — the text and smaller objects on it
-/// do — so a click between two words can't pick up and move the whole page's artwork; Alt-click
-/// selects it on purpose. (On a page that is only a picture, a click still selects it.)
+/// nearly the whole page (a scanned form, a letterhead drawn as one Form XObject).
 pub(crate) fn is_background(xf: &PageXform, b: Rect) -> bool {
     let page = xf.rect.area();
     page > 0.0 && b.intersect(xf.rect).area() >= 0.85 * page
+}
+
+/// Whether `image` at screen rect `b` should stay protected behind `Alt`-click so clicking gaps
+/// between text never picks up full-page background artwork or a full-page OCR scan.
+///
+/// Embedded raster photos, logos, figures, and non-scan hero images (including Word/Canva/Figma/Chrome
+/// single-image Form XObjects where `raster_object().is_some()`) select on the first click whenever
+/// the click does not land directly on an editable text block.
+pub(crate) fn is_protected_background(xf: &PageXform, b: Rect, image: &pdfcraft_engine::PageImage, has_text: bool, has_scanned_text: bool) -> bool {
+    if !has_text || !is_background(xf, b) {
+        return false;
+    }
+    if image.raster_object().is_none() {
+        return true;
+    }
+    let page = xf.rect.area();
+    has_scanned_text && page > 0.0 && b.intersect(xf.rect).area() >= 0.95 * page
 }
 
 /// Alt (Option) is held with the primary button's press or release this frame, or held now.
@@ -555,20 +597,24 @@ fn user_box(xf: &PageXform, info: &DocInfo, page: usize, r: Rect) -> [f64; 4] {
     [u[0].min(v[0]) as f64, u[1].min(v[1]) as f64, u[0].max(v[0]) as f64, u[1].max(v[1]) as f64]
 }
 
-/// Images on a page: select, move, resize, right-click. Returns `true` when the pointer was used.
+/// Images on a page: select, 8-handle resize, rotation knob, live pixel texture preview, magnetic
+/// snap guides, and right-click context menu. Returns `true` when the pointer was used.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn image_input(
     ui: &egui::Ui,
     resp: &egui::Response,
     xf: &PageXform,
     page: usize,
-    info: &DocInfo,
+    doc: &pdfcraft_engine::Document,
     images: &[pdfcraft_engine::PageImage],
     view: &mut DocView,
     action: &mut Option<ImageAction>,
     allow_interaction: bool,
     has_text: bool,
+    has_scanned_text: bool,
+    units: crate::units::Unit,
 ) -> bool {
+    let info = &doc.info;
     let boxes: Vec<Rect> = images.iter().map(|im| im.visible_rect.map_or(Rect::NOTHING, |r| xf.user_rect(info, page, r.map(|v| v as f32)))).collect();
     let painter = ui.painter();
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
@@ -579,10 +625,13 @@ pub(crate) fn image_input(
         images.get(index).is_some_and(|im| im.contains(user.map(f64::from)))
     };
     let selected = view.image_selection.as_ref().filter(|s| s.page == page).map(|s| s.index).filter(|i| *i < boxes.len());
-    let dragging = view.image_selection.as_ref().is_some_and(|s| s.drag.is_some());
-    // The page's background artwork is only outlined and picked with Alt (or once selected).
+    let dragging = view.image_selection.as_ref().is_some_and(ImageSelection::is_dragging);
     let alt = alt_press(ui);
-    let pickable = |i: usize| Some(i) == selected || alt || !has_text || boxes.get(i).is_some_and(|b| !is_background(xf, *b));
+    let pickable = |i: usize| {
+        Some(i) == selected
+            || alt
+            || boxes.get(i).zip(images.get(i)).is_some_and(|(b, im)| !is_protected_background(xf, *b, im, has_text, has_scanned_text))
+    };
     // Few images: faint outlines for all of them, as before. Many: only the selected and
     // hovered boxes, so a ~1000-image CAD page stays interactive in Edit text & images.
     // Fully clipped placements (empty visible frames) get no outline.
@@ -604,7 +653,6 @@ pub(crate) fn image_input(
     for i in selected.into_iter().chain(hovered_box).collect::<Vec<_>>() {
         let Some(b) = boxes.get(i).copied().filter(|b| b.is_positive()) else { continue };
         if selected == Some(i) {
-            // The selected frame and handles are drawn below (or the drag preview instead).
             if !dragging {
                 painter.rect_filled(b, CornerRadius::ZERO, ACCENT.gamma_multiply(0.04));
             }
@@ -612,90 +660,144 @@ pub(crate) fn image_input(
             painter.rect_stroke(b, CornerRadius::ZERO, Stroke::new(1.5, ACCENT.gamma_multiply(0.7)), egui::StrokeKind::Outside);
         }
     }
-    // The selected image: frame, corner handles, dragging.
+    // The selected image: 8 handles, top rotation knob, live pixel texture preview, magnetic snap.
     if let Some(i) = selected.filter(|i| boxes.get(*i).is_some_and(|b| b.is_positive())) {
-        let b = boxes[i];
-        let corners = [b.left_top(), b.right_top(), b.left_bottom(), b.right_bottom()];
-        let handles = |rect: Rect| {
-            for c in [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()] {
-                painter.rect(
-                    Rect::from_center_size(c, egui::vec2(8.0, 8.0)),
-                    CornerRadius::ZERO,
-                    Color32::WHITE,
-                    Stroke::new(1.0, ACCENT),
-                    egui::StrokeKind::Middle,
-                );
-            }
-        };
-        if view.image_selection.as_ref().is_some_and(|s| s.drag.is_none()) {
-            painter.rect_stroke(b, CornerRadius::ZERO, Stroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
-            handles(b);
+        let crop_active_here =
+            view.image_crop.as_ref().is_some_and(|c| c.page == page && c.target_key == crate::canvas::image_target_key(false, page, i));
+        if crop_active_here {
+            return true;
         }
-        if allow_interaction && let Some(corner) = hover_pos.and_then(|p| corners.iter().position(|c| c.distance(p) < 8.0)) {
-            ui.ctx().set_cursor_icon(if matches!(corner, 0 | 3) { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw });
+        let b = boxes[i];
+        let hit_handle = hover_pos.and_then(|p| crate::image_toolbar::hit_test_handle(b, p));
+        if view.image_selection.as_ref().is_some_and(|s| s.drag.is_none()) {
+            crate::image_toolbar::paint_image_selection(painter, b, ACCENT, hit_handle, None);
+            if allow_interaction && let Some(h) = hit_handle {
+                ui.ctx().set_cursor_icon(crate::image_toolbar::cursor_for_handle(h));
+            }
         }
         let origin = ui.input(|i| i.pointer.press_origin());
         if allow_interaction
             && resp.drag_started()
             && let Some(o) = origin
         {
-            let corner = corners.iter().position(|c| c.distance(o) < 8.0);
-            if corner.is_some() || image_contains(i, o) {
-                let opposite = corner.map(|k| corners[3 - k]);
+            if let Some(h) = crate::image_toolbar::hit_test_handle(b, o) {
+                let drag = if h == crate::image_toolbar::ImageHandle::Rotate {
+                    ImageDrag::Rotate { start: o }
+                } else {
+                    ImageDrag::Resize { handle: h, start: o }
+                };
                 if let Some(s) = view.image_selection.as_mut() {
-                    s.drag = Some((o, opposite));
+                    s.drag = Some(drag);
                 }
+            } else if image_contains(i, o)
+                && let Some(s) = view.image_selection.as_mut()
+            {
+                s.drag = Some(ImageDrag::Move { start: o });
             }
         }
-        if let Some((start, opposite)) = view.image_selection.as_ref().and_then(|s| s.drag)
-            && let Some(p) = hover_pos
-        {
-            let preview = match opposite {
-                // Resize from the opposite corner, keeping the aspect ratio.
-                Some(fixed) => {
-                    let (w0, h0) = (b.width().max(1.0), b.height().max(1.0));
-                    // Use the axis with the larger relative pointer change. Taking the maximum
-                    // absolute size freezes shrinking when the other axis hasn't moved. Measure
-                    // from the press point so grabbing a handle off-centre cannot cause a jump.
-                    let horizontal = (p.x - start.x) * (start.x - fixed.x).signum() / w0;
-                    let vertical = (p.y - start.y) * (start.y - fixed.y).signum() / h0;
-                    let delta = if horizontal.abs() > vertical.abs() { horizontal } else { vertical };
-                    let k = (1.0 + delta).max(0.05);
-                    let (w, h) = (w0 * k, h0 * k);
-                    let x = if start.x < fixed.x { fixed.x - w } else { fixed.x };
-                    let y = if start.y < fixed.y { fixed.y - h } else { fixed.y };
-                    Rect::from_min_size(Pos2::new(x, y), egui::vec2(w, h))
+        if let Some(drag) = view.image_selection.as_ref().and_then(|s| s.drag) {
+            let p = hover_pos.or_else(|| ui.input(|inp| inp.pointer.interact_pos())).unwrap_or_else(|| drag.start());
+            let preview_tex = view.ensure_image_preview(ui.ctx(), doc, false, page, i).map(|(_, _, tid)| tid);
+            let clip_painter = painter.with_clip_rect(painter.clip_rect().intersect(xf.rect));
+            let released = resp.drag_stopped() || !ui.input(|inp| inp.pointer.primary_down());
+            match drag {
+                ImageDrag::Move { start } => {
+                    let raw_preview = b.translate(p - start);
+                    let alt_held = ui.input(|inp| inp.modifiers.alt);
+                    let page_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(xf.pw, xf.ph));
+                    let siblings: Vec<Rect> = boxes
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, r)| *k != i && r.is_positive() && !is_background(xf, **r))
+                        .map(|(_, r)| xf.screen_to_view_rect(*r))
+                        .collect();
+                    let snap = crate::snap_guides::snap_rect(xf.screen_to_view_rect(raw_preview), page_rect, &siblings, alt_held);
+                    let preview = xf.view_rect_to_screen(snap.snapped_rect);
+                    crate::snap_guides::paint_guides(
+                        painter,
+                        &snap.guides,
+                        |pt| xf.view_point_to_screen(pt),
+                        crate::snap_guides::DEFAULT_GUIDE_COLOR,
+                    );
+                    if let Some(tid) = preview_tex {
+                        crate::image_toolbar::paint_live_texture_preview(&clip_painter, tid, preview, 0.0, 0.85);
+                    }
+                    let visible = preview.intersect(xf.rect);
+                    if visible.is_positive() {
+                        if preview_tex.is_none() {
+                            painter.rect_filled(visible, CornerRadius::ZERO, ACCENT.gamma_multiply(0.06));
+                        }
+                        let ubox = user_box(xf, info, page, preview);
+                        let badge = image_live_badge(images.get(i), ubox, units);
+                        crate::image_toolbar::paint_image_selection(painter, visible, ACCENT, None, Some(&badge));
+                    }
+                    if released {
+                        if let Some(s) = view.image_selection.as_mut() {
+                            s.drag = None;
+                        }
+                        if preview != b {
+                            let target = map_visible_change_to_full(xf, info, page, images.get(i), b, preview);
+                            view.pending_edit = Some(Edit::EditPageImage {
+                                page,
+                                index: i,
+                                change: pdfcraft_engine::ImageEdit::Move(user_box(xf, info, page, target)),
+                            });
+                        }
+                    }
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
-                None => b.translate(p - start),
-            };
-            // Move/resize the full placement by the visible frame's change. The engine
-            // transforms an isolated crop together with its image, preserving its contents.
-            let raw = images.get(i).map_or(b, |im| xf.user_rect(info, page, im.rect.map(|v| v as f32)));
-            // A zero-width or zero-height visible frame (or a degenerate ratio) keeps the
-            // placement's scale instead of producing inf/NaN.
-            let ratio = |new: f32, old: f32| if old.abs() > 1e-3 && (new / old).is_finite() { new / old } else { 1.0 };
-            let factor = egui::vec2(ratio(preview.width(), b.width()), ratio(preview.height(), b.height()));
-            let target = Rect::from_min_max(preview.min + (raw.min - b.min) * factor, preview.min + (raw.max - b.min) * factor);
-            let visible = preview.intersect(xf.rect);
-            if visible.is_positive() {
-                painter.rect_filled(visible, CornerRadius::ZERO, ACCENT.gamma_multiply(0.04));
-                painter.rect_stroke(visible, CornerRadius::ZERO, Stroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
-                handles(preview);
+                ImageDrag::Resize { handle, start } => {
+                    let free_aspect = ui.input(|inp| inp.modifiers.shift);
+                    let preview = crate::image_toolbar::compute_resized_rect(b, handle, start, p, free_aspect);
+                    if let Some(tid) = preview_tex {
+                        crate::image_toolbar::paint_live_texture_preview(&clip_painter, tid, preview, 0.0, 0.85);
+                    }
+                    let visible = preview.intersect(xf.rect);
+                    if visible.is_positive() {
+                        if preview_tex.is_none() {
+                            painter.rect_filled(visible, CornerRadius::ZERO, ACCENT.gamma_multiply(0.06));
+                        }
+                        let ubox = user_box(xf, info, page, preview);
+                        let badge = image_live_badge(images.get(i), ubox, units);
+                        crate::image_toolbar::paint_image_selection(painter, visible, ACCENT, Some(handle), Some(&badge));
+                    }
+                    if released {
+                        if let Some(s) = view.image_selection.as_mut() {
+                            s.drag = None;
+                        }
+                        if preview != b {
+                            let target = map_visible_change_to_full(xf, info, page, images.get(i), b, preview);
+                            view.pending_edit = Some(Edit::EditPageImage {
+                                page,
+                                index: i,
+                                change: pdfcraft_engine::ImageEdit::Move(user_box(xf, info, page, target)),
+                            });
+                        }
+                    }
+                    ui.ctx().set_cursor_icon(crate::image_toolbar::cursor_for_handle(handle));
+                }
+                ImageDrag::Rotate { start } => {
+                    let snap_15 = ui.input(|inp| inp.modifiers.shift);
+                    let deg = crate::image_toolbar::compute_rotation_degrees(b.center(), start, p, snap_15);
+                    let rad = deg.to_radians();
+                    if let Some(tid) = preview_tex {
+                        crate::image_toolbar::paint_live_texture_preview(&clip_painter, tid, b, rad, 0.85);
+                    }
+                    paint_rotated_outline(&clip_painter, b, rad, ACCENT);
+                    let badge = if (deg - deg.round()).abs() < 0.05 { format!("{deg:.0}°") } else { format!("{deg:.1}°") };
+                    crate::image_toolbar::paint_image_selection(painter, b, ACCENT, Some(crate::image_toolbar::ImageHandle::Rotate), Some(&badge));
+                    if released {
+                        if let Some(s) = view.image_selection.as_mut() {
+                            s.drag = None;
+                        }
+                        if deg.abs() > 0.1 {
+                            view.pending_edit =
+                                Some(Edit::EditPageImage { page, index: i, change: pdfcraft_engine::ImageEdit::RotateBy(f64::from(deg)) });
+                        }
+                    }
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
             }
-            if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-                if let Some(s) = view.image_selection.as_mut() {
-                    s.drag = None;
-                }
-                if preview != b {
-                    view.pending_edit =
-                        Some(Edit::EditPageImage { page, index: i, change: pdfcraft_engine::ImageEdit::Move(user_box(xf, info, page, target)) });
-                }
-            }
-            ui.ctx().set_cursor_icon(match opposite {
-                Some(fixed) if (start.x - fixed.x) * (start.y - fixed.y) < 0.0 => egui::CursorIcon::ResizeNeSw,
-                Some(_) => egui::CursorIcon::ResizeNwSe,
-                None => egui::CursorIcon::Grabbing,
-            });
             return true;
         }
         if allow_interaction
@@ -703,6 +805,7 @@ pub(crate) fn image_input(
             && !ui.ctx().egui_wants_keyboard_input()
         {
             view.image_selection = None;
+            view.image_crop = None;
             view.pending_edit = Some(Edit::EditPageImage { page, index: i, change: pdfcraft_engine::ImageEdit::Delete });
             return true;
         }
@@ -716,15 +819,16 @@ pub(crate) fn image_input(
         painter.rect_stroke(boxes[hit], CornerRadius::ZERO, Stroke::new(1.5, ACCENT.gamma_multiply(0.7)), egui::StrokeKind::Outside);
     }
     let Some(b) = boxes.get(hit).copied() else { return false };
-    let corner = [b.left_top(), b.right_top(), b.left_bottom(), b.right_bottom()].iter().position(|c| c.distance(p) < 8.0);
-    ui.ctx().set_cursor_icon(match (selected == Some(hit), corner) {
-        (true, Some(0 | 3)) => egui::CursorIcon::ResizeNwSe,
-        (true, Some(_)) => egui::CursorIcon::ResizeNeSw,
+    let handle = if selected == Some(hit) { crate::image_toolbar::hit_test_handle(b, p) } else { None };
+    ui.ctx().set_cursor_icon(match (selected == Some(hit), handle) {
+        (true, Some(h)) => crate::image_toolbar::cursor_for_handle(h),
         (true, None) => egui::CursorIcon::Move,
         _ => egui::CursorIcon::PointingHand,
     });
     if resp.clicked() || resp.secondary_clicked() {
-        view.image_selection = Some(ImageSelection { page, index: hit, drag: None });
+        view.image_selection = Some(ImageSelection::new(page, hit));
+        view.content.selected = None;
+        view.image_crop = None;
     }
     if selected == Some(hit) {
         resp.context_menu(|ui| {
@@ -741,7 +845,7 @@ pub(crate) fn image_input(
                     ui.close();
                 }
             }
-            let raster = images.get(hit).is_some_and(|image| !image.is_form);
+            let raster = images.get(hit).is_some_and(|image| image.raster_object().is_some());
             if ui.add_enabled(raster, egui::Button::new(tl!("Replace Image…"))).clicked() {
                 *action = Some(ImageAction::Replace(page, hit));
                 ui.close();
@@ -753,12 +857,56 @@ pub(crate) fn image_input(
             ui.separator();
             if ui.button(tl!("Delete")).clicked() {
                 view.image_selection = None;
+                view.image_crop = None;
                 view.pending_edit = Some(Edit::EditPageImage { page, index: hit, change: E::Delete });
                 ui.close();
             }
         });
     }
     true
+}
+
+/// Map a visible-frame move/resize (`b -> preview`) onto the image's full unclipped placement so
+/// exclusive crops transform cleanly together with their pixels.
+fn map_visible_change_to_full(
+    xf: &PageXform,
+    info: &DocInfo,
+    page: usize,
+    image: Option<&pdfcraft_engine::PageImage>,
+    b: Rect,
+    preview: Rect,
+) -> Rect {
+    let raw = image.map_or(b, |im| xf.user_rect(info, page, im.rect.map(|v| v as f32)));
+    let ratio = |new: f32, old: f32| if old.abs() > 1e-3 && (new / old).is_finite() { new / old } else { 1.0 };
+    let factor = egui::vec2(ratio(preview.width(), b.width()), ratio(preview.height(), b.height()));
+    Rect::from_min_max(preview.min + (raw.min - b.min) * factor, preview.min + (raw.max - b.min) * factor)
+}
+
+/// Format a live size + effective DPI badge for an existing page image during move/resize.
+fn image_live_badge(image: Option<&pdfcraft_engine::PageImage>, user_rect: [f64; 4], units: crate::units::Unit) -> String {
+    let (pixel_w, pixel_h) = image.map_or((0, 0), pdfcraft_engine::PageImage::pixel_dimensions);
+    let is_raster = image.is_some_and(|im| im.raster_object().is_some());
+    let summary = crate::image_studio_ui::ImageQualitySummary::from_meta(&crate::image_studio_ui::ImageMeta {
+        pixel_w,
+        pixel_h,
+        width_pt: (user_rect[2] - user_rect[0]).abs(),
+        height_pt: (user_rect[3] - user_rect[1]).abs(),
+        is_raster,
+        ..Default::default()
+    });
+    summary.format_live_badge(units)
+}
+
+/// Paint a crisp rotated wireframe outline around `rect` while dragging the top rotation knob.
+pub(crate) fn paint_rotated_outline(painter: &egui::Painter, rect: Rect, angle_rad: f32, accent: Color32) {
+    let c = rect.center();
+    let (sin, cos) = angle_rad.sin_cos();
+    let rot = |p: Pos2| {
+        let d = p - c;
+        egui::pos2(c.x + d.x * cos - d.y * sin, c.y + d.x * sin + d.y * cos)
+    };
+    let pts = vec![rot(rect.left_top()), rot(rect.right_top()), rot(rect.right_bottom()), rot(rect.left_bottom())];
+    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.5, accent)));
 }
 
 /// Paragraphs and their screen boxes for a page (turned with their text); hover outlines, click

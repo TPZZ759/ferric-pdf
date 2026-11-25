@@ -158,7 +158,7 @@ pub(crate) fn scan_image_refs(doc: &crate::Document, page: usize) -> Vec<ObjRef>
     let mut covered = 0.0f64;
     let mut refs = Vec::new();
     for img in doc.page_images(page) {
-        let Some(obj) = img.object else { continue };
+        let Some(obj) = img.raster_object() else { continue };
         let w = (img.rect[2] - img.rect[0]).abs();
         let h = (img.rect[3] - img.rect[1]).abs();
         let share = (w * h) / page_area;

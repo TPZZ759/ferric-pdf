@@ -216,6 +216,29 @@ impl StudioDraft {
     pub fn to_apply_request(&self, target_key: u64) -> StudioApplyRequest {
         StudioApplyRequest { target_key, draft: self.clone() }
     }
+
+    /// Convert this UI adjustment draft into engine [`pdfcraft_engine::ImageAdjustments`].
+    pub fn to_engine_adjustments(&self) -> pdfcraft_engine::ImageAdjustments {
+        pdfcraft_engine::ImageAdjustments {
+            brightness: (self.brightness / 100.0).clamp(-1.0, 1.0),
+            contrast: (self.contrast / 100.0).clamp(-1.0, 1.0),
+            saturation: (self.saturation / 100.0).clamp(-1.0, 1.0),
+            exposure: (self.exposure / 100.0).clamp(-1.0, 1.0),
+            sharpen: (self.sharpen / 100.0).clamp(0.0, 1.0),
+            auto_enhance: self.auto_enhance,
+            greyscale: self.greyscale,
+            bw_sauvola: self.bw_sauvola,
+            invert: self.invert,
+            remove_bg: self.remove_bg_enabled.then_some(pdfcraft_engine::RemoveBgOptions {
+                target_rgb: self.bg_target_rgb,
+                tolerance: (self.bg_tolerance / 100.0).clamp(0.0, 1.0),
+                feather: (self.bg_feather / 100.0).clamp(0.0, 1.0),
+                border_flood: self.bg_border_flood,
+            }),
+            corner_radius_pct: self.corner_radius_pct.clamp(0.0, 50.0),
+            target_max_dpi: self.target_max_dpi,
+        }
+    }
 }
 
 /// Concrete pixel-adjustment request handed to the engine when applying [`StudioDraft`].
@@ -241,7 +264,7 @@ impl Default for ImageStudioState {
         Self {
             target_key: None,
             draft: StudioDraft::default(),
-            expanded_adjust: true,
+            expanded_adjust: false,
             rotate_angle_input: 15.0,
             border_enabled: false,
             border_last_width: 1.5,
@@ -302,9 +325,9 @@ pub enum StudioPanelAction {
 }
 
 fn studio_heading(ui: &mut Ui, t: &Tokens, text: &str) {
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new(text.to_uppercase()).font(theme::semibold(10.5)).color(t.text_faint).extra_letter_spacing(0.6));
-    ui.add_space(3.0);
+    ui.add_space(5.0);
+    ui.label(egui::RichText::new(text.to_uppercase()).font(theme::semibold(10.0)).color(t.text_faint).extra_letter_spacing(0.6));
+    ui.add_space(2.0);
 }
 
 fn studio_card(ui: &mut Ui, t: &Tokens, body: impl FnOnce(&mut Ui)) {
@@ -312,7 +335,7 @@ fn studio_card(ui: &mut Ui, t: &Tokens, body: impl FnOnce(&mut Ui)) {
         .fill(t.card)
         .stroke(Stroke::new(1.0, t.divider))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width((ui.available_width()).max(160.0));
             body(ui);
@@ -320,17 +343,17 @@ fn studio_card(ui: &mut Ui, t: &Tokens, body: impl FnOnce(&mut Ui)) {
 }
 
 fn status_pill(ui: &mut Ui, label: &str, bg: Color32, fg: Color32) {
-    let font = theme::semibold(10.5);
+    let font = theme::semibold(10.0);
     let w = widgets::text_width(ui, label, &font);
-    let (rect, _) = ui.allocate_exact_size(vec2(w + 14.0, 20.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
+    let (rect, _) = ui.allocate_exact_size(vec2(w + 12.0, 18.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
 }
 
 fn toggle_chip(ui: &mut Ui, icon: &str, label: &str, active: bool, t: &Tokens) -> egui::Response {
-    let font = if active { theme::semibold(11.5) } else { theme::medium(11.5) };
+    let font = if active { theme::semibold(11.0) } else { theme::medium(11.0) };
     let w = widgets::text_width(ui, label, &font);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w + 30.0, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w + 26.0, 23.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label));
     let press = theme::Press::track(ui, &resp);
     let (fill, stroke, fg) = if active {
@@ -338,17 +361,17 @@ fn toggle_chip(ui: &mut Ui, icon: &str, label: &str, active: bool, t: &Tokens) -
     } else {
         (press.fill(t.card, t.hover, t.pressed), Stroke::new(1.0, t.border), t.text)
     };
-    ui.painter().rect(rect, CornerRadius::same(13), fill, stroke, StrokeKind::Inside);
+    ui.painter().rect(rect, CornerRadius::same(11), fill, stroke, StrokeKind::Inside);
     let body = rect.translate(press.offset());
-    icons::paint(ui, Rect::from_min_size(egui::pos2(body.left() + 8.0, body.center().y - 6.5), vec2(13.0, 13.0)), icon, 13.0, fg);
-    ui.painter().text(egui::pos2(body.left() + 24.0, body.center().y), Align2::LEFT_CENTER, label, font, fg);
+    icons::paint(ui, Rect::from_min_size(egui::pos2(body.left() + 7.0, body.center().y - 6.0), vec2(12.0, 12.0)), icon, 12.0, fg);
+    ui.painter().text(egui::pos2(body.left() + 21.0, body.center().y), Align2::LEFT_CENTER, label, font, fg);
     theme::hand(resp)
 }
 
 fn action_chip(ui: &mut Ui, icon: &str, label: &str, danger: bool, t: &Tokens) -> egui::Response {
-    let font = theme::medium(11.5);
+    let font = theme::medium(11.0);
     let w = widgets::text_width(ui, label, &font);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w + 30.0, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w + 26.0, 23.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
     let press = theme::Press::track(ui, &resp);
     let danger_fg = if t.dark() { Color32::from_rgb(0xFD, 0xA4, 0xAF) } else { Color32::from_rgb(0xBE, 0x12, 0x3C) };
@@ -358,20 +381,23 @@ fn action_chip(ui: &mut Ui, icon: &str, label: &str, danger: bool, t: &Tokens) -
     } else {
         (press.fill(t.card, t.hover, t.pressed), Stroke::new(1.0, t.border), t.text)
     };
-    ui.painter().rect(rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
+    ui.painter().rect(rect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
     let body = rect.translate(press.offset());
-    icons::paint(ui, Rect::from_min_size(egui::pos2(body.left() + 8.0, body.center().y - 6.5), vec2(13.0, 13.0)), icon, 13.0, fg);
-    ui.painter().text(egui::pos2(body.left() + 24.0, body.center().y), Align2::LEFT_CENTER, label, font, fg);
+    icons::paint(ui, Rect::from_min_size(egui::pos2(body.left() + 7.0, body.center().y - 6.0), vec2(12.0, 12.0)), icon, 12.0, fg);
+    ui.painter().text(egui::pos2(body.left() + 21.0, body.center().y), Align2::LEFT_CENTER, label, font, fg);
     theme::hand(resp)
 }
 
 fn slider_row(ui: &mut Ui, t: &Tokens, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str) -> egui::Response {
+    let label_w = 72.0;
+    let avail = ui.available_width();
+    let slider_w = (avail - label_w - 58.0).clamp(52.0, SLIDER_WIDTH);
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(vec2(78.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(label).font(theme::regular(12.0)).color(t.text_muted));
+        ui.allocate_ui_with_layout(vec2(label_w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(label).font(theme::regular(11.5)).color(t.text_muted));
         });
         ui.scope(|ui| {
-            ui.spacing_mut().slider_width = SLIDER_WIDTH;
+            ui.spacing_mut().slider_width = slider_w;
             let mut slider = egui::Slider::new(value, range).step_by(1.0).clamping(egui::SliderClamping::Always);
             if !suffix.is_empty() {
                 slider = slider.suffix(suffix);
@@ -431,7 +457,7 @@ pub fn show_studio_panel(ui: &mut Ui, t: &Tokens, units: Unit, meta: &ImageMeta,
     if meta.is_raster {
         studio_heading(ui, t, "Quick Magic");
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             if toggle_chip(ui, "sparkles", "Auto-Enhance", state.draft.auto_enhance, t).clicked() {
                 state.draft.auto_enhance = !state.draft.auto_enhance;
             }
@@ -575,7 +601,7 @@ pub fn show_studio_panel(ui: &mut Ui, t: &Tokens, units: Unit, meta: &ImageMeta,
     // 5. Transform & Crop.
     studio_heading(ui, t, "Transform");
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         if ui.add_enabled_ui(meta.is_raster, |ui| action_chip(ui, "crop", "Crop", false, t)).inner.clicked() {
             action = Some(StudioPanelAction::EnterCrop);
         }
@@ -603,13 +629,17 @@ pub fn show_studio_panel(ui: &mut Ui, t: &Tokens, units: Unit, meta: &ImageMeta,
 
     // 6. Arrange (Z-Order).
     studio_heading(ui, t, "Arrange");
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for (label, how) in [("Front", Arrange::Front), ("Forward", Arrange::Forward), ("Backward", Arrange::Backward), ("Back", Arrange::Back)] {
-            if ui.button(label).clicked() {
-                action = Some(StudioPanelAction::Arrange(how));
+    ui.add_enabled_ui(!meta.is_added, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for (label, how) in
+                [("Bring to front", Arrange::Front), ("Forward", Arrange::Forward), ("Backward", Arrange::Backward), ("Send to back", Arrange::Back)]
+            {
+                if ui.button(label).clicked() {
+                    action = Some(StudioPanelAction::Arrange(how));
+                }
             }
-        }
+        });
     });
 
     // 7. File & Object Actions.

@@ -85,6 +85,63 @@ pub fn is_supported_image_path(path: &Path) -> bool {
         .is_some_and(|ext| SUPPORTED_IMAGE_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
 }
 
+/// Read pixel `(width, height)` cheaply from PNG, JPEG, GIF, or BMP headers without decoding pixels.
+pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + length(4) + "IHDR"(4) + width(4 BE) + height(4 BE).
+    if bytes.len() >= 24 && bytes.get(..8) == Some(&[137, 80, 78, 71, 13, 10, 26, 10]) && bytes.get(12..16) == Some(b"IHDR") {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // GIF: "GIF87a" / "GIF89a" + width(2 LE) + height(2 LE).
+    if bytes.len() >= 10 && (bytes.get(..6) == Some(b"GIF87a") || bytes.get(..6) == Some(b"GIF89a")) {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // BMP: "BM" + header; DIB BITMAPINFOHEADER stores signed i32 width/height at offsets 18..26.
+    if bytes.len() >= 26 && bytes.get(..2) == Some(b"BM") {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // JPEG: SOI (0xFF 0xD8) followed by marker segments until SOFn.
+    if bytes.len() >= 4 && bytes.get(..2) == Some(&[0xFF, 0xD8]) {
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                break;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            let Some(&marker) = bytes.get(i) else { break };
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            let Some(len_bytes) = bytes.get(i..i + 2) else { break };
+            let seg_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+            if is_sof && seg_len >= 7 {
+                if let Some(dim) = bytes.get(i + 3..i + 7) {
+                    let h = u32::from(u16::from_be_bytes([dim[0], dim[1]]));
+                    let w = u32::from(u16::from_be_bytes([dim[2], dim[3]]));
+                    return (w > 0 && h > 0).then_some((w, h));
+                }
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
 /// Compute `[x0, y0, x1, y1]` in page points for a dropped or pasted image centred at `drop_view_pt`.
 ///
 /// The placed rectangle fits cleanly within 60% of `page_w` and 60% of `page_h` while preserving the
@@ -197,5 +254,28 @@ mod tests {
         assert!((r_br[3] - ph).abs() < 1e-6);
         assert!((r_br[2] - r_br[0] - 120.0).abs() < 1e-6);
         assert!((r_br[3] - r_br[1] - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn probe_image_dimensions_reads_png_gif_bmp_and_jpeg_headers() {
+        let png = encode_rgba_to_png(320, 180, &vec![255u8; 320 * 180 * 4]).unwrap();
+        assert_eq!(probe_image_dimensions(&png), Some((320, 180)));
+
+        let mut gif = b"GIF89a\0\0\0\0".to_vec();
+        gif[6..8].copy_from_slice(&640u16.to_le_bytes());
+        gif[8..10].copy_from_slice(&480u16.to_le_bytes());
+        assert_eq!(probe_image_dimensions(&gif), Some((640, 480)));
+
+        let mut bmp = vec![0u8; 26];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[18..22].copy_from_slice(&200i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-150i32).to_le_bytes());
+        assert_eq!(probe_image_dimensions(&bmp), Some((200, 150)));
+
+        // Minimal JPEG SOI + SOF0 segment with height=120, width=240.
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x78, 0x00, 0xF0, 0x01, 0x01, 0x11, 0x00];
+        assert_eq!(probe_image_dimensions(&jpeg), Some((240, 120)));
+
+        assert_eq!(probe_image_dimensions(b"not an image"), None);
     }
 }

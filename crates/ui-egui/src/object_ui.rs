@@ -28,23 +28,12 @@ pub(crate) struct ObjectSelection {
     paths: HashMap<usize, Vec<PathObject>>,
     /// After our own edit the selection is found again by kind and number alone (not by place).
     pending_loose: bool,
-    /// The panel's drafts: rotate-by angle, and the crop margins (left, top, right, bottom).
+    /// The panel's drafts: rotate-by angle and pending shape colour pick.
     pub rotate_degrees: Option<f32>,
-    pub crop: Option<CropDraft>,
     pub colour_pending: Option<(bool, [u8; 3])>,
-    /// Where the typed crop would cut (user space), drawn on the page while the panel is open.
-    pub crop_preview: Option<[f64; 4]>,
     /// Active magnetic snap delta (screen pixels) and guides while dragging selected objects.
     snap_delta: Option<egui::Vec2>,
     snap_guides: Vec<crate::snap_guides::SnapGuide>,
-}
-
-/// Crop margins being typed for an image, in displayed points from each side.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct CropDraft {
-    pub page: usize,
-    pub index: usize,
-    pub margins: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -197,6 +186,7 @@ fn single(view: &DocView, page: usize) -> Option<ObjectTarget> {
 fn leave_single(view: &mut DocView) {
     view.content.selected = None;
     view.image_selection = None;
+    view.image_crop = None;
     view.line_editor = None;
     view.block_drag = None;
 }
@@ -409,15 +399,35 @@ fn input(s: &mut ObjectSelection, ui: &egui::Ui, resp: &egui::Response, xf: &Pag
         s.gesture = Some(Gesture { start: p, now: p, marquee: false, additive: false, resize: Some(fixed) });
         return true;
     }
-    // A page-sized background image must not hide editable labels or added notes.
-    // Within each kind, prefer the last object as the ordinary single-item tools do.
-    // The page's background artwork is picked only with Alt (see `edit_text_ui::is_background`).
-    // (Only on a page with text: a page that is only a picture is picked as before.)
-    let protect = !crate::edit_text_ui::alt_press(ui) && objects.iter().any(|o| o.target.kind == ObjectKind::Text);
+    // A page-sized pure-vector background or full-page OCR scan must not hide editable labels.
+    // Embedded raster photos/logos/figures (including Form-wrapped images) remain directly pickable
+    // wherever the click does not land on an editable text block on top of them.
+    let has_text = objects.iter().any(|o| o.target.kind == ObjectKind::Text);
+    let protect = !crate::edit_text_ui::alt_press(ui) && has_text;
+    let has_scanned_text = protect && doc.text_blocks(page).iter().any(|b| b.scanned);
+    let page_images = if protect {
+        let generation = doc.edit_generation();
+        match view.edit_images.get(&page) {
+            Some((g, l)) if *g == generation => l.clone(),
+            _ => {
+                let l = doc.page_images(page);
+                view.edit_images.insert(page, (generation, l.clone()));
+                l
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let hit = [ObjectKind::Added, ObjectKind::Text, ObjectKind::Image].into_iter().find_map(|kind| {
         objects.iter().rev().find(|o| {
             let r = screen(xf, info, page, o);
-            o.target.kind == kind && r.expand(2.0).contains(p) && !(kind == ObjectKind::Image && protect && crate::edit_text_ui::is_background(xf, r))
+            let skip_bg = kind == ObjectKind::Image
+                && protect
+                && page_images.get(o.target.index).map_or_else(
+                    || crate::edit_text_ui::is_background(xf, r),
+                    |im| crate::edit_text_ui::is_protected_background(xf, r, im, has_text, has_scanned_text),
+                );
+            o.target.kind == kind && r.expand(2.0).contains(p) && !skip_bg
         })
     });
     // A shape is picked by what it paints (its fill, or within a few pixels of its line), and
@@ -535,14 +545,6 @@ pub(crate) fn delete_edit(page: usize, selected: &[EditableObject]) -> Result<Ed
 }
 
 pub(crate) fn paint(painter: &egui::Painter, xf: &PageXform, page: usize, info: &DocInfo, selection: &ObjectSelection) {
-    if let Some(crop) = selection.crop.filter(|c| c.page == page)
-        && let Some(preview) = selection.crop_preview
-    {
-        let _ = crop;
-        let keep = xf.user_rect(info, page, preview.map(|v| v as f32));
-        painter.rect_filled(keep, 0.0, BLUE.gamma_multiply(0.10));
-        painter.rect_stroke(keep, 0.0, Stroke::new(1.5, Color32::from_rgb(0xE0, 0x3E, 0x3E)), egui::StrokeKind::Outside);
-    }
     if selection.page != Some(page) {
         return;
     }

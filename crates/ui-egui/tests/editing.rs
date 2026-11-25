@@ -2587,7 +2587,7 @@ fn selected_text_formatting_keeps_the_rest_of_the_paragraph_and_reopens() {
     h.run_steps(1);
     h.drop_at(at);
     h.run_steps(4);
-    h.key_press_modifiers(Modifiers::COMMAND, Key::ArrowRight);
+    h.key_press(Key::End);
     h.run_steps(1);
     h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowLeft);
     h.run_steps(2);
@@ -4056,4 +4056,135 @@ fn private_new_chinese_keyboard_input_preserves_font_layout_and_saved_pixels() {
     }
     assert_eq!(std::fs::read(path).unwrap(), original);
     println!("verified Chinese keyboard insertion/deletion and save/reopen rendering on {pages} pages");
+}
+
+#[test]
+fn image_studio_gui_integration_covers_nested_form_crop_ctrl_d_nudge_dnd_and_control_hooks() {
+    use pdfcraft_cos::{Dict, Document, Object, SaveOptions, Stream, write_incremental};
+
+    // Build a 400×300 page containing:
+    // - A large Form-wrapped raster photo covering ~90% of the page (380×280, white border + blue core)
+    // - Editable Helvetica text at the top-left of the page.
+    let mut cos = Document::open(std::sync::Arc::new(fixture(1))).unwrap();
+    let page = pdfcraft_model::pages(&cos)[0].obj;
+    let mut img_dict = Dict::new();
+    img_dict.set(b"Type".to_vec(), Object::name("XObject"));
+    img_dict.set(b"Subtype".to_vec(), Object::name("Image"));
+    img_dict.set(b"Width".to_vec(), Object::Int(32));
+    img_dict.set(b"Height".to_vec(), Object::Int(32));
+    img_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
+    img_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+    let mut rgb = vec![255u8; 32 * 32 * 3];
+    for y in 6..26 {
+        for x in 6..26 {
+            let i = (y * 32 + x) * 3;
+            rgb[i] = 30;
+            rgb[i + 1] = 100;
+            rgb[i + 2] = 220;
+        }
+    }
+    let inner_img = cos.add(Object::Stream(Stream::flate(img_dict, &rgb)));
+    let mut inner_xo = Dict::new();
+    inner_xo.set(b"InnerImg".to_vec(), Object::Ref(inner_img));
+    let mut form_res = Dict::new();
+    form_res.set(b"XObject".to_vec(), Object::Dict(inner_xo));
+    let mut form_dict = Dict::new();
+    form_dict.set(b"Type".to_vec(), Object::name("XObject"));
+    form_dict.set(b"Subtype".to_vec(), Object::name("Form"));
+    form_dict.set(b"BBox".to_vec(), Object::Array([0, 0, 380, 280].map(Object::Int).to_vec()));
+    form_dict.set(b"Resources".to_vec(), Object::Dict(form_res));
+    let form_ref = cos.add(Object::Stream(Stream::flate(form_dict, b"q 380 0 0 280 0 0 cm /InnerImg Do Q")));
+
+    let mut font_dict = Dict::new();
+    font_dict.set(b"Type".to_vec(), Object::name("Font"));
+    font_dict.set(b"Subtype".to_vec(), Object::name("Type1"));
+    font_dict.set(b"BaseFont".to_vec(), Object::name("Helvetica"));
+    let font_ref = cos.add(Object::Dict(font_dict));
+
+    let mut fonts = Dict::new();
+    fonts.set(b"F1".to_vec(), Object::Ref(font_ref));
+    let mut page_xo = Dict::new();
+    page_xo.set(b"FmPhoto".to_vec(), Object::Ref(form_ref));
+    let mut page_res = Dict::new();
+    page_res.set(b"Font".to_vec(), Object::Dict(fonts));
+    page_res.set(b"XObject".to_vec(), Object::Dict(page_xo));
+
+    let contents =
+        cos.add(Object::Stream(Stream::flate(Dict::new(), b"q 1 0 0 1 10 10 cm /FmPhoto Do Q BT /F1 14 Tf 30 250 Td (Caption text) Tj ET")));
+    cos.update_dict(page, |d| {
+        d.set(b"MediaBox".to_vec(), Object::Array([0, 0, 400, 300].map(Object::Int).to_vec()));
+        d.set(b"Resources".to_vec(), Object::Dict(page_res));
+        d.set(b"Contents".to_vec(), Object::Ref(contents));
+    })
+    .unwrap();
+    let pdf_bytes = write_incremental(&cos, &SaveOptions::default()).unwrap();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 960.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("form_hero.pdf", None, pdf_bytes.clone()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    assert!(h.state_mut().execute("edit.edit_text"));
+    h.run_steps(3);
+    let id = h.state().views[0].id;
+
+    // 1. First click on non-text area of a large Form-wrapped raster photo selects it WITHOUT Alt!
+    let r = h.state().views[0].page_screen_rect(0).expect("page rect");
+    let non_text = egui::pos2(r.left() + r.width() * 0.65, r.top() + r.height() * 0.65);
+    h.hover_at(non_text);
+    h.run_steps(1);
+    h.drag_at(non_text);
+    h.run_steps(1);
+    h.drop_at(non_text);
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].image_selection.as_ref().map(|s| (s.page, s.index)), Some((0, 0)));
+
+    // Floating contextual toolbar AND Executive Image Studio side panel both show for the nested Form raster!
+    h.get_by_label("Crop image");
+    h.get_by_label("Remove white background");
+    h.get_by_label("Image Studio");
+    h.get_by_label("Auto-Enhance");
+
+    // 2. Control hooks `select-image` and `image-crop` work cleanly; Esc exits crop without deselecting.
+    h.state_mut().set_option("image-crop", "on").unwrap();
+    h.run_steps(2);
+    assert!(h.state().views[0].image_crop.is_some());
+    h.get_by_label("1:1");
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().views[0].image_crop.is_none());
+    assert!(h.state().views[0].image_selection.is_some(), "Esc exits crop without deselecting image");
+
+    // 3. Arrow key nudging moves image by 1 pt (plain) and 10 pt (Shift).
+    let before_nudge = h.state().session.get(id).unwrap().page_images(0)[0].rect;
+    h.key_press(Key::ArrowRight);
+    h.run_steps(3);
+    let after_1 = h.state().session.get(id).unwrap().page_images(0)[0].rect;
+    assert!(((after_1[0] - before_nudge[0]) - 1.0).abs() < 0.05, "1 pt nudge: {before_nudge:?} -> {after_1:?}");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
+    h.run_steps(3);
+    let after_11 = h.state().session.get(id).unwrap().page_images(0)[0].rect;
+    assert!(((after_11[0] - before_nudge[0]) - 11.0).abs() < 0.05, "10 pt shift nudge: {before_nudge:?} -> {after_11:?}");
+
+    // 4. Ctrl+D duplicates the selected image as a single undoable step instead of opening Document Properties.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::D);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "Ctrl+D duplicates selected image rather than opening Properties");
+    assert_eq!(h.state().session.get(id).unwrap().page_images(0).len(), 2);
+
+    // 5. Dropping a PNG onto the open PDF in Edit mode places it on the current page instead of opening a new tab.
+    let mut png = Vec::new();
+    image::RgbImage::from_pixel(40, 30, image::Rgb([220, 60, 40])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    drop_files(&mut h, vec![Dropped("dropped_badge.png", png)]);
+    h.run_steps(4);
+    assert_eq!(h.state().views.len(), 1, "dropped image stays in active PDF tab");
+    assert_eq!(h.state().session.get(id).unwrap().added.len(), 1, "dropped image placed on active page");
+    assert_eq!(h.state().views[0].content.selected, Some((0, 0)), "newly dropped image is selected immediately");
+
+    // 6. Control hook `select-image` selects page image 0 again and opens Edit tool.
+    h.state_mut().set_option("select-image", "0").unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().views[0].image_selection.as_ref().map(|s| (s.page, s.index)), Some((0, 0)));
 }

@@ -387,8 +387,8 @@ pub fn compute_toolbar_placement(target_rect: Rect, bar_size: Vec2, canvas_rect:
     let below_y = target_rect.bottom() + BAR_GAP;
 
     let (raw_y, placed_above) = if prefer_above {
-        if above_y >= min_y { (above_y, true) } else { (below_y, false) }
-    } else if below_y <= max_y {
+        if above_y >= min_y || below_y > max_y { (above_y, true) } else { (below_y, false) }
+    } else if below_y <= max_y || above_y < min_y {
         (below_y, false)
     } else {
         (above_y, true)

@@ -1203,26 +1203,46 @@ pub fn tools() -> Vec<ToolDef> {
             .ro()
             .cmd("edit.edit_text")
             .with(schema(json!({"doc":doc(),"page":{"type":"integer","minimum":1},"point":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}}), &["doc","page","point"])),
-        t("page_images", "List page images", "The raster images and grouped Form artwork a page draws (Edit a PDF): number, full placement rect and visible_rect after page/path clipping (top-left-origin points; null if fully hidden), kind (image/form), pixel size ([0,0] for forms) and resource name. Forms include nested graphics and are edited as a whole. Numbers count forms and images together in drawing order, so a page with forms numbers its images differently than before forms were listed: always take numbers from a fresh page_images call.")
+        t("page_images", "List page images", "The raster images and Form artwork a page draws (Edit a PDF): number, full placement rect and visible_rect after page/path clipping (top-left-origin points; null if fully hidden), kind (image/form), pixel size (including inner raster pixels of single-image Word/Canva/Figma/Chrome Forms; [0,0] for pure vector Forms), has_inner_raster, effective_dpi, dpi_rating (low_res/acceptable/sharp/oversized), and resource name. Numbers count forms and images together in drawing order: always take numbers from a fresh page_images call.")
             .ro()
             .cmd("edit.edit_text")
             .with(schema(json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 } }), &["doc", "page"])),
-        t("image_edit", "Edit an image", "Change one of a page's images (number from page_images): action move (rect: new full placement box in top-left-origin points, based on page_images.rect), rotate (quarters clockwise, default 1, or degrees: any angle), crop (rect: the part to keep in top-left-origin points; hides the rest with a clipping path and keeps the pixels), crop_pixels (rect: the same, but discards the hidden pixels), flip_horizontal, flip_vertical, replace (path: an image file, drawn in the same place) or delete. Undoable. The selected image crop transforms with its pixels, isolating shared path scopes while retaining neighboring painting. Text-outline clips return a clear error. Rotation/flip use the visible centre. Form artwork supports move/resize/rotate/flip/delete as a group; replace and image_save only support raster images.")
+        t("image_edit", "Edit an image", "Change one of a page's images (number from page_images): action move (rect: new full placement box in top-left-origin points), rotate (quarters clockwise, default 1, or degrees: any angle), crop (rect: part to keep, non-destructive clip), crop_pixels (rect: discards hidden pixels), flip_horizontal, flip_vertical, replace (path: an image file; works on direct rasters and single-image Form XObjects), opacity (opacity: 0..1), duplicate (dx, dy in top-left-origin points, default 18), border (width in pt, optional color hex/name/[r,g,b]), adjust (brightness, contrast, saturation, exposure, sharpen, auto_enhance, greyscale, bw_sauvola, invert, remove_white_bg, bg_tolerance, bg_feather, bg_border_flood, corner_radius_pct, target_max_dpi), or delete. Undoable.")
             .cmd("edit.edit_text")
             .with(schema(
                 json!({
                     "doc": doc(),
                     "page": { "type": "integer", "minimum": 1 },
                     "image": { "type": "integer", "minimum": 1 },
-                    "action": { "type": "string", "enum": ["move", "rotate", "flip_horizontal", "flip_vertical", "replace", "delete", "crop", "crop_pixels"] },
+                    "action": { "type": "string", "enum": ["move", "rotate", "flip_horizontal", "flip_vertical", "replace", "delete", "crop", "crop_pixels", "opacity", "duplicate", "border", "adjust"] },
                     "degrees": { "type": "number", "description": "rotate: any angle clockwise instead of quarters." },
                     "rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                     "quarters": { "type": "integer" },
                     "path": { "type": "string" },
+                    "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "opacity: target opacity (0..1)." },
+                    "dx": { "type": "number", "description": "duplicate: horizontal offset in points (default 18)." },
+                    "dy": { "type": "number", "description": "duplicate: vertical offset in points downward (default 18)." },
+                    "width": { "type": "number", "minimum": 0.0, "maximum": 200.0, "description": "border: stroke width in points (0 removes border)." },
+                    "color": { "description": "border: hex/named colour string (e.g. '#1e293b') or [r, g, b] array." },
+                    "brightness": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "contrast": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "saturation": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "exposure": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "sharpen": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "auto_enhance": { "type": "boolean" },
+                    "greyscale": { "type": "boolean" },
+                    "bw_sauvola": { "type": "boolean" },
+                    "invert": { "type": "boolean" },
+                    "remove_white_bg": { "type": "boolean" },
+                    "bg_tolerance": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "bg_feather": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "bg_border_flood": { "type": "boolean" },
+                    "corner_radius_pct": { "type": "number", "minimum": 0.0, "maximum": 50.0 },
+                    "target_max_dpi": { "type": "integer", "minimum": 1, "maximum": 2400 },
                 }),
                 &["doc", "page", "image", "action"],
             )),
-        t("image_save", "Save image as", "Write one of a page's raster images (number from page_images; forms are refused) to path: JPEG images unchanged, others as PNG (the extension is added when missing).")
+        t("image_save", "Save image as", "Write one of a page's raster images (direct Image XObject or single-image Form XObject; pure vector Forms are refused) to path: JPEG images unchanged, others as PNG (the extension is added when missing).")
             .destructive()
             .cmd("edit.edit_text")
             .with(schema(json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 }, "image": { "type": "integer", "minimum": 1 }, "path": { "type": "string" } }), &["doc", "page", "image", "path"])),
