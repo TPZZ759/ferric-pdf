@@ -393,9 +393,9 @@
 	Check for updates	Verificar atualizações
 	No check has run yet.	Nenhuma verificação foi executada ainda.
 	Checking for a newer version…	Verificando se há uma versão mais recente…
-	PdfCraft {v} is available.	O PdfCraft {v} está disponível.
+	FerricPDF {v} is available.	O FerricPDF {v} está disponível.
 	You have version {c}. Download the new version from its release page.	Você tem a versão {c}. Baixe a nova versão na página de lançamentos.
-	PdfCraft {c} is up to date.	O PdfCraft {c} está atualizado.
+	FerricPDF {c} is up to date.	O FerricPDF {c} está atualizado.
 	Couldn't check for updates: {e}	Não foi possível verificar atualizações: {e}
 	You have version {c}. All releases are listed at {page}.	Você tem a versão {c}. Todos os lançamentos estão listados em {page}.
 	Asks GitHub for the latest release. Nothing is downloaded or installed automatically.	Consulta o GitHub para obter o lançamento mais recente. Nada é baixado ou instalado automaticamente.
@@ -1643,7 +1643,7 @@
 	Read	Ler
 	Convert	Converter
 	E-Sign	Assinatura eletrônica
-	Welcome to PdfCraft	Bem-vindo ao PdfCraft
+	Welcome to FerricPDF	Bem-vindo ao FerricPDF
 	An open-source PDF workbench — local, private, and scriptable.	Uma bancada de trabalho de PDF de código aberto — local, privada e programável.
 	Recommended tools	Ferramentas recomendadas
 	Use now	Usar agora
@@ -1678,15 +1678,10 @@
 	Split document…	Dividir documento…
 	Number pages…	Numerar páginas…
 	Keyboard shortcuts	Atalhos de teclado
-	Join the ArtCraft Discord	Entrar no Discord do ArtCraft
-	Join the ArtCraft community	Entrar na comunidade ArtCraft
 	Get help, share feedback and follow development on Discord.	Obtenha ajuda, compartilhe comentários e acompanhe o desenvolvimento no Discord.
-	Join our Discord	Entrar em nosso Discord
-	PdfCraft web page	Página da Web do PdfCraft
-	PdfCraft on GitHub	PdfCraft no GitHub
-	ArtCraft website	Site do ArtCraft
+	FerricPDF on GitHub	FerricPDF no GitHub
 	Check for updates…	Verificar atualizações…
-	About PdfCraft	Sobre o PdfCraft
+	About FerricPDF	Sobre o FerricPDF
 	JavaScript console…	Console JavaScript…
 	Document JavaScripts…	JavaScripts do documento…
 	Recognize text…	Reconhecer texto…
@@ -2429,3 +2424,6 @@ animation effects	Off	Desativados
 	Alt-click selects artwork that covers the whole page.	Alt+clique seleciona a arte que cobre a página inteira.
 	Shown in {font}: the document's font doesn't have these characters.	Exibido em {font}: a fonte do documento não tem estes caracteres.
 	Approximate preview: this text can't be set in the document's fonts.	Prévia aproximada: este texto não pode ser composto nas fontes do documento.
+	Releases & downloads	Versões e downloads
+	Report an issue	Relatar um problema
+	Upstream PdfCraft	Projeto original PdfCraft

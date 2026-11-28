@@ -565,7 +565,7 @@ impl IInitializeWithStream_Impl for PdfCraftPreviewHandler_Impl {
                         inner.pdf_bytes = None;
                         inner.source_path = None;
                         inner.load_error = Some(
-                            "This PDF is larger than 256 MB for inline preview.\nDouble-click the attachment to open it in PdfCraft.".to_owned(),
+                            "This PDF is larger than 256 MB for inline preview.\nDouble-click the attachment to open it in FerricPDF.".to_owned(),
                         );
                     }
                     Ok(())
@@ -603,7 +603,7 @@ impl IInitializeWithFile_Impl for PdfCraftPreviewHandler_Impl {
                     inner.pdf_bytes = None;
                     inner.source_path = Some(path);
                     inner.load_error =
-                        Some("This PDF is larger than 256 MB for inline preview.\nDouble-click the attachment to open it in PdfCraft.".to_owned());
+                        Some("This PDF is larger than 256 MB for inline preview.\nDouble-click the attachment to open it in FerricPDF.".to_owned());
                 }
                 return Ok(());
             }
@@ -757,7 +757,7 @@ impl IPreviewHandler_Impl for PdfCraftPreviewHandler_Impl {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     WND_CLASS_NAME,
-                    w!("PdfCraft Preview"),
+                    w!("FerricPDF Preview"),
                     WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_VSCROLL | WS_HSCROLL,
                     rect.left,
                     rect.top,
@@ -1179,7 +1179,7 @@ fn open_current_pdf_in_pdfcraft(hwnd: HWND, state: &RefCell<WindowState>) {
     let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let dll_dir = current_dll_dir();
     let Some(exe) = resolve_pdfcraft_exe(dll_dir.as_deref(), local_app.as_deref()) else {
-        show_toast(hwnd, state, "Could not locate pdfcraft.exe");
+        show_toast(hwnd, state, "Could not locate ferricpdf.exe");
         return;
     };
 
@@ -1190,13 +1190,13 @@ fn open_current_pdf_in_pdfcraft(hwnd: HWND, state: &RefCell<WindowState>) {
     };
 
     let Ok(pdf_path) = launch_target else {
-        show_toast(hwnd, state, "Unable to prepare PDF for PdfCraft");
+        show_toast(hwnd, state, "Unable to prepare PDF for FerricPDF");
         return;
     };
 
     match std::process::Command::new(&exe).arg(&pdf_path).spawn() {
-        Ok(_) => show_toast(hwnd, state, "Opened in PdfCraft"),
-        Err(_) => show_toast(hwnd, state, "Failed to launch PdfCraft"),
+        Ok(_) => show_toast(hwnd, state, "Opened in FerricPDF"),
+        Err(_) => show_toast(hwnd, state, "Failed to launch FerricPDF"),
     }
 }
 

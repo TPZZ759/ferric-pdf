@@ -18,7 +18,7 @@ use std::time::Duration;
 use pdfcraft_ui_egui::updates::{DEFAULT_REPO, Release};
 
 /// Default Windows portable zip filename published by `.github/workflows/windows-portable-release.yml`.
-pub const WINDOWS_PORTABLE_ZIP: &str = "PdfCraft-windows-x64-portable.zip";
+pub const WINDOWS_PORTABLE_ZIP: &str = "FerricPDF-windows-x64-portable.zip";
 
 /// Checksums manifest published beside the portable zip.
 pub const SHA256SUMS_FILE: &str = "SHA256SUMS.txt";
@@ -739,9 +739,12 @@ if (Test-Path -LiteralPath $ExtractDir) {{
 }}
 Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
 
-$srcApp = Join-Path $ExtractDir 'pdfcraft.exe'
+$srcApp = Join-Path $ExtractDir 'ferricpdf.exe'
 if (-not (Test-Path -LiteralPath $srcApp)) {{
-    throw "Extracted update archive is missing pdfcraft.exe"
+    $altApp = Join-Path $ExtractDir 'pdfcraft.exe'
+    if (Test-Path -LiteralPath $altApp) {{ $srcApp = $altApp }} else {{
+        throw "Extracted update archive is missing ferricpdf.exe"
+    }}
 }}
 
 # Defense-in-depth: re-verify extracted binaries listed in SHA256SUMS.txt.
@@ -753,7 +756,7 @@ if (Test-Path -LiteralPath $SumsPath) {{
         if ($parts.Count -ne 2) {{ continue }}
         $expectedHash = $parts[0].Trim().ToLowerInvariant()
         $relName = $parts[1].Trim().TrimStart('*')
-        if ($relName -in @('pdfcraft.exe', 'pdfcraft-cli.exe', 'pdfcraft-preview.dll')) {{
+        if ($relName -in @('ferricpdf.exe', 'ferricpdf-cli.exe', 'ferricpdf-preview.dll', 'pdfcraft.exe', 'pdfcraft-cli.exe', 'pdfcraft-preview.dll')) {{
             $candidate = Join-Path $ExtractDir $relName
             if (Test-Path -LiteralPath $candidate) {{
                 $actualHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -796,21 +799,25 @@ function Swap-Binary([string]$src, [string]$dst, [switch]$AllowRenameFallback) {
 }}
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-$dstApp = Join-Path $InstallDir 'pdfcraft.exe'
-$dstCli = Join-Path $InstallDir 'pdfcraft-cli.exe'
-$dstPreview = Join-Path $InstallDir 'pdfcraft-preview.dll'
+$dstApp = Join-Path $InstallDir 'ferricpdf.exe'
+$dstCli = Join-Path $InstallDir 'ferricpdf-cli.exe'
+$dstPreview = Join-Path $InstallDir 'ferricpdf-preview.dll'
 
 [void](Swap-Binary $srcApp $dstApp)
-[void](Swap-Binary (Join-Path $ExtractDir 'pdfcraft-cli.exe') $dstCli)
+[void](Swap-Binary (Join-Path $ExtractDir 'ferricpdf-cli.exe') $dstCli)
 
-$srcPreview = Join-Path $ExtractDir 'pdfcraft-preview.dll'
+$srcPreview = Join-Path $ExtractDir 'ferricpdf-preview.dll'
+if (-not (Test-Path -LiteralPath $srcPreview)) {{
+    $altPreview = Join-Path $ExtractDir 'pdfcraft-preview.dll'
+    if (Test-Path -LiteralPath $altPreview) {{ $srcPreview = $altPreview }}
+}}
 if (-not (Test-Path -LiteralPath $srcPreview)) {{
     $altPreview = Join-Path $ExtractDir 'pdfcraft_preview.dll'
     if (Test-Path -LiteralPath $altPreview) {{ $srcPreview = $altPreview }}
 }}
 $previewUpdated = Swap-Binary $srcPreview $dstPreview -AllowRenameFallback
 
-foreach ($meta in @('BUILD-INFO.txt', 'install-windows.ps1', 'LAUNCH-PDFCRAFT.cmd')) {{
+foreach ($meta in @('BUILD-INFO.txt', 'install-windows.ps1', 'LAUNCH-FERRICPDF.cmd')) {{
     $srcMeta = Join-Path $ExtractDir $meta
     if (Test-Path -LiteralPath $srcMeta) {{
         Copy-Item -LiteralPath $srcMeta -Destination (Join-Path $InstallDir $meta) -Force
@@ -824,7 +831,7 @@ if (Test-Path -LiteralPath $srcModels) {{
     Copy-Item -Path (Join-Path $srcModels '*') -Destination $dstModels -Recurse -Force
 }}
 
-# 4. Re-register pdfcraft-preview.dll COM handlers in HKCU (PreviewHandler + ThumbnailProvider).
+# 4. Re-register ferricpdf-preview.dll COM handlers in HKCU (PreviewHandler + ThumbnailProvider).
 if ($previewUpdated -and (Test-Path -LiteralPath $dstPreview)) {{
     function Set-RegString([string]$subPath, [string]$name, [string]$value) {{
         $full = Join-Path 'HKCU:\Software' $subPath
@@ -841,27 +848,27 @@ if ($previewUpdated -and (Test-Path -LiteralPath $dstPreview)) {{
         New-ItemProperty -Path $full -Name $name -Value $value -PropertyType DWord -Force | Out-Null
     }}
 
-    Set-RegString 'Classes\CLSID\{PREVIEW_HANDLER_CLSID}' '' 'PdfCraft PDF Previewer'
-    Set-RegString 'Classes\CLSID\{PREVIEW_HANDLER_CLSID}' 'DisplayName' 'PdfCraft PDF Previewer'
+    Set-RegString 'Classes\CLSID\{PREVIEW_HANDLER_CLSID}' '' 'FerricPDF Previewer'
+    Set-RegString 'Classes\CLSID\{PREVIEW_HANDLER_CLSID}' 'DisplayName' 'FerricPDF Previewer'
     Set-RegString 'Classes\CLSID\{PREVIEW_HANDLER_CLSID}' 'AppID' '{PREVHOST64_APPID}'
     Set-RegDword 'Classes\CLSID\{PREVIEW_HANDLER_CLSID}' 'EnablePreviewHandler' 1
     Set-RegString 'Classes\CLSID\{PREVIEW_HANDLER_CLSID}\InprocServer32' '' $dstPreview
     Set-RegString 'Classes\CLSID\{PREVIEW_HANDLER_CLSID}\InprocServer32' 'ThreadingModel' 'Apartment'
-    Set-RegString 'Microsoft\Windows\CurrentVersion\PreviewHandlers' '{PREVIEW_HANDLER_CLSID}' 'PdfCraft PDF Previewer'
+    Set-RegString 'Microsoft\Windows\CurrentVersion\PreviewHandlers' '{PREVIEW_HANDLER_CLSID}' 'FerricPDF Previewer'
     Set-RegString 'Classes\.pdf\shellex\{PREVIEW_HANDLER_SHELL_GUID}' '' '{PREVIEW_HANDLER_CLSID}'
 
-    Set-RegString 'Classes\CLSID\{THUMBNAIL_PROVIDER_CLSID}' '' 'PdfCraft PDF Thumbnail Provider'
+    Set-RegString 'Classes\CLSID\{THUMBNAIL_PROVIDER_CLSID}' '' 'FerricPDF Thumbnail Provider'
     Set-RegString 'Classes\CLSID\{THUMBNAIL_PROVIDER_CLSID}\InprocServer32' '' $dstPreview
     Set-RegString 'Classes\CLSID\{THUMBNAIL_PROVIDER_CLSID}\InprocServer32' 'ThreadingModel' 'Apartment'
     Set-RegString 'Classes\.pdf\ShellEx\{THUMBNAIL_PROVIDER_SHELL_GUID}' '' '{THUMBNAIL_PROVIDER_CLSID}'
 
     try {{
-        Add-Type -Namespace PdfCraftUpdater -Name ShellNotify -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, System.IntPtr a, System.IntPtr b);'
-        [PdfCraftUpdater.ShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+        Add-Type -Namespace FerricPdfUpdater -Name ShellNotify -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, System.IntPtr a, System.IntPtr b);'
+        [FerricPdfUpdater.ShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
     }} catch {{}}
 }}
 
-# 5. Relaunch the updated PdfCraft executable and clean up staging.
+# 5. Relaunch the updated FerricPDF executable and clean up staging.
 Start-Process -FilePath $dstApp -WorkingDirectory $InstallDir
 Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
 "#
@@ -951,40 +958,40 @@ E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855 *./pdfcraft.exe
 
     #[test]
     fn gh_and_api_release_parsers_validate_urls_and_assets() {
-        let repo = "TPZZ759/rust-pdf-editor";
+        let repo = "TPZZ759/ferric-pdf";
         let gh_json = r#"{
-            "tagName": "dev-20261124-a1b2c3d4e",
-            "url": "https://github.com/TPZZ759/rust-pdf-editor/releases/tag/dev-20261124-a1b2c3d4e",
+            "tagName": "v1.0.0",
+            "url": "https://github.com/TPZZ759/ferric-pdf/releases/tag/v1.0.0",
             "assets": [
-                {"name": "PdfCraft-windows-x64-portable.zip", "url": "https://github.com/TPZZ759/rust-pdf-editor/releases/download/dev-20261124-a1b2c3d4e/PdfCraft-windows-x64-portable.zip"},
-                {"name": "SHA256SUMS.txt", "url": "https://github.com/TPZZ759/rust-pdf-editor/releases/download/dev-20261124-a1b2c3d4e/SHA256SUMS.txt"}
+                {"name": "FerricPDF-windows-x64-portable.zip", "url": "https://github.com/TPZZ759/ferric-pdf/releases/download/v1.0.0/FerricPDF-windows-x64-portable.zip"},
+                {"name": "SHA256SUMS.txt", "url": "https://github.com/TPZZ759/ferric-pdf/releases/download/v1.0.0/SHA256SUMS.txt"}
             ]
         }"#;
         let parsed = parse_gh_release_json(gh_json, repo).unwrap();
-        assert_eq!(parsed.release.version, "dev-20261124-a1b2c3d4e");
-        assert_eq!(parsed.release.url, "https://github.com/TPZZ759/rust-pdf-editor/releases/tag/dev-20261124-a1b2c3d4e");
+        assert_eq!(parsed.release.version, "v1.0.0");
+        assert_eq!(parsed.release.url, "https://github.com/TPZZ759/ferric-pdf/releases/tag/v1.0.0");
         assert_eq!(parsed.assets.len(), 2);
         assert_eq!(select_windows_zip_asset(&parsed.assets).map(|a| a.name.as_str()), Some(WINDOWS_PORTABLE_ZIP));
 
         // Untrusted redirect URL falls back to canonical releases page.
-        let evil_api = r#"{"tag_name":"v0.9.0","html_url":"https://evil.example/phish","assets":[]}"#;
+        let evil_api = r#"{"tag_name":"v1.1.0","html_url":"https://evil.example/phish","assets":[]}"#;
         let api_parsed = parse_api_release_json(evil_api, repo).unwrap();
         assert_eq!(api_parsed.release.url, releases_page_for(repo));
     }
 
     #[test]
     fn repo_and_build_info_validation() {
-        assert!(validate_repo("TPZZ759/rust-pdf-editor"));
+        assert!(validate_repo("TPZZ759/ferric-pdf"));
         assert!(validate_repo("org-1/repo_2.rs"));
         for bad in ["", "no-slash", "a/b/c", "../evil", "owner/..", "owner/repo;whoami", "owner/repo with space"] {
             assert!(!validate_repo(bad), "should reject {bad:?}");
         }
 
-        let info = "Repository:   TPZZ759/rust-pdf-editor\nTag:          dev-20261124-a1b2c3d4e\n";
-        assert_eq!(parse_build_info_tag(info).as_deref(), Some("dev-20261124-a1b2c3d4e"));
+        let info = "Repository:   TPZZ759/ferric-pdf\nTag:          v1.0.0\n";
+        assert_eq!(parse_build_info_tag(info).as_deref(), Some("v1.0.0"));
         assert_eq!(parse_build_info_tag("No tag line here"), None);
 
-        assert!(is_allowed_download_url("https://github.com/TPZZ759/rust-pdf-editor/releases/download/v1/a.zip"));
+        assert!(is_allowed_download_url("https://github.com/TPZZ759/ferric-pdf/releases/download/v1.0.0/a.zip"));
         assert!(is_allowed_download_url("https://objects.githubusercontent.com/abc"));
         assert!(!is_allowed_download_url("http://github.com/insecure"));
         assert!(!is_allowed_download_url("https://evil.example/a.zip"));
@@ -994,15 +1001,15 @@ E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855 *./pdfcraft.exe
     fn windows_update_script_escapes_paths_and_includes_preview_reregistration() {
         let script = build_windows_update_script(
             4242,
-            Path::new(r"C:\Temp\O'Brien $test\PdfCraft-windows-x64-portable.zip"),
-            Path::new(r"C:\Users\V\AppData\Local\Programs\PdfCraftDev"),
+            Path::new(r"C:\Temp\O'Brien $test\FerricPDF-windows-x64-portable.zip"),
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\FerricPDF"),
             Path::new(r"C:\Temp\O'Brien $test"),
             Path::new(r"C:\Temp\O'Brien $test\SHA256SUMS.txt"),
         )
         .unwrap();
         assert!(script.contains("$TargetPid = 4242"));
         // Single-quoted PowerShell literal doubles apostrophe and keeps `$test` unexpanded.
-        assert!(script.contains(r"'C:\Temp\O''Brien $test\PdfCraft-windows-x64-portable.zip'"));
+        assert!(script.contains(r"'C:\Temp\O''Brien $test\FerricPDF-windows-x64-portable.zip'"));
         assert!(script.contains(PREVIEW_HANDLER_CLSID));
         assert!(script.contains(THUMBNAIL_PROVIDER_CLSID));
         assert!(script.contains("Start-Process -FilePath $dstApp"));

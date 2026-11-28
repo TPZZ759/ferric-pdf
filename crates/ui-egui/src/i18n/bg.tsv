@@ -439,9 +439,9 @@
 	Check for updates	Провери за актуализации
 	No check has run yet.	Още не е извършвана проверка.
 	Checking for a newer version…	Проверка за по-нова версия…
-	PdfCraft {v} is available.	Налична е PdfCraft {v}.
+	FerricPDF {v} is available.	Налична е FerricPDF {v}.
 	You have version {c}. Download the new version from its release page.	Имате версия {c}. Изтеглете новата версия от страницата на изданието.
-	PdfCraft {c} is up to date.	PdfCraft {c} е актуална.
+	FerricPDF {c} is up to date.	FerricPDF {c} е актуална.
 	Couldn't check for updates: {e}	Неуспешна проверка за актуализации: {e}
 	You have version {c}. All releases are listed at {page}.	Имате версия {c}. Всички издания са изброени на {page}.
 	Asks GitHub for the latest release. Nothing is downloaded or installed automatically.	Запитва GitHub за най-новото издание. Нищо не се изтегля и не се инсталира автоматично.
@@ -1771,7 +1771,7 @@
 	Read	Четене
 	Convert	Конвертиране
 	E-Sign	Е-подпис
-	Welcome to PdfCraft	Добре дошли в PdfCraft
+	Welcome to FerricPDF	Добре дошли в FerricPDF
 	An open-source PDF workbench — local, private, and scriptable.	PDF работна среда с отворен код — локална, поверителна и програмируема.
 	Recommended tools	Препоръчани инструменти
 	Use now	Използвай сега
@@ -1806,15 +1806,10 @@
 	Split document…	Раздели документа…
 	Number pages…	Номерирай страниците…
 	Keyboard shortcuts	Клавишни комбинации
-	Join the ArtCraft Discord	Присъедини се към ArtCraft в Discord
-	Join the ArtCraft community	Присъедини се към общността на ArtCraft
 	Get help, share feedback and follow development on Discord.	Получете помощ, споделете мнение и следете разработката в Discord.
-	Join our Discord	Присъедини се към нашия Discord
-	PdfCraft web page	Уебстраница на PdfCraft
-	PdfCraft on GitHub	PdfCraft в GitHub
-	ArtCraft website	Уебсайт на ArtCraft
+	FerricPDF on GitHub	FerricPDF в GitHub
 	Check for updates…	Провери за актуализации…
-	About PdfCraft	За PdfCraft
+	About FerricPDF	За FerricPDF
 	JavaScript console…	JavaScript конзола…
 	Document JavaScripts…	JavaScript на документа…
 	Recognize text…	Разпознай текст…
@@ -2378,3 +2373,6 @@ animation effects	Off	Изключени
 	Alt-click selects artwork that covers the whole page.	Щракнете с Alt, за да изберете графика, която покрива цялата страница.
 	Shown in {font}: the document's font doesn't have these characters.	Показано с {font}: шрифтът на документа няма тези знаци.
 	Approximate preview: this text can't be set in the document's fonts.	Приблизителен преглед: този текст не може да бъде изписан с шрифтовете на документа.
+	Releases & downloads	Издания и изтегляния
+	Report an issue	Съобщете за проблем
+	Upstream PdfCraft	Изходен проект PdfCraft

@@ -13,11 +13,11 @@ fn main() {
         return;
     }
     let mut res = winresource::WindowsResource::new();
-    res.set("ProductName", "PdfCraft")
-        .set("FileDescription", "PdfCraft command-line tool")
-        .set("LegalCopyright", "Copyright (c) the PdfCraft contributors. MIT OR Apache-2.0.")
-        .set("OriginalFilename", "pdfcraft-cli.exe")
-        .set("InternalName", "pdfcraft-cli");
+    res.set("ProductName", "FerricPDF")
+        .set("FileDescription", "FerricPDF command-line tool and MCP server")
+        .set("LegalCopyright", "Copyright (c) FerricPDF & PdfCraft contributors. MIT OR Apache-2.0.")
+        .set("OriginalFilename", "ferricpdf-cli.exe")
+        .set("InternalName", "ferricpdf-cli");
     if let Err(e) = res.compile() {
         if std::env::var_os("PDFCRAFT_REQUIRE_WINRES").is_some() {
             println!("cargo::error=embedding Windows resources failed: {e}");

@@ -89,7 +89,7 @@ fn write_private(path: &Path, text: &str) {
 }
 
 fn ui(control: &Path, method: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli")).arg("ui").arg("--control").arg(control).arg(method).output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli")).arg("ui").arg("--control").arg(control).arg(method).output().unwrap()
 }
 
 fn assert_refused(o: &Output, received: &str, expect: &str) {
@@ -121,7 +121,7 @@ fn a_control_file_of_your_own_works_without_a_writable_temp_folder() {
     let control = dir.join("pc.json");
     write_private(&control, &control_json(spy.port));
     let missing = dir.join("no-such-temp-folder");
-    let o = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+    let o = Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli"))
         .env("TMPDIR", &missing)
         .arg("ui")
         .arg("--control")

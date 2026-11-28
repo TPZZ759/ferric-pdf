@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 /// Run `pdfcraft-cli mcp <flags>` over an initialize request plus `requests` and return the replies to `requests`.
 fn session(flags: &[&str], requests: &[Value]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli"))
         .arg("mcp")
         .args(flags)
         .stdin(Stdio::piped())
@@ -40,7 +40,7 @@ fn listed_tools(flags: &[&str]) -> Vec<String> {
 #[test]
 fn mcp_rejects_unknown_options_before_starting_the_server() {
     for option in ["--totally-bogus-flag", "--rot", "--root=."] {
-        let out = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli")).args(["mcp", option]).output().expect("run CLI");
+        let out = Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli")).args(["mcp", option]).output().expect("run CLI");
 
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "mcp {option} unexpectedly succeeded");
@@ -67,11 +67,11 @@ fn compact_flag_shortens_the_tool_list() {
 
 #[test]
 fn install_mcp_print_and_safe_config_merge_work() {
-    let out = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli")).args(["install-mcp", "--target", "print"]).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli")).args(["install-mcp", "--target", "print"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(printed["mcpServers"]["pdfcraft"]["command"].as_str().is_some_and(|s| !s.is_empty()));
-    assert_eq!(printed["mcpServers"]["pdfcraft"]["args"], json!(["mcp", "--compact"]));
+    assert!(printed["mcpServers"]["ferricpdf"]["command"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(printed["mcpServers"]["ferricpdf"]["args"], json!(["mcp", "--compact"]));
 
     // Safe merge into an existing config file preserves unrelated servers and respects --dry-run.
     let dir = std::env::temp_dir().join(format!("pdfcraft-cli-install-mcp-{}", std::process::id()));
@@ -81,7 +81,7 @@ fn install_mcp_print_and_safe_config_merge_work() {
     let original = r#"{ "mcpServers": { "other": { "command": "other-bin" } } }"#;
     std::fs::write(&cfg, original).unwrap();
 
-    let dry = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+    let dry = Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli"))
         .args(["install-mcp", "--target", "antigravity", "--config"])
         .arg(&cfg)
         .arg("--dry-run")
@@ -91,11 +91,11 @@ fn install_mcp_print_and_safe_config_merge_work() {
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original, "--dry-run must not modify file");
 
     let applied =
-        Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli")).args(["install-mcp", "--target", "antigravity", "--config"]).arg(&cfg).output().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli")).args(["install-mcp", "--target", "antigravity", "--config"]).arg(&cfg).output().unwrap();
     assert!(applied.status.success(), "{}", String::from_utf8_lossy(&applied.stderr));
     let merged: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
     assert_eq!(merged["mcpServers"]["other"]["command"], "other-bin");
-    assert_eq!(merged["mcpServers"]["pdfcraft"]["args"], json!(["mcp", "--compact"]));
+    assert_eq!(merged["mcpServers"]["ferricpdf"]["args"], json!(["mcp", "--compact"]));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -134,7 +134,7 @@ fn cli_search_folder_extract_tables_and_batch_scan_work_end_to_end() {
     std::fs::write(&sample_pdf, &pdf).unwrap();
 
     // 1. search-folder --json
-    let search = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+    let search = Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli"))
         .args(["search-folder"])
         .arg(&in_dir)
         .args(["acme", "--json", "--max-matches", "10"])
@@ -146,7 +146,7 @@ fn cli_search_folder_extract_tables_and_batch_scan_work_end_to_end() {
     assert_eq!(search_json["matches"][0]["page"], 1);
 
     // 2. extract-tables --pages 1 --format csv / markdown / json
-    let csv = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+    let csv = Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli"))
         .args(["extract-tables"])
         .arg(&sample_pdf)
         .args(["--pages", "1", "--format", "csv"])
@@ -158,12 +158,12 @@ fn cli_search_folder_extract_tables_and_batch_scan_work_end_to_end() {
     assert!(csv_str.contains("ACME Corp,$99.50\n"), "{csv_str}");
 
     let md =
-        Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli")).args(["extract-tables"]).arg(&sample_pdf).args(["--format", "markdown"]).output().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli")).args(["extract-tables"]).arg(&sample_pdf).args(["--format", "markdown"]).output().unwrap();
     assert!(md.status.success(), "{}", String::from_utf8_lossy(&md.stderr));
     assert!(String::from_utf8_lossy(&md.stdout).contains("| ACME Corp | $99.50 |"));
 
     // 3. batch-scan --bw --deskew --json (headless without requiring external OCR model downloads)
-    let batch = Command::new(env!("CARGO_BIN_EXE_pdfcraft-cli"))
+    let batch = Command::new(env!("CARGO_BIN_EXE_ferricpdf-cli"))
         .args(["batch-scan"])
         .arg(&in_dir)
         .arg(&out_dir)

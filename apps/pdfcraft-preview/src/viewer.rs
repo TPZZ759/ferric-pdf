@@ -510,22 +510,22 @@ pub fn render_cover_thumbnail(bytes: Arc<Vec<u8>>, max_edge: u32) -> Option<Bgra
     Some(BgraBitmap { width: rendered.width, height: rendered.height, bgra })
 }
 
-/// Resolve the installed `pdfcraft.exe` binary next to `pdfcraft-preview.dll` or in `%LOCALAPPDATA%\Programs\PdfCraftDev\`.
+/// Resolve the installed `ferricpdf.exe` binary next to `ferricpdf-preview.dll` or in `%LOCALAPPDATA%\Programs\FerricPDF\` (with legacy fallback).
 pub fn resolve_pdfcraft_exe(dll_dir: Option<&Path>, local_app_data: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = dll_dir {
-        let sibling = dir.join("pdfcraft.exe");
-        if sibling.is_file() {
-            return Some(sibling);
+        for exe in ["ferricpdf.exe", "pdfcraft.exe"] {
+            let sibling = dir.join(exe);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
         }
     }
     if let Some(local) = local_app_data {
-        let dev_path = local.join("Programs").join("PdfCraftDev").join("pdfcraft.exe");
-        if dev_path.is_file() {
-            return Some(dev_path);
-        }
-        let prod_path = local.join("Programs").join("PdfCraft").join("pdfcraft.exe");
-        if prod_path.is_file() {
-            return Some(prod_path);
+        for (folder, exe) in [("FerricPDF", "ferricpdf.exe"), ("PdfCraftDev", "pdfcraft.exe"), ("PdfCraft", "pdfcraft.exe")] {
+            let path = local.join("Programs").join(folder).join(exe);
+            if path.is_file() {
+                return Some(path);
+            }
         }
     }
     None
@@ -1457,9 +1457,9 @@ impl PreviewSession {
         let pct = (self.zoom * 100.0).round() as i32;
         let compact = self.viewport_w < self.dpi.px(560);
 
-        // Pin primary "Open in PdfCraft" button on the right.
-        let open_label = if compact { "Open" } else { "Open in PdfCraft" };
-        let open_w = if compact { self.dpi.px(48) } else { self.dpi.px(116) };
+        // Pin primary "Open in FerricPDF" button on the right.
+        let open_label = if compact { "Open" } else { "Open in FerricPDF" };
+        let open_w = if compact { self.dpi.px(48) } else { self.dpi.px(122) };
         let open_right = (self.viewport_w - pad_x).max(pad_x);
         let open_left = (open_right - open_w).max(pad_x);
         let open_rect = UiRect::new(open_left, btn_top, open_right, btn_bottom);
@@ -2049,7 +2049,7 @@ mod tests {
 
         let open_btn = tb.buttons.iter().find(|b| b.action == ToolbarAction::OpenInPdfCraft).expect("Open button");
         assert!(open_btn.primary);
-        assert_eq!(open_btn.label, "Open in PdfCraft");
+        assert_eq!(open_btn.label, "Open in FerricPDF");
         assert_eq!(tb.hit_test(open_btn.rect.left + 2, open_btn.rect.top + 2), Some(ToolbarAction::OpenInPdfCraft));
 
         // Search bar hit test
@@ -2081,16 +2081,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_base);
         let dll_dir = temp_base.join("dll");
         let local_app = temp_base.join("local");
-        let dev_dir = local_app.join("Programs").join("PdfCraftDev");
+        let app_dir = local_app.join("Programs").join("FerricPDF");
         std::fs::create_dir_all(&dll_dir).expect("mkdir dll");
-        std::fs::create_dir_all(&dev_dir).expect("mkdir dev");
+        std::fs::create_dir_all(&app_dir).expect("mkdir app");
 
-        let dev_exe = dev_dir.join("pdfcraft.exe");
-        std::fs::write(&dev_exe, b"exe").expect("write dev exe");
-        assert_eq!(resolve_pdfcraft_exe(Some(&dll_dir), Some(&local_app)), Some(dev_exe.clone()));
+        let app_exe = app_dir.join("ferricpdf.exe");
+        std::fs::write(&app_exe, b"exe").expect("write app exe");
+        assert_eq!(resolve_pdfcraft_exe(Some(&dll_dir), Some(&local_app)), Some(app_exe.clone()));
 
         // Sibling next to DLL takes priority over LocalAppData.
-        let sibling_exe = dll_dir.join("pdfcraft.exe");
+        let sibling_exe = dll_dir.join("ferricpdf.exe");
         std::fs::write(&sibling_exe, b"exe").expect("write sibling exe");
         assert_eq!(resolve_pdfcraft_exe(Some(&dll_dir), Some(&local_app)), Some(sibling_exe));
 

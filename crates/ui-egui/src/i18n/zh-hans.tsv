@@ -445,9 +445,9 @@
 	Check for updates	检查更新
 	No check has run yet.	尚未运行检查。
 	Checking for a newer version…	正在检查新版本…
-	PdfCraft {v} is available.	PdfCraft {v} 可用。
+	FerricPDF {v} is available.	FerricPDF {v} 可用。
 	You have version {c}. Download the new version from its release page.	当前版本为 {c}。请从其发布页面下载新版本。
-	PdfCraft {c} is up to date.	PdfCraft {c} 已是最新。
+	FerricPDF {c} is up to date.	FerricPDF {c} 已是最新。
 	Couldn't check for updates: {e}	无法检查更新：{e}
 	You have version {c}. All releases are listed at {page}.	当前版本为 {c}。所有版本列在 {page}。
 	Asks GitHub for the latest release. Nothing is downloaded or installed automatically.	向 GitHub 查询最新版本。不会自动下载或安装任何内容。
@@ -1778,7 +1778,7 @@
 	Read	阅读
 	Convert	转换
 	E-Sign	电子签名
-	Welcome to PdfCraft	欢迎使用 PdfCraft
+	Welcome to FerricPDF	欢迎使用 FerricPDF
 	An open-source PDF workbench — local, private, and scriptable.	开源 PDF 工作台——本地、私密、可编写脚本。
 	Recommended tools	推荐工具
 	Use now	立即使用
@@ -1813,15 +1813,10 @@
 	Split document…	拆分文档…
 	Number pages…	页面编号…
 	Keyboard shortcuts	键盘快捷键
-	Join the ArtCraft Discord	加入 ArtCraft Discord
-	Join the ArtCraft community	加入 ArtCraft 社区
 	Get help, share feedback and follow development on Discord.	在 Discord 上获取帮助、分享反馈并关注开发动态。
-	Join our Discord	加入我们的 Discord
-	PdfCraft web page	PdfCraft 网页
-	PdfCraft on GitHub	GitHub 上的 PdfCraft
-	ArtCraft website	ArtCraft 官网
+	FerricPDF on GitHub	GitHub 上的 FerricPDF
 	Check for updates…	检查更新…
-	About PdfCraft	关于 PdfCraft
+	About FerricPDF	关于 FerricPDF
 	JavaScript console…	JavaScript 控制台…
 	Document JavaScripts…	文档 JavaScript…
 	Recognize text…	识别文本…
@@ -2379,3 +2374,6 @@ animation effects	Off	关
 	Alt-click selects artwork that covers the whole page.	按住 Alt 单击可选择覆盖整页的图稿。
 	Shown in {font}: the document's font doesn't have these characters.	以 {font} 显示：文档的字体中没有这些字符。
 	Approximate preview: this text can't be set in the document's fonts.	近似预览：无法用文档的字体排出此文本。
+	Releases & downloads	版本与下载
+	Report an issue	报告问题
+	Upstream PdfCraft	上游项目 PdfCraft

@@ -1,29 +1,29 @@
-# PdfCraft AI Connectors (Claude Desktop, Claude Code & Antigravity)
+# FerricPDF AI Connectors (Claude Desktop, Claude Code & Antigravity)
 
-PdfCraft keeps **zero in-app LLM**. Instead, external AI assistants (Claude Desktop, Claude Code, Google Antigravity, or any MCP client) connect natively to PdfCraft over:
+FerricPDF keeps **zero in-app LLM**. Instead, external AI assistants (Claude Desktop, Claude Code, Google Antigravity, or any MCP client) connect natively to FerricPDF over:
 
-1. **Headless PDF MCP Server (`pdfcraft-cli mcp --compact`)** — newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (no network port opened). Gives agents full offline access to search folders, extract structured tables, inspect/OCR/redact/edit/combine/split/sign PDFs, and render bounded page previews.
-2. **Opt-In Live GUI Bridge (`pdfcraft --ai-bridge`)** — loopback-only (`127.0.0.1`) authenticated TCP channel protected by a per-session 128-bit random token written to a private control file (`%LOCALAPPDATA%\PdfCraft\control.json` on Windows, `$XDG_RUNTIME_DIR/pdfcraft-control.json` on Unix). Lets the agent open files directly in your live PdfCraft window, jump to pages/panels, run commands, capture bounded screenshots, and reload edited documents immediately after `doc_save`.
+1. **Headless PDF MCP Server (`ferricpdf-cli mcp --compact`)** — newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (no network port opened). Gives agents full offline access to search folders, extract structured tables, inspect/OCR/redact/edit/combine/split/sign PDFs, run Image Studio operations, and render bounded page previews.
+2. **Opt-In Live GUI Bridge (`ferricpdf --ai-bridge`)** — loopback-only (`127.0.0.1`) authenticated TCP channel protected by a per-session 128-bit random token written to a private control file (`%LOCALAPPDATA%\FerricPDF\control.json` on Windows, `$XDG_RUNTIME_DIR/ferricpdf-control.json` on Unix). Lets the agent open files directly in your live FerricPDF window, jump to pages/panels, run commands, capture bounded screenshots, and reload edited documents immediately after `doc_save`.
 
 ## 1-Command Setup
 
-Use `pdfcraft-cli install-mcp` to print or safely merge the `pdfcraft` MCP entry into your client config without touching existing servers:
+Use `ferricpdf-cli install-mcp` to print or safely merge the `ferricpdf` MCP entry into your client config without touching existing servers:
 
 ```powershell
 # Preview the config snippet without modifying any file
-pdfcraft-cli install-mcp --target print
+ferricpdf-cli install-mcp --target print
 
 # Install into Claude Desktop (supports --dry-run)
-pdfcraft-cli install-mcp --target claude-desktop
+ferricpdf-cli install-mcp --target claude-desktop
 
 # Install into Claude Code (~/.claude.json)
-pdfcraft-cli install-mcp --target claude-code
+ferricpdf-cli install-mcp --target claude-code
 
 # Install into Google Antigravity (~/.gemini/antigravity/mcp_config.json)
-pdfcraft-cli install-mcp --target antigravity
+ferricpdf-cli install-mcp --target antigravity
 
 # Optional: confine all file operations to one folder
-pdfcraft-cli install-mcp --target antigravity --root "C:\Users\You\Documents\Contracts"
+ferricpdf-cli install-mcp --target antigravity --root "C:\Users\You\Documents\Contracts"
 ```
 
 Ready-to-copy templates are also provided in:
@@ -35,13 +35,13 @@ Ready-to-copy templates are also provided in:
 
 Nothing listens on any port unless you explicitly opt in:
 
-- Launch PdfCraft with `pdfcraft --ai-bridge` (or toggle **Enable local AI agent bridge** in **Settings**).
-- Optionally specify a custom private control file path via `pdfcraft --control <path>` and set `PDFCRAFT_CONTROL_FILE=<path>` (or pass `control_file` to any `gui_*` tool).
-- When PdfCraft is not running with the bridge enabled, `gui_status` cleanly reports `running: false` while all headless PDF tools continue to work normally.
+- Launch FerricPDF with `ferricpdf --ai-bridge` (or toggle **Enable local AI agent bridge** in **Settings**).
+- Optionally specify a custom private control file path via `ferricpdf --control <path>` and set `PDFCRAFT_CONTROL_FILE=<path>` (or pass `control_file` to any `gui_*` tool).
+- When FerricPDF is not running with the bridge enabled, `gui_status` cleanly reports `running: false` while all headless PDF tools continue to work normally.
 
 ## Core MCP Tools (`--compact` mode)
 
-In `--compact` mode, PdfCraft exposes 22 high-signal core tools plus `tool_search` and `tool_call` (which discover and invoke all 100+ PdfCraft automation tools):
+In `--compact` mode, FerricPDF exposes 22 high-signal core tools plus `tool_search` and `tool_call` (which discover and invoke all 178 FerricPDF automation tools):
 
 | Group | Core Tools |
 | --- | --- |
@@ -50,7 +50,7 @@ In `--compact` mode, PdfCraft exposes 22 high-signal core tools plus `tool_searc
 | **Live GUI Navigation** | `gui_status`, `gui_open`, `gui_navigate`, `gui_screenshot`, `gui_reload_active` |
 | **Command & Meta Tools** | `command_list`, `command_run`, `command_batch`, `tool_search`, `tool_call` |
 
-Additional live GUI tools available via `tool_search` / `tool_call` (or directly in full mode): `gui_command`, `gui_inspect`, `gui_click`, `gui_type`.
+Additional live GUI & Image Studio tools available via `tool_search` / `tool_call` (or directly in full mode): `page_images`, `image_edit`, `image_save`, `gui_command`, `gui_inspect`, `gui_click`, `gui_type`.
 
 ## CLI Power Commands
 
@@ -58,14 +58,14 @@ Every AI-interop workflow is also available directly from the terminal:
 
 ```powershell
 # Multi-threaded recursive search across a folder of PDFs
-pdfcraft-cli search-folder "C:\Invoices" "ACME Corp" --json --max-matches 50
+ferricpdf-cli search-folder "C:\Invoices" "ACME Corp" --json --max-matches 50
 
 # Deterministic offline table extraction (JSON, CSV, or Markdown)
-pdfcraft-cli extract-tables invoice.pdf --pages 1-3 --format markdown
-pdfcraft-cli extract-tables statement.pdf --format csv > statement.csv
+ferricpdf-cli extract-tables invoice.pdf --pages 1-3 --format markdown
+ferricpdf-cli extract-tables statement.pdf --format csv > statement.csv
 
 # Headless batch scan enhancement + optional offline OCR
-pdfcraft-cli batch-scan "C:\RawScans" "C:\CleanPDFs" --deskew --bw --ocr --lang auto
+ferricpdf-cli batch-scan "C:\RawScans" "C:\CleanPDFs" --deskew --bw --ocr --lang auto
 ```
 
 ## Security Model

@@ -1,20 +1,20 @@
 ---
-name: pdfcraft-agent
-description: Search folders of PDFs, extract structured tables offline, inspect/OCR/edit/redact/combine PDFs, edit and enhance embedded PDF images, and navigate the live PdfCraft desktop window via MCP and pdfcraft-cli.
+name: ferricpdf-agent
+description: Search folders of PDFs, extract structured tables offline, inspect/OCR/edit/redact/combine PDFs, edit and enhance embedded PDF images, and navigate the live FerricPDF desktop window via MCP and ferricpdf-cli.
 ---
 
-# PdfCraft Agent Skill
+# FerricPDF Agent Skill
 
-Use this skill whenever the user wants to find information across PDF folders, extract tables or text, OCR scanned documents, inspect/enhance/edit embedded PDF images, redact sensitive data, fill forms, reorganize pages, or open and navigate documents live in the PdfCraft desktop app.
+Use this skill whenever the user wants to find information across PDF folders, extract tables or text, OCR scanned documents, inspect/enhance/edit embedded PDF images, redact sensitive data, fill forms, reorganize pages, or open and navigate documents live in the FerricPDF desktop app.
 
 ## Prerequisites
 
-- The `pdfcraft` MCP server is connected (`pdfcraft-cli mcp --compact`).
-- For live desktop window navigation (`gui_*` tools), the user's PdfCraft app should be running with `--ai-bridge` (or **Settings ▸ Local AI agent bridge** enabled). Always call `gui_status` before assuming the GUI is live.
+- The `ferricpdf` MCP server is connected (`ferricpdf-cli mcp --compact`).
+- For live desktop window navigation (`gui_*` tools), the user's FerricPDF app should be running with `--ai-bridge` (or **Settings ▸ Local AI agent bridge** enabled). Always call `gui_status` before assuming the GUI is live.
 
 ## Core Workflows
 
-### 1. Search a Folder of PDFs and Jump Straight to the Match in PdfCraft
+### 1. Search a Folder of PDFs and Jump Straight to the Match in FerricPDF
 
 1. Call `folder_search` with `{ "folder": "<dir>", "query": "<phrase>" }` (optional: `glob`, `case_sensitive`, `whole_word`, `max_depth`, `max_matches`).
 2. Review the ranked `{ path, file_name, page, snippet, match_count }` results.
@@ -35,11 +35,11 @@ Use this skill whenever the user wants to find information across PDF folders, e
    - **Forms**: `form_fields`, `form_fill`, `form_detect_fields`, `doc_flatten`.
    - **Pages & Marks**: `page_rotate`, `page_delete`, `page_move`, `page_extract`, `doc_combine`, `doc_split`, `doc_watermark`, `doc_header_footer`, `doc_optimize`.
 3. Every edit is undoable (`edit_undo`) in memory until you call `doc_save { "doc": <id> }` (or pass `"path"` for Save As).
-4. If the file is currently open in PdfCraft (`gui_status` shows `running: true`), call `gui_reload_active` (or `gui_open { "path": saved_path }`) so the user sees the updated PDF live immediately, then optionally verify the visual result with `gui_screenshot { "max_side": 1280 }` (or headless `render_preview`).
+4. If the file is currently open in FerricPDF (`gui_status` shows `running: true`), call `gui_reload_active` (or `gui_open { "path": saved_path }`) so the user sees the updated PDF live immediately, then optionally verify the visual result with `gui_screenshot { "max_side": 1280 }` (or headless `render_preview`).
 
 ### 4. Image Studio & Embedded PDF Image Editing
 
-PdfCraft supports direct raster Image XObjects **and** single-image Form XObjects (exported by Word, PowerPoint, Figma, Canva, Chrome, and InDesign):
+FerricPDF supports direct raster Image XObjects **and** single-image Form XObjects (exported by Word, PowerPoint, Figma, Canva, Chrome, and InDesign):
 
 1. Inspect images on a page with `tool_call { "name": "page_images", "arguments": { "doc": <id>, "page": 1 } }`. Each entry returns `image` (1-based), `rect`, `visible_rect`, `kind`, `pixels`, `has_inner_raster`, `effective_dpi`, and `dpi_rating` (`low_res | acceptable | sharp | oversized`).
 2. Edit any image with `tool_call { "name": "image_edit", "arguments": { "doc": <id>, "page": 1, "image": 1, "action": "<action>", ... } }`:
@@ -49,7 +49,7 @@ PdfCraft supports direct raster Image XObjects **and** single-image Form XObject
    - **Replace / Extract / Delete**: `replace` (`path`), `delete`, or extract to disk via `image_save { "doc": <id>, "page": 1, "image": 1, "path": "<out.png>" }`.
 3. Every `image_edit` call is a single undoable step (`edit_undo`). Save with `doc_save` and call `gui_reload_active` if open in the desktop app.
 
-### 5. Driving the Live PdfCraft Desktop GUI
+### 5. Driving the Live FerricPDF Desktop GUI
 
 - **Check state**: `gui_status` returns open tabs (`documents`), `active` doc/page/zoom, `mode`, `left_panel`, `right_panel`, and `window` size.
 - **Open & jump**: `gui_open { "path": "...", "page": 4, "zoom": 125, "panel": "bookmarks" }`.

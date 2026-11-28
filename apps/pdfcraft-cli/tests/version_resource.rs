@@ -29,15 +29,15 @@ fn string_value(resource: &[u8], key: &str) -> Option<String> {
 
 #[test]
 fn the_exe_has_version_info_with_the_package_version() {
-    let exe = std::fs::read(env!("CARGO_BIN_EXE_pdfcraft-cli")).unwrap();
+    let exe = std::fs::read(env!("CARGO_BIN_EXE_ferricpdf-cli")).unwrap();
     let start = find(&exe, &utf16("VS_VERSION_INFO")).expect("no version resource");
     let resource = &exe[start..];
     for (key, value) in [
-        ("ProductName", "PdfCraft"),
-        ("FileDescription", "PdfCraft command-line tool"),
-        ("LegalCopyright", "Copyright (c) the PdfCraft contributors. MIT OR Apache-2.0."),
-        ("OriginalFilename", "pdfcraft-cli.exe"),
-        ("InternalName", "pdfcraft-cli"),
+        ("ProductName", "FerricPDF"),
+        ("FileDescription", "FerricPDF command-line tool and MCP server"),
+        ("LegalCopyright", "Copyright (c) FerricPDF & PdfCraft contributors. MIT OR Apache-2.0."),
+        ("OriginalFilename", "ferricpdf-cli.exe"),
+        ("InternalName", "ferricpdf-cli"),
         ("FileVersion", env!("CARGO_PKG_VERSION")),
         ("ProductVersion", env!("CARGO_PKG_VERSION")),
     ] {

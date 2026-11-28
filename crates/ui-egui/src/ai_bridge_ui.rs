@@ -16,9 +16,9 @@ use crate::{PdfCraftApp, widgets};
 const PREFS_FILENAME: &str = "ai-bridge.json";
 
 /// Canonical control file path used by `--ai-bridge` and discovered automatically by
-/// `pdfcraft-cli mcp`:
-/// - Windows: `%LOCALAPPDATA%\PdfCraft\control.json`
-/// - Unix: `$XDG_RUNTIME_DIR/pdfcraft-control.json` (fallback: `$HOME/.pdfcraft-control.json`)
+/// `ferricpdf-cli mcp`:
+/// - Windows: `%LOCALAPPDATA%\FerricPDF\control.json`
+/// - Unix: `$XDG_RUNTIME_DIR/ferricpdf-control.json` (fallback: `$HOME/.ferricpdf-control.json`)
 pub fn default_control_file_path() -> PathBuf {
     let local_appdata = std::env::var("LOCALAPPDATA").ok();
     let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
@@ -40,20 +40,20 @@ pub fn resolve_control_file_path(
     }
     if windows {
         if let Some(dir) = non_empty(local_appdata) {
-            return PathBuf::from(dir).join("PdfCraft").join("control.json");
+            return PathBuf::from(dir).join("FerricPDF").join("control.json");
         }
         if let Some(home) = non_empty(home) {
-            return PathBuf::from(home).join("AppData").join("Local").join("PdfCraft").join("control.json");
+            return PathBuf::from(home).join("AppData").join("Local").join("FerricPDF").join("control.json");
         }
-        temp_dir.join("PdfCraft").join("control.json")
+        temp_dir.join("FerricPDF").join("control.json")
     } else {
         if let Some(dir) = non_empty(xdg_runtime_dir) {
-            return PathBuf::from(dir).join("pdfcraft-control.json");
+            return PathBuf::from(dir).join("ferricpdf-control.json");
         }
         if let Some(home) = non_empty(home) {
-            return PathBuf::from(home).join(".pdfcraft-control.json");
+            return PathBuf::from(home).join(".ferricpdf-control.json");
         }
-        temp_dir.join("pdfcraft-control.json")
+        temp_dir.join("ferricpdf-control.json")
     }
 }
 
@@ -68,7 +68,7 @@ pub fn default_prefs_file_path() -> PathBuf {
         return dir.join(PREFS_FILENAME);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(dir) = eframe::storage_dir("PdfCraft") {
+    if let Some(dir) = eframe::storage_dir("FerricPDF") {
         return dir.join(PREFS_FILENAME);
     }
     default_control_file_path().with_file_name(PREFS_FILENAME)
@@ -122,28 +122,30 @@ pub fn set_enabled_preference(enabled: bool) -> Result<(), String> {
     save_enabled_preference(&default_prefs_file_path(), enabled)
 }
 
-/// Resolve the `pdfcraft-cli` binary path for the MCP config snippet: prefers a sibling
-/// `pdfcraft-cli(.exe)` beside the running `pdfcraft` executable, falling back to `pdfcraft-cli`.
+/// Resolve the `ferricpdf-cli` binary path for the MCP config snippet: prefers a sibling
+/// `ferricpdf-cli(.exe)` beside the running executable, falling back to `ferricpdf-cli`.
 pub fn resolve_cli_command() -> String {
-    let binary = if cfg!(windows) { "pdfcraft-cli.exe" } else { "pdfcraft-cli" };
+    let binaries: &[&str] = if cfg!(windows) { &["ferricpdf-cli.exe", "pdfcraft-cli.exe"] } else { &["ferricpdf-cli", "pdfcraft-cli"] };
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join(binary);
-        if sibling.is_file() {
-            return sibling.to_string_lossy().into_owned();
+        for binary in binaries {
+            let sibling = dir.join(binary);
+            if sibling.is_file() {
+                return sibling.to_string_lossy().into_owned();
+            }
         }
     }
-    "pdfcraft-cli".to_string()
+    "ferricpdf-cli".to_string()
 }
 
 /// Generate a ready-to-paste Claude Desktop / Claude Code / Antigravity MCP server JSON block
-/// pointing to `pdfcraft-cli mcp --compact`.
+/// pointing to `ferricpdf-cli mcp --compact`.
 pub fn mcp_config_json(cli_command: &str) -> String {
-    let command = if cli_command.trim().is_empty() { "pdfcraft-cli" } else { cli_command.trim() };
+    let command = if cli_command.trim().is_empty() { "ferricpdf-cli" } else { cli_command.trim() };
     let value = serde_json::json!({
         "mcpServers": {
-            "pdfcraft": {
+            "ferricpdf": {
                 "command": command,
                 "args": ["mcp", "--compact"]
             }
@@ -184,7 +186,7 @@ pub(crate) fn preferences_section_with_prefs(
             match save_enabled_preference(prefs_path, enabled) {
                 Ok(()) => {
                     if enabled && !bridge_active {
-                        app.notify("Local AI bridge enabled. Restart PdfCraft (or pass --ai-bridge) to activate on loopback.");
+                        app.notify("Local AI bridge enabled. Restart FerricPDF (or pass --ai-bridge) to activate on loopback.");
                     } else if !enabled && bridge_active {
                         app.notify("Local AI bridge disabled for future launches (current session remains active until closed).");
                     } else if enabled {
@@ -262,32 +264,35 @@ mod tests {
     fn control_file_path_matches_platform_conventions() {
         let tmp = Path::new("/tmp");
         assert_eq!(
-            resolve_control_file_path(true, Some(r"C:\Users\V\AppData\Local"), None, Some(r"C:\Users\V"), tmp),
-            PathBuf::from(r"C:\Users\V\AppData\Local").join("PdfCraft").join("control.json")
+            resolve_control_file_path(true, Some(r"C:\Users\Alice\AppData\Local"), None, Some(r"C:\Users\Alice"), tmp),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local").join("FerricPDF").join("control.json")
         );
         assert_eq!(
-            resolve_control_file_path(true, Some(""), None, Some(r"C:\Users\V"), tmp),
-            PathBuf::from(r"C:\Users\V").join("AppData").join("Local").join("PdfCraft").join("control.json")
+            resolve_control_file_path(true, Some(""), None, Some(r"C:\Users\Alice"), tmp),
+            PathBuf::from(r"C:\Users\Alice").join("AppData").join("Local").join("FerricPDF").join("control.json")
         );
         assert_eq!(
-            resolve_control_file_path(false, None, Some("/run/user/1000"), Some("/home/v"), tmp),
-            PathBuf::from("/run/user/1000").join("pdfcraft-control.json")
+            resolve_control_file_path(false, None, Some("/run/user/1000"), Some("/home/alice"), tmp),
+            PathBuf::from("/run/user/1000").join("ferricpdf-control.json")
         );
-        assert_eq!(resolve_control_file_path(false, None, None, Some("/home/v"), tmp), PathBuf::from("/home/v").join(".pdfcraft-control.json"));
+        assert_eq!(
+            resolve_control_file_path(false, None, None, Some("/home/alice"), tmp),
+            PathBuf::from("/home/alice").join(".ferricpdf-control.json")
+        );
     }
 
     #[test]
     fn mcp_config_json_is_valid_and_escapes_windows_paths() {
-        let win_path = r"C:\Users\V\AppData\Local\Programs\PdfCraftDev\pdfcraft-cli.exe";
+        let win_path = r"C:\Users\Alice\AppData\Local\Programs\FerricPDF\ferricpdf-cli.exe";
         let raw = mcp_config_json(win_path);
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("MCP config must be valid JSON");
-        assert_eq!(parsed["mcpServers"]["pdfcraft"]["command"].as_str(), Some(win_path));
-        let args: Vec<&str> = parsed["mcpServers"]["pdfcraft"]["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(parsed["mcpServers"]["ferricpdf"]["command"].as_str(), Some(win_path));
+        let args: Vec<&str> = parsed["mcpServers"]["ferricpdf"]["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(args, vec!["mcp", "--compact"]);
 
-        // Empty command falls back cleanly to `pdfcraft-cli`.
+        // Empty command falls back cleanly to `ferricpdf-cli`.
         let fallback: serde_json::Value = serde_json::from_str(&mcp_config_json("   ")).unwrap();
-        assert_eq!(fallback["mcpServers"]["pdfcraft"]["command"].as_str(), Some("pdfcraft-cli"));
+        assert_eq!(fallback["mcpServers"]["ferricpdf"]["command"].as_str(), Some("ferricpdf-cli"));
     }
 
     #[test]

@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (optional; defaults to dev-YYYYMMDD-<shortsha>)"
+        description: "Release tag (optional; defaults to v1.0.0 or dev-YYYYMMDD-<shortsha>)"
         type: string
         default: ""
   push:
     tags:
+      - "v*"
       - "dev-v*"
 
 permissions:
@@ -128,7 +129,7 @@ jobs:
         shell: pwsh
         run: cargo xtask models
 
-      - name: Build release binaries (pdfcraft + pdfcraft-cli + pdfcraft-preview)
+      - name: Build release binaries (ferricpdf + ferricpdf-cli + ferricpdf-preview)
         shell: pwsh
         env:
           CARGO_INCREMENTAL: "0"
@@ -149,13 +150,14 @@ jobs:
         run: |
           cargo test --release -p pdfcraft-preview
 
-      - name: Smoke-test pdfcraft-cli.exe
+      - name: Smoke-test ferricpdf-cli.exe
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $helpOut = & "target\release\pdfcraft-cli.exe" --help
-          if ($LASTEXITCODE -ne 0) { throw "pdfcraft-cli.exe --help failed with exit code $LASTEXITCODE" }
+          $helpOut = & "target\release\ferricpdf-cli.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "ferricpdf-cli.exe --help failed with exit code $LASTEXITCODE" }
           $helpOut | Select-Object -First 5
+          & "target\release\ferricpdf-cli.exe" --version
 
       - name: Scan built binaries with Windows Defender
         shell: pwsh
@@ -164,7 +166,7 @@ jobs:
           $mp = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
           $svc = Get-Service WinDefend -ErrorAction SilentlyContinue
           if ((Test-Path $mp) -and $svc -and ($svc.Status -eq 'Running')) {
-            foreach ($rel in @('target\release\pdfcraft.exe', 'target\release\pdfcraft-cli.exe', 'target\release\pdfcraft_preview.dll')) {
+            foreach ($rel in @('target\release\ferricpdf.exe', 'target\release\ferricpdf-cli.exe', 'target\release\pdfcraft_preview.dll')) {
               $full = (Resolve-Path $rel).Path
               & $mp -Scan -ScanType 3 -File $full
               if ($LASTEXITCODE -eq 2) { throw "Defender detected a threat in $full" }
@@ -195,21 +197,21 @@ jobs:
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          $stage = Join-Path $env:RUNNER_TEMP 'pdfcraft-portable'
+          $stage = Join-Path $env:RUNNER_TEMP 'ferricpdf-portable'
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force $stage | Out-Null
 
-          Copy-Item "target\release\pdfcraft.exe" "$stage\pdfcraft.exe"
-          Copy-Item "target\release\pdfcraft-cli.exe" "$stage\pdfcraft-cli.exe"
-          Copy-Item "target\release\pdfcraft_preview.dll" "$stage\pdfcraft-preview.dll"
+          Copy-Item "target\release\ferricpdf.exe" "$stage\ferricpdf.exe"
+          Copy-Item "target\release\ferricpdf-cli.exe" "$stage\ferricpdf-cli.exe"
+          Copy-Item "target\release\pdfcraft_preview.dll" "$stage\ferricpdf-preview.dll"
           Copy-Item "scripts\install-windows.ps1" "$stage\install-windows.ps1"
           Copy-Item -Recurse "assets\models" "$stage\models"
 
           $launchCmd = @(
             '@echo off',
-            'start "" "%~dp0pdfcraft.exe" %*'
+            'start "" "%~dp0ferricpdf.exe" %*'
           ) -join "`r`n"
-          [IO.File]::WriteAllText("$stage\LAUNCH-PDFCRAFT.cmd", $launchCmd)
+          [IO.File]::WriteAllText("$stage\LAUNCH-FERRICPDF.cmd", $launchCmd)
 
           $modelCount = (Get-ChildItem "$stage\models" -File).Count
           if ($modelCount -lt 200) {
@@ -217,8 +219,8 @@ jobs:
           }
           $rustcVer = (& rustc --version)
           $buildInfo = @(
-            "PdfCraft Portable Windows x64 Build",
-            "===================================",
+            "FerricPDF Portable Windows x64 Build",
+            "====================================",
             "Repository:   ${{ github.repository }}",
             "Ref:          ${{ github.ref_name }}",
             "Commit:       $env:GITHUB_SHA",
@@ -227,7 +229,8 @@ jobs:
             "Runner:       windows-latest (GitHub-hosted)",
             "Toolchain:    $rustcVer",
             "craft-fonts:  3d9ab3a132ed0eff457e424226a435a901da30d3",
-            "Previewer:    pdfcraft-preview.dll ({FC89FAF2-5C5A-4206-9E63-6DD2DDAD732F})",
+            "Previewer:    ferricpdf-preview.dll ({FC89FAF2-5C5A-4206-9E63-6DD2DDAD732F})",
+            "Thumbnails:   ferricpdf-preview.dll ({A8F3D4B1-9E2C-4A7F-8B51-3E6D4C2A9F10})",
             "Models:       $modelCount SHA-256 verified files",
             "Defender:     $env:DEFENDER_STATUS",
             "Workflow Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -237,7 +240,7 @@ jobs:
           $dist = Join-Path $env:RUNNER_TEMP 'dist'
           if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
           New-Item -ItemType Directory -Force $dist | Out-Null
-          $zipPath = Join-Path $dist 'PdfCraft-windows-x64-portable.zip'
+          $zipPath = Join-Path $dist 'FerricPDF-windows-x64-portable.zip'
           if (Get-Command 7z -ErrorAction SilentlyContinue) {
             Push-Location $stage
             & 7z a -tzip -mx=5 $zipPath *
@@ -249,14 +252,14 @@ jobs:
           }
 
           $hZip = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $hApp = (Get-FileHash "$stage\pdfcraft.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $hCli = (Get-FileHash "$stage\pdfcraft-cli.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $hPrev = (Get-FileHash "$stage\pdfcraft-preview.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hApp = (Get-FileHash "$stage\ferricpdf.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hCli = (Get-FileHash "$stage\ferricpdf-cli.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hPrev = (Get-FileHash "$stage\ferricpdf-preview.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
           $sums = @(
-            "$hZip  PdfCraft-windows-x64-portable.zip",
-            "$hApp  pdfcraft.exe",
-            "$hCli  pdfcraft-cli.exe",
-            "$hPrev  pdfcraft-preview.dll"
+            "$hZip  FerricPDF-windows-x64-portable.zip",
+            "$hApp  ferricpdf.exe",
+            "$hCli  ferricpdf-cli.exe",
+            "$hPrev  ferricpdf-preview.dll"
           ) -join "`n"
           [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), $sums + "`n")
           Copy-Item "$stage\BUILD-INFO.txt" (Join-Path $dist 'BUILD-INFO.txt')
@@ -273,7 +276,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish Private GitHub Release
+    name: Publish GitHub Release
     needs: [verify-and-test, build-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -287,7 +290,7 @@ jobs:
           name: windows-portable-dist
           path: dist
 
-      - name: Publish private GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.build-windows.outputs.tag }}
@@ -296,17 +299,17 @@ jobs:
           ls -lh dist
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" \
-              dist/PdfCraft-windows-x64-portable.zip \
+              dist/FerricPDF-windows-x64-portable.zip \
               dist/SHA256SUMS.txt \
               dist/BUILD-INFO.txt \
               --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" \
-              dist/PdfCraft-windows-x64-portable.zip \
+              dist/FerricPDF-windows-x64-portable.zip \
               dist/SHA256SUMS.txt \
               dist/BUILD-INFO.txt \
               --target "$GITHUB_SHA" \
-              --title "PdfCraft Dev ($TAG)" \
+              --title "FerricPDF $TAG" \
               --notes-file dist/BUILD-INFO.txt \
               --latest \
               --repo "$GITHUB_REPOSITORY"

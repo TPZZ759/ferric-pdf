@@ -31,11 +31,11 @@ use pdfcraft_render::{PageRenderer, RenderConfig, RenderRequest, RequestKind, in
 macro_rules! mcp_usage {
     () => {
         "\
-pdfcraft-cli mcp    [--root DIR] [--compact]              MCP server on stdin/stdout (opt-in)
+ferricpdf-cli mcp    [--root DIR] [--compact]              MCP server on stdin/stdout (opt-in)
                                                            --compact lists a core set of tools plus tool_search and tool_call
-pdfcraft-cli install-mcp [--target claude-desktop|claude-code|antigravity|print]
+ferricpdf-cli install-mcp [--target claude-desktop|claude-code|antigravity|print]
                       [--dry-run] [--config PATH] [--root DIR] [--full]
-                                                           print or merge the PdfCraft MCP server config
+                                                           print or merge the FerricPDF MCP server config
 "
     };
 }
@@ -49,29 +49,29 @@ macro_rules! mcp_usage {
 /// The full usage, printed by `--help` (also after a command, e.g. `render --help`).
 const USAGE: &str = concat!(
     "\
-pdfcraft-cli info   <file.pdf> [--password PW]            document summary as JSON
-pdfcraft-cli render <file.pdf> --page N [--dpi 96] --out x.png   (.png, .jpg, .tif or .pam)
-pdfcraft-cli text   <file.pdf> [--page N]                  extracted text (pages separated by form feeds)
-pdfcraft-cli search-folder <dir> <query> [--json] [--case-sensitive] [--whole-word]
+ferricpdf-cli info   <file.pdf> [--password PW]            document summary as JSON
+ferricpdf-cli render <file.pdf> --page N [--dpi 96] --out x.png   (.png, .jpg, .tif or .pam)
+ferricpdf-cli text   <file.pdf> [--page N]                  extracted text (pages separated by form feeds)
+ferricpdf-cli search-folder <dir> <query> [--json] [--case-sensitive] [--whole-word]
                       [--max-matches N] [--max-files N] [--max-depth N] [--glob PATTERN]
-pdfcraft-cli extract-tables <file.pdf> [--pages 1-3] [--format json|csv|markdown] [--password PW]
-pdfcraft-cli batch-scan <input-dir> <output-dir> [--ocr] [--lang auto] [--bw] [--deskew] [--json]
-pdfcraft-cli edit   <in.pdf> --out out.pdf [--rotate 1,3:90] [--delete 2,4] [--move 5:1]
+ferricpdf-cli extract-tables <file.pdf> [--pages 1-3] [--format json|csv|markdown] [--password PW]
+ferricpdf-cli batch-scan <input-dir> <output-dir> [--ocr] [--lang auto] [--bw] [--deskew] [--json]
+ferricpdf-cli edit   <in.pdf> --out out.pdf [--rotate 1,3:90] [--delete 2,4] [--move 5:1]
                       [--insert-blank 1] [--title T] [--author A] [--full]
-pdfcraft-cli combine <a.pdf> <b.pdf> … --out combined.pdf
-pdfcraft-cli extract <in.pdf> --pages 1,3,5 --out out.pdf
-pdfcraft-cli split   <in.pdf> (--every N | --before 3,7) [--out-dir DIR]
-pdfcraft-cli check  <files or dirs…> [--timeout 20] [--dpi 36] [--json out.json]
-pdfcraft-cli audit  <file.pdf> [--password PW]            find faux redactions (fails when found)
-pdfcraft-cli tools                                       automation tools and their JSON Schemas
-pdfcraft-cli run    <tool> [key=value …] [--root DIR] [--out image.png]
-pdfcraft-cli run    --script steps.json [--root DIR]      [{\"tool\": \"doc_open\", \"args\": {…}}, …]
+ferricpdf-cli combine <a.pdf> <b.pdf> … --out combined.pdf
+ferricpdf-cli extract <in.pdf> --pages 1,3,5 --out out.pdf
+ferricpdf-cli split   <in.pdf> (--every N | --before 3,7) [--out-dir DIR]
+ferricpdf-cli check  <files or dirs…> [--timeout 20] [--dpi 36] [--json out.json]
+ferricpdf-cli audit  <file.pdf> [--password PW]            find faux redactions (fails when found)
+ferricpdf-cli tools                                       automation tools and their JSON Schemas
+ferricpdf-cli run    <tool> [key=value …] [--root DIR] [--out image.png]
+ferricpdf-cli run    --script steps.json [--root DIR]      [{\"tool\": \"doc_open\", \"args\": {…}}, …]
 ",
     mcp_usage!(),
     "\
-pdfcraft-cli ui     --control FILE <method> [key=value …] [--out shot.png]
+ferricpdf-cli ui     --control FILE <method> [key=value …] [--out shot.png]
                                                            drive a running app started with --control FILE
-help and feedback: https://discord.gg/artcraft"
+help and feedback: https://github.com/TPZZ759/ferric-pdf/issues"
 );
 
 fn main() -> ExitCode {
@@ -106,13 +106,13 @@ fn main() -> ExitCode {
         #[cfg(not(feature = "mcp"))]
         Some("mcp") => Err("mcp: this build leaves out the MCP server (built without the `mcp` feature)".into()),
         Some("--version") => version(),
-        Some(other) => Err(format!("unknown command '{other}'; see pdfcraft-cli --help").into()),
+        Some(other) => Err(format!("unknown command '{other}'; see ferricpdf-cli --help").into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Stdout(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(std::io::stderr().lock(), "pdfcraft-cli: {e}");
+            let _ = writeln!(std::io::stderr().lock(), "ferricpdf-cli: {e}");
             ExitCode::FAILURE
         }
     }
@@ -152,10 +152,10 @@ fn stdout_line(line: std::fmt::Arguments<'_>) -> Result<(), CliError> {
 }
 
 fn version() -> Result<(), CliError> {
-    stdout_line(format_args!("pdfcraft-cli {}", env!("CARGO_PKG_VERSION")))?;
-    stdout_line(format_args!("Discord: {}  (help and feedback)", pdfcraft_engine::links::DISCORD))?;
-    stdout_line(format_args!("Web:     {}", pdfcraft_engine::links::APP_PAGE))?;
-    stdout_line(format_args!("Source:  {}", pdfcraft_engine::links::GITHUB))?;
+    stdout_line(format_args!("ferricpdf-cli {}", env!("CARGO_PKG_VERSION")))?;
+    stdout_line(format_args!("Source:   {}", pdfcraft_engine::links::GITHUB))?;
+    stdout_line(format_args!("Issues:   {}", pdfcraft_engine::links::ISSUES))?;
+    stdout_line(format_args!("Upstream: {}  (PdfCraft engine)", pdfcraft_engine::links::UPSTREAM))?;
     Ok(())
 }
 
@@ -794,7 +794,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
         }
         return Ok(());
     }
-    let tool = *positional(args).first().ok_or("run: missing tool name (see `pdfcraft-cli tools`)")?;
+    let tool = *positional(args).first().ok_or("run: missing tool name (see `ferricpdf-cli tools`)")?;
     let mut obj = serde_json::Map::new();
     for kv in positional(args).iter().skip(1) {
         let (k, v) = kv.split_once('=').ok_or(format!("run: expected key=value, got {kv:?}"))?;
@@ -812,7 +812,7 @@ fn mcp(args: &[String]) -> Result<(), CliError> {
     let mut server = pdfcraft_automation::mcp::McpServer::new(automation(args)?).with_compact(compact);
     let _ = writeln!(
         std::io::stderr().lock(),
-        "pdfcraft-cli: MCP server on stdio (protocol {}{}); close stdin to stop",
+        "ferricpdf-cli: MCP server on stdio (protocol {}{}); close stdin to stop",
         pdfcraft_automation::mcp::PROTOCOL_VERSIONS[0],
         if compact { ", compact tool list" } else { "" }
     );
@@ -825,7 +825,7 @@ fn mcp(args: &[String]) -> Result<(), CliError> {
 fn ui(args: &[String]) -> Result<(), CliError> {
     validate_options("ui", args, UI_OPTIONS)?;
     use std::io::{BufRead, BufReader, Write as _};
-    let file = flag(args, "--control").ok_or("ui: missing --control FILE (start the app with `pdfcraft --control FILE`)")?;
+    let file = flag(args, "--control").ok_or("ui: missing --control FILE (start the app with `ferricpdf --control FILE`)")?;
     let info = read_control_file(file)?;
     let port = info["port"].as_u64().ok_or(format!("{file}: no port"))?;
     // Refused rather than truncated, which would quietly reach some other port.
@@ -1330,7 +1330,7 @@ fn merge_mcp_config(existing: Option<&str>, server_entry: serde_json::Value) -> 
     let servers = root_obj.entry("mcpServers").or_insert_with(|| serde_json::json!({}));
     let servers_obj =
         servers.as_object_mut().ok_or_else(|| "existing \"mcpServers\" field is not a JSON object (refusing to overwrite)".to_string())?;
-    servers_obj.insert("pdfcraft".to_owned(), server_entry);
+    servers_obj.insert("ferricpdf".to_owned(), server_entry);
     let mut rendered = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     rendered.push('\n');
     Ok(rendered)
@@ -1364,7 +1364,7 @@ fn install_mcp_cmd(args: &[String]) -> Result<(), CliError> {
     let root = flag(args, "--root");
     let config_override = flag(args, "--config");
 
-    let exe_str = std::env::current_exe().ok().map(|p| clean_exe_path(&p.canonicalize().unwrap_or(p))).unwrap_or_else(|| "pdfcraft-cli".to_owned());
+    let exe_str = std::env::current_exe().ok().map(|p| clean_exe_path(&p.canonicalize().unwrap_or(p))).unwrap_or_else(|| "ferricpdf-cli".to_owned());
     let entry = build_mcp_server_entry(&exe_str, compact, root);
 
     if target == "print" && config_override.is_none() {
@@ -1432,14 +1432,14 @@ mod tests {
 
     #[test]
     fn merge_mcp_config_preserves_existing_servers_and_refuses_corrupt_json() {
-        let entry = build_mcp_server_entry("/usr/bin/pdfcraft-cli", true, Some("/docs"));
-        assert_eq!(entry["command"], "/usr/bin/pdfcraft-cli");
+        let entry = build_mcp_server_entry("/usr/bin/ferricpdf-cli", true, Some("/docs"));
+        assert_eq!(entry["command"], "/usr/bin/ferricpdf-cli");
         assert_eq!(entry["args"], serde_json::json!(["mcp", "--compact", "--root", "/docs"]));
 
         // Fresh config
         let fresh = merge_mcp_config(None, entry.clone()).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&fresh).unwrap();
-        assert_eq!(parsed["mcpServers"]["pdfcraft"], entry);
+        assert_eq!(parsed["mcpServers"]["ferricpdf"], entry);
 
         // Existing config with another server & custom keys stays intact
         let existing = r#"{ "theme": "dark", "mcpServers": { "github": { "command": "gh-mcp" } } }"#;
@@ -1447,7 +1447,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
         assert_eq!(parsed["theme"], "dark");
         assert_eq!(parsed["mcpServers"]["github"]["command"], "gh-mcp");
-        assert_eq!(parsed["mcpServers"]["pdfcraft"], entry);
+        assert_eq!(parsed["mcpServers"]["ferricpdf"], entry);
 
         // Malformed JSON or non-object mcpServers is refused safely
         assert!(merge_mcp_config(Some("{ invalid json"), entry.clone()).is_err());

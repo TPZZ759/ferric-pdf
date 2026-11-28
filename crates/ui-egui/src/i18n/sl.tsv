@@ -58,7 +58,7 @@
 	A summary describes the table's purpose and layout. Add a Summary attribute to each table.	Povzetek opisuje namen in postavitev tabele. Vsaki tabeli dodajte atribut Summary.
 	AI assistant	Pomočnik za UI
 	About	O programu
-	About PdfCraft	O programu PdfCraft
+	About FerricPDF	O programu FerricPDF
 	Accepted	Potrjeno
 	Accessibility	Dostopnost
 	Accessibility Checker	Preverjanje dostopnosti
@@ -229,7 +229,6 @@
 	Archive documents	Arhiviraj dokumente
 	Area	Ploščina
 	Arrow	Puščica
-	ArtCraft website	Spletna stran ArtCraft
 	Ask about this document	Vprašaj o tem dokumentu
 	Asks GitHub for the latest release. Nothing is downloaded or installed automatically.	Vpraša GitHub za najnovejšo izdajo. Ničesar se ne prenese ali namesti samodejno.
 	Associated with content	Povezano z vsebino
@@ -971,9 +970,6 @@
 	JavaScript console…	Konzola JavaScript…
 	JavaScript is turned off (Preferences ▸ JavaScript).	JavaScript je izklopljen (Nastavitve > JavaScript).
 	JavaScript, e.g. getField("total").value	JavaScript, npr. getField("total").value
-	Join our Discord	Discord kanal
-	Join the ArtCraft Discord	Pridružite se Discordu ArtCraft
-	Join the ArtCraft community	Pridružite se skupnosti ArtCraft
 	July	Julij
 	June	Junij
 	Justify	Obojestransko poravnano
@@ -1305,11 +1301,10 @@
 	Patterns	Vzorci
 	Patterns (graphics objects)	Vzorci (grafični objekti)
 	PdfCraft didn't shut down normally. These documents had changes that were autosaved:	PdfCraft se ni zaprl običajno. Ti dokumenti so imeli samodejno shranjene spremembe:
-	PdfCraft on GitHub	PdfCraft na GitHubu
-	PdfCraft web page	Spletna stran PdfCraft
+	FerricPDF on GitHub	FerricPDF na GitHubu
 	PdfCraft works offline. No telemetry, no account, and no cloud processing unless you add a provider.	PdfCraft deluje brez povezave. Brez telemetrije, brez računa in brez obdelave v oblaku, razen če dodate ponudnika.
-	PdfCraft {c} is up to date.	PdfCraft {c} je posodobljen.
-	PdfCraft {v} is available.	Na voljo je PdfCraft {v}.
+	FerricPDF {c} is up to date.	FerricPDF {c} je posodobljen.
+	FerricPDF {v} is available.	Na voljo je FerricPDF {v}.
 	People may need more time to respond. Check that nothing has a time limit.	Ljudje bodo morda potrebovali več časa za odziv. Preverite, da nič nima časovne omejitve.
 	Percentage	Odstotek
 	Perimeter	Obseg
@@ -1951,7 +1946,7 @@
 	Warnings	Opozorila
 	Watermark	Vodni žig
 	Weak	Šibko
-	Welcome to PdfCraft	Dobrodošli v PdfCraftu
+	Welcome to FerricPDF	Dobrodošli v FerricPDFu
 	What word or phrase would you like to search for?	Katero besedo ali besedno zvezo želite poiskati?
 	Whole words only	Samo cele besede
 	Width	Širina
@@ -2420,3 +2415,6 @@ animation effects	Off	Izklopljeni
 	Alt-click selects artwork that covers the whole page.	Klik s tipko Alt izbere grafiko, ki pokriva celo stran.
 	Shown in {font}: the document's font doesn't have these characters.	Prikazano v pisavi {font}: pisava dokumenta nima teh znakov.
 	Approximate preview: this text can't be set in the document's fonts.	Približen predogled: tega besedila ni mogoče postaviti s pisavami dokumenta.
+	Releases & downloads	Izdaje in prenosi
+	Report an issue	Prijavi težavo
+	Upstream PdfCraft	Izvorni projekt PdfCraft

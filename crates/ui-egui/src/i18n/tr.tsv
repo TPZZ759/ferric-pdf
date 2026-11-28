@@ -57,7 +57,6 @@
 	Flatten Fill & Sign when saving	Kaydederken Doldur ve İmzala'yı düzleştir
 	Text, marks and signatures become part of the page. Other comments stay editable.	Metin, işaretler ve imzalar sayfanın bir parçası olur. Diğer yorumlar düzenlenebilir kalır.
 	OK	Tamam
-	Join our Discord	Discord'umuza katılın
 	Close	Kapat
 	Next / previous match	Sonraki / önceki eşleşme
 	Copy selected text	Seçilen metni kopyala
@@ -117,9 +116,8 @@
 	Next page	Sonraki sayfa
 	Previous page	Önceki sayfa
 	Current page — type a page number or label (such as iv) and press Enter	Geçerli sayfa — bir sayfa numarası veya etiketi (örneğin iv) yazıp Enter'a basın
-	Welcome to PdfCraft	PdfCraft'a Hoş Geldiniz
+	Welcome to FerricPDF	FerricPDF'a Hoş Geldiniz
 	An open-source PDF workbench — local, private, and scriptable.	Açık kaynaklı bir PDF çalışma alanı — yerel, gizli ve komut dosyalarıyla yönetilebilir.
-	Join the ArtCraft community	ArtCraft topluluğuna katılın
 	Get help, share feedback and follow development on Discord.	Discord'da yardım alın, geri bildirim paylaşın ve geliştirmeyi takip edin.
 	Recommended tools	Önerilen araçlar
 	Use now	Şimdi kullan
@@ -265,12 +263,9 @@
 	Split document…	Belgeyi böl…
 	Number pages…	Sayfaları numaralandır…
 	Keyboard shortcuts	Klavye kısayolları
-	Join the ArtCraft Discord	ArtCraft Discord'una katıl
-	PdfCraft web page	PdfCraft web sayfası
-	PdfCraft on GitHub	GitHub'da PdfCraft
-	ArtCraft website	ArtCraft web sitesi
+	FerricPDF on GitHub	GitHub'da FerricPDF
 	Check for updates…	Güncellemeleri denetle…
-	About PdfCraft	PdfCraft hakkında
+	About FerricPDF	FerricPDF hakkında
 	Export a PDF	PDF'i dışa aktar
 	Export to	Şuraya aktar
 	Microsoft Word (.docx)	Microsoft Word (.docx)
@@ -719,9 +714,9 @@
 	Check for updates	Güncellemeleri denetle
 	No check has run yet.	Henüz denetim yapılmadı.
 	Checking for a newer version…	Daha yeni bir sürüm denetleniyor…
-	PdfCraft {v} is available.	PdfCraft {v} kullanılabilir.
+	FerricPDF {v} is available.	FerricPDF {v} kullanılabilir.
 	You have version {c}. Download the new version from its release page.	{c} sürümüne sahipsiniz. Yeni sürümü sürüm sayfasından indirin.
-	PdfCraft {c} is up to date.	PdfCraft {c} güncel.
+	FerricPDF {c} is up to date.	FerricPDF {c} güncel.
 	Couldn't check for updates: {e}	Güncellemeler denetlenemedi: {e}
 	You have version {c}. All releases are listed at {page}.	{c} sürümüne sahipsiniz. Tüm sürümler {page} adresinde listelenmiştir.
 	Asks GitHub for the latest release. Nothing is downloaded or installed automatically.	En son sürüm için GitHub'ı sorgular. Hiçbir şey otomatik olarak indirilmez veya kurulmaz.
@@ -2411,3 +2406,6 @@ animation effects	Off	Kapalı
 	Alt-click selects artwork that covers the whole page.	Alt ile tıklama, tüm sayfayı kaplayan resmi seçer.
 	Shown in {font}: the document's font doesn't have these characters.	{font} ile gösteriliyor: belgenin yazı tipinde bu karakterler yok.
 	Approximate preview: this text can't be set in the document's fonts.	Yaklaşık önizleme: bu metin belgenin yazı tipleriyle dizilemiyor.
+	Releases & downloads	Sürümler ve indirmeler
+	Report an issue	Sorun bildir
+	Upstream PdfCraft	Kaynak proje PdfCraft

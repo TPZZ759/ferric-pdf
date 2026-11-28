@@ -56,11 +56,33 @@ pub struct ControlEndpoint {
     pub pid: Option<u64>,
 }
 
-/// Platform default location of the opt-in PdfCraft AI bridge control file.
+/// Platform default location of the opt-in FerricPDF AI bridge control file.
 ///
-/// - Windows: `%LOCALAPPDATA%\PdfCraft\control.json`
-/// - Unix: `$XDG_RUNTIME_DIR/pdfcraft-control.json` (fallback: `$HOME/.local/state/pdfcraft/control.json`)
+/// - Windows: `%LOCALAPPDATA%\FerricPDF\control.json`
+/// - Unix: `$XDG_RUNTIME_DIR/ferricpdf-control.json` (fallback: `$HOME/.local/state/ferricpdf/control.json`)
 pub fn default_control_file_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(local).join("FerricPDF").join("control.json"));
+        }
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join("AppData").join("Local").join("FerricPDF").join("control.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(runtime).join("ferricpdf-control.json"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".local").join("state").join("ferricpdf").join("control.json"))
+    }
+}
+
+/// Legacy PdfCraft control file location (checked as fallback during upgrades).
+fn legacy_control_file_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
@@ -84,7 +106,7 @@ pub fn default_control_file_path() -> Option<PathBuf> {
 /// Discover the control file path in priority order:
 /// 1. Explicit `control_file` path
 /// 2. `$PDFCRAFT_CONTROL_FILE` environment variable
-/// 3. Platform default (`default_control_file_path()`)
+/// 3. Platform default (`default_control_file_path()`), falling back to legacy PdfCraft path if present
 pub fn discover_control_file(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = explicit.filter(|p| !p.as_os_str().is_empty()) {
         return Some(path.to_path_buf());
@@ -92,7 +114,18 @@ pub fn discover_control_file(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(env_path) = std::env::var_os(CONTROL_FILE_ENV).filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(env_path));
     }
-    default_control_file_path()
+    if let Some(primary) = default_control_file_path() {
+        if primary.exists() {
+            return Some(primary);
+        }
+        if let Some(legacy) = legacy_control_file_path()
+            && legacy.exists()
+        {
+            return Some(legacy);
+        }
+        return Some(primary);
+    }
+    legacy_control_file_path()
 }
 
 /// Read and validate a PdfCraft control file written by `--control` / `--ai-bridge`.

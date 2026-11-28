@@ -93,7 +93,6 @@
 	Side panels	اللوحات الجانبية
 	Enable Acrobat JavaScript	تفعيل Acrobat JavaScript
 	OK	موافق
-	Join our Discord	انضم إلى خادمنا على Discord
 	Close	إغلاق
 	Next / previous match	التطابق التالي / السابق
 	Copy selected text	نسخ النص المحدد
@@ -159,9 +158,8 @@
 	Next page	الصفحة التالية
 	Previous page	الصفحة السابقة
 	Current page — type a page number or label (such as iv) and press Enter	الصفحة الحالية — اكتب رقم صفحة أو تسميتها (مثل iv) ثم اضغط Enter
-	Welcome to PdfCraft	مرحبًا بك في PdfCraft
+	Welcome to FerricPDF	مرحبًا بك في FerricPDF
 	An open-source PDF workbench — local, private, and scriptable.	منضدة عمل مفتوحة المصدر لملفات PDF — محلية وخاصة وقابلة للبرمجة.
-	Join the ArtCraft community	انضم إلى مجتمع ArtCraft
 	Get help, share feedback and follow development on Discord.	احصل على المساعدة وشارك ملاحظاتك وتابع التطوير على Discord.
 	Recommended tools	أدوات مقترحة
 	Use now	استخدم الآن
@@ -307,12 +305,9 @@
 	Split document…	تقسيم المستند…
 	Number pages…	ترقيم الصفحات…
 	Keyboard shortcuts	اختصارات لوحة المفاتيح
-	Join the ArtCraft Discord	انضم إلى خادم ArtCraft على Discord
-	PdfCraft web page	صفحة PdfCraft على الويب
-	PdfCraft on GitHub	PdfCraft على GitHub
-	ArtCraft website	موقع ArtCraft
+	FerricPDF on GitHub	FerricPDF على GitHub
 	Check for updates…	التحقق من التحديثات…
-	About PdfCraft	حول PdfCraft
+	About FerricPDF	حول FerricPDF
 	Export a PDF	تصدير ملف PDF
 	Export to	تصدير إلى
 	Microsoft Word (.docx)	Microsoft Word (.docx)
@@ -763,9 +758,9 @@
 	Check for updates	التحقق من التحديثات
 	No check has run yet.	لم يُجرَ أي تحقق بعد.
 	Checking for a newer version…	جارٍ التحقق من وجود إصدار أحدث…
-	PdfCraft {v} is available.	PdfCraft {v} متاح.
+	FerricPDF {v} is available.	FerricPDF {v} متاح.
 	You have version {c}. Download the new version from its release page.	لديك الإصدار {c}. نزّل الإصدار الجديد من صفحة إصداره.
-	PdfCraft {c} is up to date.	PdfCraft {c} محدَّث.
+	FerricPDF {c} is up to date.	FerricPDF {c} محدَّث.
 	Couldn't check for updates: {e}	تعذّر التحقق من التحديثات: {e}
 	You have version {c}. All releases are listed at {page}.	لديك الإصدار {c}. كل الإصدارات مدرجة في {page}.
 	Asks GitHub for the latest release. Nothing is downloaded or installed automatically.	يسأل GitHub عن أحدث إصدار. لا يُنزَّل أو يُثبَّت شيء تلقائيًا.
@@ -2436,3 +2431,6 @@ animation effects	Off	معطّلة
 	Alt-click selects artwork that covers the whole page.	انقر مع الضغط على Alt لتحديد الرسوم التي تغطي الصفحة بأكملها.
 	Shown in {font}: the document's font doesn't have these characters.	معروض بخط {font}: خط المستند لا يحتوي على هذه الأحرف.
 	Approximate preview: this text can't be set in the document's fonts.	معاينة تقريبية: لا يمكن كتابة هذا النص بخطوط المستند.
+	Releases & downloads	الإصدارات والتنزيلات
+	Report an issue	الإبلاغ عن مشكلة
+	Upstream PdfCraft	مشروع PdfCraft الأصلي

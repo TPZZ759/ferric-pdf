@@ -22,11 +22,11 @@ fn main() {
         println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def.display());
     }
     let mut res = winresource::WindowsResource::new();
-    res.set("ProductName", "PdfCraft")
-        .set("FileDescription", "PdfCraft PDF Preview Handler (Outlook & File Explorer)")
-        .set("LegalCopyright", "Copyright (c) the PdfCraft contributors. MIT OR Apache-2.0.")
-        .set("OriginalFilename", "pdfcraft-preview.dll")
-        .set("InternalName", "pdfcraft-preview");
+    res.set("ProductName", "FerricPDF")
+        .set("FileDescription", "FerricPDF Preview Handler & Thumbnail Provider (Outlook & File Explorer)")
+        .set("LegalCopyright", "Copyright (c) FerricPDF & PdfCraft contributors. MIT OR Apache-2.0.")
+        .set("OriginalFilename", "ferricpdf-preview.dll")
+        .set("InternalName", "ferricpdf-preview");
     if let Err(e) = res.compile() {
         if std::env::var_os("PDFCRAFT_REQUIRE_WINRES").is_some() {
             println!("cargo::error=embedding Windows resources failed: {e}");

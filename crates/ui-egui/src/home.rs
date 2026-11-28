@@ -27,7 +27,7 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 ui.add(egui::Image::from_bytes("bytes://pdfcraft-app-mark.svg", APP_MARK_SVG).fit_to_exact_size(vec2(42.0, 42.0)));
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new(tl!("Welcome to PdfCraft")).font(theme::semibold(22.0)));
+                    ui.label(egui::RichText::new(tl!("Welcome to FerricPDF")).font(theme::semibold(22.0)));
                     ui.label(
                         egui::RichText::new(tl!("An open-source PDF workbench — local, private, and scriptable."))
                             .color(t.text_muted)

@@ -268,12 +268,12 @@ mod tests {
     #[test]
     fn detects_classic_and_new_outlook_cache_paths() {
         let classic_paths = [
-            r"C:\Users\V\AppData\Local\Microsoft\Windows\INetCache\Content.Outlook\A1B2C3D4\Q3 Invoice.pdf",
+            r"C:\Users\Alice\AppData\Local\Microsoft\Windows\INetCache\Content.Outlook\A1B2C3D4\Q3 Invoice.pdf",
             r"c:\users\alice\appdata\local\microsoft\windows\inetcache\content.outlook\99FF0011\Contract.PDF",
             r"C:\Users\Bob\AppData\Local\Microsoft\Windows\Temporary Internet Files\Content.Outlook\7F8E9D01\Quote.pdf",
             r"C:\Users\Bob\AppData\Local\Microsoft\Windows\INetCache\OLK4A\Statement.pdf",
             r"C:\Users\Bob\AppData\Local\Microsoft\Windows\Temporary Internet Files\OLK1234\Receipt.pdf",
-            r"\\?\C:\Users\V\AppData\Local\Microsoft\Windows\INetCache\Content.Outlook\ABCDEF12\Signed.pdf",
+            r"\\?\C:\Users\Alice\AppData\Local\Microsoft\Windows\INetCache\Content.Outlook\ABCDEF12\Signed.pdf",
         ];
         for p in classic_paths {
             assert!(is_ephemeral_mail_cache(Path::new(p)), "should flag Classic Outlook path: {p}");
@@ -281,10 +281,10 @@ mod tests {
         }
 
         let new_outlook_paths = [
-            r"C:\Users\V\AppData\Local\Packages\Microsoft.OutlookForWindows_8wekyb3d8bbwe\LocalCache\Attachments\Invoice.pdf",
-            r"C:\Users\V\AppData\Local\Packages\Microsoft.OutlookForWindows_8wekyb3d8bbwe\TempState\preview.pdf",
-            r"C:\Users\V\AppData\Local\Microsoft\Olk\Attachments\ooa-12345\Report.pdf",
-            r"C:/Users/V/AppData/Local/Microsoft/OLK/Attachments/doc.pdf",
+            r"C:\Users\Alice\AppData\Local\Packages\Microsoft.OutlookForWindows_8wekyb3d8bbwe\LocalCache\Attachments\Invoice.pdf",
+            r"C:\Users\Alice\AppData\Local\Packages\Microsoft.OutlookForWindows_8wekyb3d8bbwe\TempState\preview.pdf",
+            r"C:\Users\Alice\AppData\Local\Microsoft\Olk\Attachments\ooa-12345\Report.pdf",
+            r"C:/Users/Alice/AppData/Local/Microsoft/OLK/Attachments/doc.pdf",
         ];
         for p in new_outlook_paths {
             assert!(is_ephemeral_mail_cache(Path::new(p)), "should flag New Outlook path: {p}");
@@ -295,8 +295,8 @@ mod tests {
     #[test]
     fn detects_thunderbird_apple_mail_and_os_temp_paths() {
         let thunderbird_paths = [
-            r"C:\Users\V\AppData\Local\Temp\pid-4120\Invoice.pdf",
-            r"C:\Users\V\AppData\Local\Temp\nsmail-3.pdf",
+            r"C:\Users\Alice\AppData\Local\Temp\pid-4120\Invoice.pdf",
+            r"C:\Users\Alice\AppData\Local\Temp\nsmail-3.pdf",
             "/tmp/pid-9821/Contract.pdf",
             "/tmp/mozilla_alice0/Statement.pdf",
             "/home/bob/.cache/thunderbird/temp/attachment.pdf",
@@ -318,7 +318,7 @@ mod tests {
         }
 
         let os_temp_paths = [
-            r"C:\Users\V\AppData\Local\Temp\PdfCraftPreview\stream_01.pdf",
+            r"C:\Users\Alice\AppData\Local\Temp\FerricPdfPreview\stream_01.pdf",
             r"C:\Windows\Temp\preview.pdf",
             "/private/var/folders/xx/abc12345/T/attachment.pdf",
             "/tmp/preview_copy.pdf",
@@ -333,12 +333,12 @@ mod tests {
     #[test]
     fn does_not_flag_normal_user_folders_onedrive_or_network_shares() {
         let safe_paths = [
-            r"C:\Users\V\Documents\Invoices\2026\Invoice_001.pdf",
-            r"C:\Users\V\Desktop\Contract_Signed.pdf",
-            r"C:\Users\V\Downloads\Bank_Statement.pdf",
-            r"C:\Users\V\OneDrive - Acme Corp\Outlook Exports\Q4 Report.pdf",
-            r"C:\Users\V\Documents\Polka Music\Sheet.pdf",
-            r"C:\Users\V\Documents\Folklore\Notes.pdf",
+            r"C:\Users\Alice\Documents\Invoices\2026\Invoice_001.pdf",
+            r"C:\Users\Alice\Desktop\Contract_Signed.pdf",
+            r"C:\Users\Alice\Downloads\Bank_Statement.pdf",
+            r"C:\Users\Alice\OneDrive - Acme Corp\Outlook Exports\Q4 Report.pdf",
+            r"C:\Users\Alice\Documents\Polka Music\Sheet.pdf",
+            r"C:\Users\Alice\Documents\Folklore\Notes.pdf",
             r"\\fileserver\shared\Accounting\2026\TaxReturn.pdf",
             "/Users/alice/Documents/Mail Archive/2026/Offer.pdf",
             "/home/bob/projects/outlook-notes/spec.pdf",
@@ -353,10 +353,15 @@ mod tests {
     #[test]
     fn suggests_clean_safe_filenames_cross_platform() {
         assert_eq!(
-            suggested_safe_filename(Path::new(r"C:\Users\V\AppData\Local\Microsoft\Windows\INetCache\Content.Outlook\8X9Y0Z12\Q3 Invoice 2026.pdf")),
+            suggested_safe_filename(Path::new(
+                r"C:\Users\Alice\AppData\Local\Microsoft\Windows\INetCache\Content.Outlook\8X9Y0Z12\Q3 Invoice 2026.pdf"
+            )),
             "Q3 Invoice 2026.pdf"
         );
-        assert_eq!(suggested_safe_filename(Path::new(r"C:\Users\V\AppData\Local\Temp\PdfCraftPreview\Contract_Signed.PDF")), "Contract_Signed.pdf");
+        assert_eq!(
+            suggested_safe_filename(Path::new(r"C:\Users\Alice\AppData\Local\Temp\FerricPdfPreview\Contract_Signed.PDF")),
+            "Contract_Signed.pdf"
+        );
         assert_eq!(suggested_safe_filename(Path::new("/tmp/attachment_1234.tmp")), "attachment_1234.pdf");
         assert_eq!(suggested_safe_filename(Path::new("/tmp/no_extension")), "no_extension.pdf");
         assert_eq!(suggested_safe_filename(Path::new(r"C:\Temp\bad:name*?.pdf")), "bad_name__.pdf");

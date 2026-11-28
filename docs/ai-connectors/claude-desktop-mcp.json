@@ -1,11 +1,8 @@
 {
   "mcpServers": {
-    "pdfcraft": {
-      "command": "pdfcraft-cli",
-      "args": [
-        "mcp",
-        "--compact"
-      ]
+    "ferricpdf": {
+      "command": "ferricpdf-cli",
+      "args": ["mcp", "--compact"]
     }
   }
 }

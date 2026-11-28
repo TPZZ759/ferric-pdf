@@ -13,11 +13,11 @@ use egui::{Align, Color32, Layout};
 
 use crate::{PdfCraftApp, theme, widgets};
 
-/// Default GitHub repository (`owner/repo`) queried for PdfCraft releases.
-pub const DEFAULT_REPO: &str = "TPZZ759/rust-pdf-editor";
+/// Default GitHub repository (`owner/repo`) queried for FerricPDF releases.
+pub const DEFAULT_REPO: &str = "TPZZ759/ferric-pdf";
 
-/// Where every PdfCraft release is listed.
-pub const RELEASES_PAGE: &str = "https://github.com/TPZZ759/rust-pdf-editor/releases";
+/// Where every FerricPDF release is listed.
+pub const RELEASES_PAGE: &str = "https://github.com/TPZZ759/ferric-pdf/releases";
 
 /// The latest published release.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,7 +309,7 @@ pub(crate) fn dialog(app: &mut PdfCraftApp, ctx: &egui::Context) {
             }
             Check::Done(Ok(r)) if is_newer(&r.version, &current) => {
                 let version = r.display_version();
-                ui.label(egui::RichText::new(crate::i18n::fmt(tl!("PdfCraft {v} is available."), &[("v", version)])).strong());
+                ui.label(egui::RichText::new(crate::i18n::fmt(tl!("FerricPDF {v} is available."), &[("v", version)])).strong());
                 ui.label(
                     egui::RichText::new(crate::i18n::fmt(
                         tl!("You have version {c}. Download the new version from its release page."),
@@ -327,7 +327,7 @@ pub(crate) fn dialog(app: &mut PdfCraftApp, ctx: &egui::Context) {
                 available_release = Some(r.clone());
             }
             Check::Done(Ok(r)) => {
-                ui.label(crate::i18n::fmt(tl!("PdfCraft {c} is up to date."), &[("c", &current)]));
+                ui.label(crate::i18n::fmt(tl!("FerricPDF {c} is up to date."), &[("c", &current)]));
                 if r.version != current {
                     ui.label(egui::RichText::new(format!("Latest release: {}", r.version)).small().color(t.text_muted));
                 }

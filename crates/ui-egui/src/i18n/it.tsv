@@ -90,7 +90,6 @@
 	Side panels	Pannelli laterali
 	Enable Acrobat JavaScript	Abilita JavaScript di Acrobat
 	OK	OK
-	Join our Discord	Unisciti al nostro Discord
 	Close	Chiudi
 	Next / previous match	Risultato successivo/precedente
 	Copy selected text	Copia testo selezionato
@@ -156,9 +155,8 @@
 	Next page	Pagina successiva
 	Previous page	Pagina precedente
 	Current page — type a page number or label (such as iv) and press Enter	Pagina corrente: digita un numero o un'etichetta di pagina (ad esempio iv) e premi Invio
-	Welcome to PdfCraft	Benvenuto in PdfCraft
+	Welcome to FerricPDF	Benvenuto in FerricPDF
 	An open-source PDF workbench — local, private, and scriptable.	Un banco di lavoro PDF open source: locale, riservato e programmabile.
-	Join the ArtCraft community	Unisciti alla community di ArtCraft
 	Get help, share feedback and follow development on Discord.	Chiedi aiuto, condividi commenti e segui lo sviluppo su Discord.
 	Recommended tools	Strumenti consigliati
 	Use now	Usa ora
@@ -304,12 +302,9 @@
 	Split document…	Dividi documento…
 	Number pages…	Numera pagine…
 	Keyboard shortcuts	Scorciatoie da tastiera
-	Join the ArtCraft Discord	Unisciti al Discord di ArtCraft
-	PdfCraft web page	Pagina web di PdfCraft
-	PdfCraft on GitHub	PdfCraft su GitHub
-	ArtCraft website	Sito web di ArtCraft
+	FerricPDF on GitHub	FerricPDF su GitHub
 	Check for updates…	Verifica aggiornamenti…
-	About PdfCraft	Informazioni su PdfCraft
+	About FerricPDF	Informazioni su FerricPDF
 	Export a PDF	Esporta un PDF
 	Export to	Esporta in
 	Microsoft Word (.docx)	Microsoft Word (.docx)
@@ -760,9 +755,9 @@
 	Check for updates	Verifica aggiornamenti
 	No check has run yet.	Nessuna verifica eseguita finora.
 	Checking for a newer version…	Ricerca di una versione più recente…
-	PdfCraft {v} is available.	PdfCraft {v} è disponibile.
+	FerricPDF {v} is available.	FerricPDF {v} è disponibile.
 	You have version {c}. Download the new version from its release page.	Hai la versione {c}. Scarica la nuova versione dalla sua pagina di rilascio.
-	PdfCraft {c} is up to date.	PdfCraft {c} è aggiornato.
+	FerricPDF {c} is up to date.	FerricPDF {c} è aggiornato.
 	Couldn't check for updates: {e}	Impossibile verificare gli aggiornamenti: {e}
 	You have version {c}. All releases are listed at {page}.	Hai la versione {c}. Tutte le versioni sono elencate su {page}.
 	Asks GitHub for the latest release. Nothing is downloaded or installed automatically.	Chiede a GitHub qual è l'ultima versione. Nulla viene scaricato o installato automaticamente.
@@ -2424,3 +2419,6 @@ animation effects	Off	Disattivati
 	Alt-click selects artwork that covers the whole page.	Alt+clic seleziona la grafica che copre l'intera pagina.
 	Shown in {font}: the document's font doesn't have these characters.	Mostrato in {font}: il carattere del documento non contiene questi caratteri.
 	Approximate preview: this text can't be set in the document's fonts.	Anteprima approssimativa: questo testo non può essere composto con i caratteri del documento.
+	Releases & downloads	Versioni e download
+	Report an issue	Segnala un problema
+	Upstream PdfCraft	Progetto originale PdfCraft

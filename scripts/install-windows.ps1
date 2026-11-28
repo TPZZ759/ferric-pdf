@@ -1,5 +1,5 @@
-﻿# Per-user Windows installer for PdfCraft (dev) — no admin rights required.
-# Installs pdfcraft.exe, pdfcraft-cli.exe, pdfcraft-preview.dll (native 64-bit
+﻿# Per-user Windows installer for FerricPDF — no admin rights required.
+# Installs ferricpdf.exe, ferricpdf-cli.exe, ferricpdf-preview.dll (native 64-bit
 # Outlook & File Explorer PDF Preview Handler + PDF Cover Thumbnail Provider),
 # Explorer right-click PDF actions, and offline OCR/font models.
 # Works either from an extracted GitHub Release zip (binaries beside this script)
@@ -8,7 +8,7 @@
 param(
     [string]$SourceDir = '',
     [string]$ModelsDir = '',
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\PdfCraftDev'),
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\FerricPDF'),
     [switch]$SkipDefender,
     [switch]$Uninstall
 )
@@ -22,10 +22,12 @@ $PrevHost64AppId = '{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}'
 $ThumbnailClsid = '{A8F3D4B1-9E2C-4A7F-8B51-3E6D4C2A9F10}'
 $ThumbnailProviderGuid = '{e357fccd-a995-4576-b01f-234630154e96}'
 
-$prog = 'PdfCraftDev.Document'
-$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\PdfCraft (dev).lnk'
+$prog = 'FerricPDF.Document'
+$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\FerricPDF.lnk'
+$legacyStartMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\PdfCraft (dev).lnk'
 $shellMenuBase = 'Classes\SystemFileAssociations\.pdf\shell'
-$shellMenuKeys = @('PdfCraftCombine', 'PdfCraftOcr', 'PdfCraftCompressEmail')
+$shellMenuKeys = @('FerricPdfCombine', 'FerricPdfOcr', 'FerricPdfCompressEmail')
+$legacyShellMenuKeys = @('PdfCraftCombine', 'PdfCraftOcr', 'PdfCraftCompressEmail')
 
 function Set-Key($path, $name, $value, [string]$root = 'HKCU:\Software') {
     $k = Join-Path $root $path
@@ -81,14 +83,14 @@ function Test-IsAdministrator {
 }
 
 if ($Uninstall) {
-    Write-Host "Uninstalling PdfCraft (dev)..."
+    Write-Host "Uninstalling FerricPDF..."
 
     # Remove Preview Handler COM registrations
     Remove-KeyIfExists "Classes\CLSID\$PreviewClsid"
     Remove-ValueIfExists 'Microsoft\Windows\CurrentVersion\PreviewHandlers' $PreviewClsid
     Remove-ShellExIfMatch "Classes\.pdf\shellex\$PreviewHandlerGuid" $PreviewClsid
     Remove-KeyIfExists "Classes\$prog\shellex\$PreviewHandlerGuid"
-    Remove-KeyIfExists "Classes\Applications\pdfcraft.exe\shellex\$PreviewHandlerGuid"
+    Remove-KeyIfExists "Classes\Applications\ferricpdf.exe\shellex\$PreviewHandlerGuid"
     if (Test-IsAdministrator) {
         Remove-ValueIfExists 'Microsoft\Windows\CurrentVersion\PreviewHandlers' $PreviewClsid 'HKLM:\SOFTWARE'
     }
@@ -97,19 +99,19 @@ if ($Uninstall) {
     Remove-KeyIfExists "Classes\CLSID\$ThumbnailClsid"
     Remove-ShellExIfMatch "Classes\.pdf\ShellEx\$ThumbnailProviderGuid" $ThumbnailClsid
     Remove-KeyIfExists "Classes\$prog\ShellEx\$ThumbnailProviderGuid"
-    Remove-KeyIfExists "Classes\Applications\pdfcraft.exe\ShellEx\$ThumbnailProviderGuid"
+    Remove-KeyIfExists "Classes\Applications\ferricpdf.exe\ShellEx\$ThumbnailProviderGuid"
 
-    # Remove Windows Explorer Right-Click Shell Menu entries
-    foreach ($menuKey in $shellMenuKeys) {
+    # Remove Windows Explorer Right-Click Shell Menu entries (current + legacy)
+    foreach ($menuKey in ($shellMenuKeys + $legacyShellMenuKeys)) {
         Remove-KeyIfExists "$shellMenuBase\$menuKey"
     }
 
     # Remove per-user file association and capabilities
     Remove-KeyIfExists "Classes\$prog"
     Remove-ValueIfExists 'Classes\.pdf\OpenWithProgids' $prog
-    Remove-KeyIfExists 'Classes\Applications\pdfcraft.exe'
-    Remove-KeyIfExists 'PdfCraftDev'
-    Remove-ValueIfExists 'RegisteredApplications' 'PdfCraft (dev)'
+    Remove-KeyIfExists 'Classes\Applications\ferricpdf.exe'
+    Remove-KeyIfExists 'FerricPDF'
+    Remove-ValueIfExists 'RegisteredApplications' 'FerricPDF'
 
     # Remove Start Menu shortcut
     if (Test-Path $startMenu) {
@@ -118,7 +120,7 @@ if ($Uninstall) {
 
     # Remove installed binaries and models (best-effort if preview/thumbnail surrogate still holds DLL)
     if (Test-Path $InstallDir) {
-        foreach ($rel in @('pdfcraft.exe', 'pdfcraft-cli.exe', 'pdfcraft-preview.dll', 'pdfcraft-preview.dll.old')) {
+        foreach ($rel in @('ferricpdf.exe', 'ferricpdf-cli.exe', 'ferricpdf-preview.dll', 'ferricpdf-preview.dll.old', 'BUILD-INFO.txt', 'LAUNCH-FERRICPDF.cmd')) {
             $p = Join-Path $InstallDir $rel
             if (Test-Path $p) {
                 try {
@@ -144,24 +146,24 @@ if ($Uninstall) {
     }
 
     Notify-ShellChanged
-    Write-Host "Uninstalled PdfCraft (dev) registrations, thumbnail provider ($ThumbnailClsid), preview handler ($PreviewClsid), and context menus."
+    Write-Host "Uninstalled FerricPDF registrations, thumbnail provider ($ThumbnailClsid), preview handler ($PreviewClsid), and context menus."
     return
 }
 
 # Resolve source binaries directory
 if (-not $SourceDir) {
-    if (Test-Path (Join-Path $PSScriptRoot 'pdfcraft.exe')) {
+    if (Test-Path (Join-Path $PSScriptRoot 'ferricpdf.exe')) {
         $SourceDir = $PSScriptRoot
-    } elseif (Test-Path (Join-Path $PSScriptRoot '..\target\release\pdfcraft.exe')) {
+    } elseif (Test-Path (Join-Path $PSScriptRoot '..\target\release\ferricpdf.exe')) {
         $SourceDir = (Resolve-Path (Join-Path $PSScriptRoot '..\target\release')).Path
     } else {
-        throw "Could not find pdfcraft.exe beside this script or in ..\target\release. Pass -SourceDir."
+        throw "Could not find ferricpdf.exe beside this script or in ..\target\release. Pass -SourceDir."
     }
 }
 
-$srcApp = Join-Path $SourceDir 'pdfcraft.exe'
-$srcCli = Join-Path $SourceDir 'pdfcraft-cli.exe'
-$srcPreview = Join-Path $SourceDir 'pdfcraft-preview.dll'
+$srcApp = Join-Path $SourceDir 'ferricpdf.exe'
+$srcCli = Join-Path $SourceDir 'ferricpdf-cli.exe'
+$srcPreview = Join-Path $SourceDir 'ferricpdf-preview.dll'
 if (-not (Test-Path $srcPreview)) {
     $altPreview = Join-Path $SourceDir 'pdfcraft_preview.dll'
     if (Test-Path $altPreview) {
@@ -169,7 +171,7 @@ if (-not (Test-Path $srcPreview)) {
     }
 }
 if (-not (Test-Path $srcApp)) {
-    throw "Missing pdfcraft.exe at $srcApp"
+    throw "Missing ferricpdf.exe at $srcApp"
 }
 
 # Resolve models directory (OCR models + look-alike fonts)
@@ -201,24 +203,38 @@ if (-not $SkipDefender) {
 }
 
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
-$dstApp = Join-Path $InstallDir 'pdfcraft.exe'
-$dstCli = Join-Path $InstallDir 'pdfcraft-cli.exe'
-$dstPreview = Join-Path $InstallDir 'pdfcraft-preview.dll'
+$dstApp = Join-Path $InstallDir 'ferricpdf.exe'
+$dstCli = Join-Path $InstallDir 'ferricpdf-cli.exe'
+$dstPreview = Join-Path $InstallDir 'ferricpdf-preview.dll'
 
 # Ensure the installed app is not open
-$running = Get-Process -Name pdfcraft -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $dstApp }
+$running = Get-Process -Name ferricpdf -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $dstApp }
 if ($running) {
     $visible = $running | Where-Object { $_.MainWindowHandle -ne 0 }
     if ($visible) {
-        throw "Close the open PdfCraft (dev) window first, then run this script again."
+        throw "Close the open FerricPDF window first, then run this script again."
     }
     $running | Stop-Process -Force
     Start-Sleep -Milliseconds 500
 }
 
 Copy-Item $srcApp $dstApp -Force
+
+# Atomic rename-swap for ferricpdf-cli.exe in case an active MCP client holds the old binary open
 if (Test-Path $srcCli) {
-    Copy-Item $srcCli $dstCli -Force
+    try {
+        Copy-Item $srcCli $dstCli -Force
+    } catch {
+        $oldCli = "$dstCli.old.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+        Move-Item $dstCli $oldCli -Force
+        Copy-Item $srcCli $dstCli -Force
+    }
+}
+
+# Copy BUILD-INFO.txt beside ferricpdf.exe so Help -> Check for updates knows the installed release tag
+$srcBuildInfo = Join-Path $SourceDir 'BUILD-INFO.txt'
+if (Test-Path $srcBuildInfo) {
+    Copy-Item $srcBuildInfo (Join-Path $InstallDir 'BUILD-INFO.txt') -Force
 }
 
 # Install native Outlook & File Explorer Preview Handler + Thumbnail Provider DLL (safe live-replace if prevhost.exe/dllhost.exe holds it)
@@ -239,10 +255,10 @@ if (Test-Path $srcPreview) {
     }
     $previewInstalled = $true
 } else {
-    Write-Warning "pdfcraft-preview.dll not found in $SourceDir; Outlook/Explorer PDF preview handler and thumbnail provider were not installed."
+    Write-Warning "ferricpdf-preview.dll not found in $SourceDir; Outlook/Explorer PDF preview handler and thumbnail provider were not installed."
 }
 
-# Install models beside pdfcraft.exe so the app is fully self-contained and offline-ready
+# Install models beside ferricpdf.exe so the app is fully self-contained and offline-ready
 $dstModels = Join-Path $InstallDir 'models'
 if ($ModelsDir -and (Test-Path $ModelsDir)) {
     $srcResolved = (Resolve-Path $ModelsDir).Path.TrimEnd('\')
@@ -263,6 +279,16 @@ if ($ModelsDir -and (Test-Path $ModelsDir)) {
     Write-Warning "No models folder found; OCR and look-alike font fallback will be unavailable until models are placed at $dstModels."
 }
 
+# Clean up any legacy PdfCraftDev shell menus & Start Menu shortcut to avoid duplicates
+foreach ($legacyKey in $legacyShellMenuKeys) {
+    Remove-KeyIfExists "$shellMenuBase\$legacyKey"
+}
+if (Test-Path $legacyStartMenu) {
+    Remove-Item $legacyStartMenu -Force -ErrorAction SilentlyContinue
+}
+Remove-ValueIfExists 'RegisteredApplications' 'PdfCraft (dev)'
+Remove-ValueIfExists 'Classes\.pdf\OpenWithProgids' 'PdfCraftDev.Document'
+
 # Register per-user .pdf association in HKCU (no admin rights required)
 $cmd  = "`"$dstApp`" `"%1`""
 $icon = "`"$dstApp`",0"
@@ -272,59 +298,59 @@ Set-Key "Classes\$prog" '' 'PDF Document'
 Set-Key "Classes\$prog\DefaultIcon" '' $docIcon
 Set-Key "Classes\$prog\shell\open\command" '' $cmd
 Set-Key 'Classes\.pdf\OpenWithProgids' $prog ''
-Set-Key 'Classes\Applications\pdfcraft.exe' 'FriendlyAppName' 'PdfCraft (dev)'
-Set-Key 'Classes\Applications\pdfcraft.exe\DefaultIcon' '' $docIcon
-Set-Key 'Classes\Applications\pdfcraft.exe\SupportedTypes' '.pdf' ''
-Set-Key 'Classes\Applications\pdfcraft.exe\shell\open\command' '' $cmd
-Set-Key 'PdfCraftDev\Capabilities' 'ApplicationName' 'PdfCraft (dev)'
-Set-Key 'PdfCraftDev\Capabilities' 'ApplicationDescription' 'PDF editor (development build)'
-Set-Key 'PdfCraftDev\Capabilities' 'ApplicationIcon' $icon
-Set-Key 'PdfCraftDev\Capabilities\FileAssociations' '.pdf' $prog
-Set-Key 'RegisteredApplications' 'PdfCraft (dev)' 'Software\PdfCraftDev\Capabilities'
+Set-Key 'Classes\Applications\ferricpdf.exe' 'FriendlyAppName' 'FerricPDF'
+Set-Key 'Classes\Applications\ferricpdf.exe\DefaultIcon' '' $docIcon
+Set-Key 'Classes\Applications\ferricpdf.exe\SupportedTypes' '.pdf' ''
+Set-Key 'Classes\Applications\ferricpdf.exe\shell\open\command' '' $cmd
+Set-Key 'FerricPDF\Capabilities' 'ApplicationName' 'FerricPDF'
+Set-Key 'FerricPDF\Capabilities' 'ApplicationDescription' 'FerricPDF — Native Rust PDF Workstation'
+Set-Key 'FerricPDF\Capabilities' 'ApplicationIcon' $icon
+Set-Key 'FerricPDF\Capabilities\FileAssociations' '.pdf' $prog
+Set-Key 'RegisteredApplications' 'FerricPDF' 'Software\FerricPDF\Capabilities'
 
 # Register Windows Explorer Right-Click Shell Menu entries for .pdf (HKCU, zero admin required)
-Set-Key "$shellMenuBase\PdfCraftCombine" '' 'Combine in PdfCraft'
-Set-Key "$shellMenuBase\PdfCraftCombine" 'Icon' $icon
-Set-Key "$shellMenuBase\PdfCraftCombine\command" '' "`"$dstApp`" --combine `"%1`""
+Set-Key "$shellMenuBase\FerricPdfCombine" '' 'Combine in FerricPDF'
+Set-Key "$shellMenuBase\FerricPdfCombine" 'Icon' $icon
+Set-Key "$shellMenuBase\FerricPdfCombine\command" '' "`"$dstApp`" --combine `"%1`""
 
-Set-Key "$shellMenuBase\PdfCraftOcr" '' 'Make Searchable (OCR) in PdfCraft'
-Set-Key "$shellMenuBase\PdfCraftOcr" 'Icon' $icon
-Set-Key "$shellMenuBase\PdfCraftOcr\command" '' "`"$dstApp`" --ocr `"%1`""
+Set-Key "$shellMenuBase\FerricPdfOcr" '' 'Make Searchable (OCR) in FerricPDF'
+Set-Key "$shellMenuBase\FerricPdfOcr" 'Icon' $icon
+Set-Key "$shellMenuBase\FerricPdfOcr\command" '' "`"$dstApp`" --ocr `"%1`""
 
-Set-Key "$shellMenuBase\PdfCraftCompressEmail" '' 'Compress for Email in PdfCraft'
-Set-Key "$shellMenuBase\PdfCraftCompressEmail" 'Icon' $icon
-Set-Key "$shellMenuBase\PdfCraftCompressEmail\command" '' "`"$dstApp`" --compress-email `"%1`""
+Set-Key "$shellMenuBase\FerricPdfCompressEmail" '' 'Compress for Email in FerricPDF'
+Set-Key "$shellMenuBase\FerricPdfCompressEmail" 'Icon' $icon
+Set-Key "$shellMenuBase\FerricPdfCompressEmail\command" '' "`"$dstApp`" --compress-email `"%1`""
 
-# Register native 64-bit PdfCraft COM Preview Handler + PDF Cover Thumbnail Provider
+# Register native 64-bit FerricPDF COM Preview Handler + PDF Cover Thumbnail Provider
 $hklmRegistered = $false
 if ($previewInstalled) {
     # 1. Outlook Classic & File Explorer Preview Handler (`IPreviewHandler`)
-    Set-Key "Classes\CLSID\$PreviewClsid" '' 'PdfCraft PDF Previewer'
-    Set-Key "Classes\CLSID\$PreviewClsid" 'DisplayName' 'PdfCraft PDF Previewer'
+    Set-Key "Classes\CLSID\$PreviewClsid" '' 'FerricPDF Previewer'
+    Set-Key "Classes\CLSID\$PreviewClsid" 'DisplayName' 'FerricPDF Previewer'
     Set-Key "Classes\CLSID\$PreviewClsid" 'AppID' $PrevHost64AppId
     Set-DwordKey "Classes\CLSID\$PreviewClsid" 'EnablePreviewHandler' 1
     Set-Key "Classes\CLSID\$PreviewClsid\InprocServer32" '' $dstPreview
     Set-Key "Classes\CLSID\$PreviewClsid\InprocServer32" 'ThreadingModel' 'Apartment'
 
-    Set-Key 'Microsoft\Windows\CurrentVersion\PreviewHandlers' $PreviewClsid 'PdfCraft PDF Previewer'
+    Set-Key 'Microsoft\Windows\CurrentVersion\PreviewHandlers' $PreviewClsid 'FerricPDF Previewer'
     Set-Key "Classes\.pdf\shellex\$PreviewHandlerGuid" '' $PreviewClsid
     Set-Key "Classes\$prog\shellex\$PreviewHandlerGuid" '' $PreviewClsid
-    Set-Key "Classes\Applications\pdfcraft.exe\shellex\$PreviewHandlerGuid" '' $PreviewClsid
+    Set-Key "Classes\Applications\ferricpdf.exe\shellex\$PreviewHandlerGuid" '' $PreviewClsid
 
     # Some Classic Outlook builds also check HKLM\...\PreviewHandlers; register there automatically if elevated.
     if (Test-IsAdministrator) {
-        Set-Key 'Microsoft\Windows\CurrentVersion\PreviewHandlers' $PreviewClsid 'PdfCraft PDF Previewer' 'HKLM:\SOFTWARE'
+        Set-Key 'Microsoft\Windows\CurrentVersion\PreviewHandlers' $PreviewClsid 'FerricPDF Previewer' 'HKLM:\SOFTWARE'
         $hklmRegistered = $true
     }
 
     # 2. Windows File Explorer PDF Cover Thumbnail Provider (`IThumbnailProvider`)
-    Set-Key "Classes\CLSID\$ThumbnailClsid" '' 'PdfCraft PDF Thumbnail Provider'
+    Set-Key "Classes\CLSID\$ThumbnailClsid" '' 'FerricPDF Thumbnail Provider'
     Set-Key "Classes\CLSID\$ThumbnailClsid\InprocServer32" '' $dstPreview
     Set-Key "Classes\CLSID\$ThumbnailClsid\InprocServer32" 'ThreadingModel' 'Apartment'
 
     Set-Key "Classes\.pdf\ShellEx\$ThumbnailProviderGuid" '' $ThumbnailClsid
     Set-Key "Classes\$prog\ShellEx\$ThumbnailProviderGuid" '' $ThumbnailClsid
-    Set-Key "Classes\Applications\pdfcraft.exe\ShellEx\$ThumbnailProviderGuid" '' $ThumbnailClsid
+    Set-Key "Classes\Applications\ferricpdf.exe\ShellEx\$ThumbnailProviderGuid" '' $ThumbnailClsid
 }
 
 # Create Start Menu shortcut
@@ -335,7 +361,7 @@ try {
     $sc.WorkingDirectory = $InstallDir
     # WScript.Shell IconLocation requires an unquoted path (quotes break Start Menu & Taskbar icon resolution).
     $sc.IconLocation = "$dstApp,0"
-    $sc.Description = 'PdfCraft (dev) PDF Editor'
+    $sc.Description = 'FerricPDF — Native Rust PDF Workstation'
     $sc.Save()
 } catch {
     Write-Warning "Could not create Start Menu shortcut: $_"
@@ -345,18 +371,18 @@ try {
 Notify-ShellChanged
 
 # Verify HKCU registration actually persisted
-$regCheck = & reg.exe query 'HKCU\Software\RegisteredApplications' /v 'PdfCraft (dev)' 2>&1
+$regCheck = & reg.exe query 'HKCU\Software\RegisteredApplications' /v 'FerricPDF' 2>&1
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "Registry verification did not find PdfCraft (dev) under HKCU\Software\RegisteredApplications."
+    Write-Warning "Registry verification did not find FerricPDF under HKCU\Software\RegisteredApplications."
 }
 if ($previewInstalled) {
     $prevCheck = & reg.exe query "HKCU\Software\Classes\CLSID\$PreviewClsid\InprocServer32" /ve 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Registry verification did not find PdfCraft preview handler COM registration."
+        Write-Warning "Registry verification did not find FerricPDF preview handler COM registration."
     }
     $thumbCheck = & reg.exe query "HKCU\Software\Classes\CLSID\$ThumbnailClsid\InprocServer32" /ve 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Registry verification did not find PdfCraft thumbnail provider COM registration."
+        Write-Warning "Registry verification did not find FerricPDF thumbnail provider COM registration."
     }
 }
 
@@ -376,10 +402,10 @@ if ($previewInstalled) {
     } else {
         Write-Host "Outlook Reg: HKCU registered (no admin). Restart Outlook if open."
         Write-Host "             If Classic Outlook still asks for a previewer, approve it once in an elevated shell:"
-        Write-Host "             reg add `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PreviewHandlers`" /v `"$PreviewClsid`" /t REG_SZ /d `"PdfCraft PDF Previewer`" /f"
+        Write-Host "             reg add `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PreviewHandlers`" /v `"$PreviewClsid`" /t REG_SZ /d `"FerricPDF Previewer`" /f"
     }
 }
 Write-Host "Shell Menu:  Combine, Make Searchable (OCR), Compress for Email (HKCU .pdf right-click)"
 Write-Host "Models:      $modelCount files in $dstModels"
 Write-Host "Start Menu:  $startMenu"
-Write-Host "Association: Registered 'PdfCraft (dev)' for .pdf (Settings -> Default apps to make it default)"
+Write-Host "Association: Registered 'FerricPDF' for .pdf (Settings -> Default apps to make it default)"

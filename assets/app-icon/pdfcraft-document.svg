@@ -1,9 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <path d="M46 14 H162 L212 64 V230 A14 14 0 0 1 198 244 H46 A14 14 0 0 1 32 230 V28 A14 14 0 0 1 46 14 Z" fill="#FFFFFF" stroke="#94A3B8" stroke-width="5"/>
-  <path d="M162 14 L212 64 H172 A10 10 0 0 1 162 54 Z" fill="#DBEAFE" stroke="#94A3B8" stroke-width="4" stroke-linejoin="round"/>
-  <rect x="58" y="66" width="74" height="10" rx="5" fill="#94A3B8"/>
-  <rect x="58" y="90" width="122" height="10" rx="5" fill="#CBD5E1"/>
-  <rect x="58" y="112" width="102" height="10" rx="5" fill="#CBD5E1"/>
-  <rect x="22" y="142" width="212" height="72" rx="16" fill="#1464D8"/>
-  <text x="128" y="195" text-anchor="middle" font-family="Inter, Segoe UI, Arial, sans-serif" font-weight="700" font-size="48" fill="#FFFFFF">PDF</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="PDF Document">
+  <title>FerricPDF Document</title>
+  <defs>
+    <linearGradient id="paper" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fcfdff"/>
+      <stop offset="100%" stop-color="#ebeff6"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f27638"/>
+      <stop offset="55%" stop-color="#d44620"/>
+      <stop offset="100%" stop-color="#a82a14"/>
+    </linearGradient>
+  </defs>
+  <path d="M 100 28 L 328 28 L 440 140 L 440 456 Q 440 484 412 484 L 100 484 Q 72 484 72 456 L 72 56 Q 72 28 100 28 Z" fill="url(#paper)" stroke="#8c98ae" stroke-width="10"/>
+  <polygon points="328,28 440,140 328,140" fill="#c2ccdc"/>
+  <rect x="118" y="92" width="142" height="22" rx="6" fill="#c8d1e0"/>
+  <rect x="118" y="134" width="172" height="18" rx="6" fill="#d6ddea"/>
+  <rect x="118" y="366" width="276" height="20" rx="6" fill="#c6cfde"/>
+  <rect x="118" y="408" width="226" height="20" rx="6" fill="#d4dce9"/>
+  <rect x="46" y="198" width="366" height="132" rx="22" fill="url(#ribbon)"/>
+  <text x="229" y="294" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-weight="700" font-size="92" fill="#fffdfa">PDF</text>
 </svg>

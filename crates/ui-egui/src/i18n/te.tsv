@@ -70,7 +70,6 @@ comment menu	Edit	సవరించు
 	Side panels	సైడ్ ప్యానెల్‌లు
 	Enable Acrobat JavaScript	Acrobat JavaScriptను ప్రారంభించు
 	OK	సరే
-	Join our Discord	మా Discordలో చేరండి
 	Close	మూసివేయి
 	Next / previous match	తదుపరి / మునుపటి సరిపోలిక
 	Copy selected text	ఎంచుకున్న టెక్స్ట్‌ను కాపీ చేయి
@@ -136,9 +135,8 @@ comment menu	Edit	సవరించు
 	Next page	తదుపరి పేజీ
 	Previous page	మునుపటి పేజీ
 	Current page — type a page number or label (such as iv) and press Enter	ప్రస్తుత పేజీ — పేజీ సంఖ్యను లేదా లేబుల్‌ను (iv వంటిది) టైప్ చేసి Enter నొక్కండి
-	Welcome to PdfCraft	PdfCraftకు స్వాగతం
+	Welcome to FerricPDF	FerricPDFకు స్వాగతం
 	An open-source PDF workbench — local, private, and scriptable.	ఓపెన్-సోర్స్ PDF వర్క్‌బెంచ్ — మీ కంప్యూటర్‌లోనే నడుస్తుంది, గోప్యంగా ఉంటుంది, స్క్రిప్ట్‌లతో ఆటోమేట్ చేయవచ్చు.
-	Join the ArtCraft community	ArtCraft కమ్యూనిటీలో చేరండి
 	Get help, share feedback and follow development on Discord.	Discordలో సహాయం పొందండి, మీ అభిప్రాయాన్ని పంచుకోండి, అభివృద్ధిని అనుసరించండి.
 	Recommended tools	సిఫార్సు చేసిన సాధనాలు
 	Use now	ఇప్పుడే ఉపయోగించు
@@ -284,12 +282,9 @@ comment menu	Edit	సవరించు
 	Split document…	పత్రాన్ని విభజించు…
 	Number pages…	పేజీలకు సంఖ్యలు వేయి…
 	Keyboard shortcuts	కీబోర్డ్ షార్ట్‌కట్‌లు
-	Join the ArtCraft Discord	ArtCraft Discordలో చేరండి
-	PdfCraft web page	PdfCraft వెబ్ పేజీ
-	PdfCraft on GitHub	GitHubలో PdfCraft
-	ArtCraft website	ArtCraft వెబ్‌సైట్
+	FerricPDF on GitHub	GitHubలో FerricPDF
 	Check for updates…	అప్‌డేట్‌ల కోసం తనిఖీ చేయి…
-	About PdfCraft	PdfCraft గురించి
+	About FerricPDF	FerricPDF గురించి
 	Export a PDF	PDFను ఎగుమతి చేయి
 	Export to	ఎగుమతి ఫార్మాట్
 	Microsoft Word (.docx)	Microsoft Word పత్రం (.docx)
@@ -738,9 +733,9 @@ comment menu	Edit	సవరించు
 	Check for updates	అప్‌డేట్‌ల కోసం తనిఖీ చేయి
 	No check has run yet.	ఇంకా తనిఖీ జరగలేదు.
 	Checking for a newer version…	కొత్త వెర్షన్ కోసం తనిఖీ చేస్తోంది…
-	PdfCraft {v} is available.	PdfCraft {v} అందుబాటులో ఉంది.
+	FerricPDF {v} is available.	FerricPDF {v} అందుబాటులో ఉంది.
 	You have version {c}. Download the new version from its release page.	మీ వద్ద వెర్షన్ {c} ఉంది. కొత్త వెర్షన్‌ను దాని విడుదల పేజీ నుండి డౌన్‌లోడ్ చేసుకోండి.
-	PdfCraft {c} is up to date.	PdfCraft {c} తాజా వెర్షన్.
+	FerricPDF {c} is up to date.	FerricPDF {c} తాజా వెర్షన్.
 	Couldn't check for updates: {e}	అప్‌డేట్‌ల కోసం తనిఖీ చేయడం సాధ్యం కాలేదు: {e}
 	You have version {c}. All releases are listed at {page}.	మీ వద్ద వెర్షన్ {c} ఉంది. అన్ని విడుదలల జాబితా: {page}.
 	Asks GitHub for the latest release. Nothing is downloaded or installed automatically.	తాజా విడుదల గురించి GitHubను అడుగుతుంది. ఏదీ ఆటోమేటిక్‌గా డౌన్‌లోడ్ లేదా ఇన్‌స్టాల్ చేయబడదు.
@@ -2328,3 +2323,6 @@ animation effects	Off	ఆఫ్
 	Alt-click selects artwork that covers the whole page.	మొత్తం పేజీని కప్పే చిత్రాన్ని ఎంచుకోవడానికి Alt నొక్కి క్లిక్ చేయండి.
 	Shown in {font}: the document's font doesn't have these characters.	{font}లో చూపబడింది: పత్రం యొక్క ఫాంట్‌లో ఈ అక్షరాలు లేవు.
 	Approximate preview: this text can't be set in the document's fonts.	సుమారు ప్రివ్యూ: ఈ వచనాన్ని పత్రం యొక్క ఫాంట్‌లలో అమర్చలేము.
+	Releases & downloads	విడుదలలు & డౌన్‌లోడ్‌లు
+	Report an issue	సమస్యను నివేదించండి
+	Upstream PdfCraft	మూల ప్రాజెక్ట్ PdfCraft
