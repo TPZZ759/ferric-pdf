@@ -1,11 +1,11 @@
 ---
 name: ferricpdf-agent
-description: Search folders of PDFs, extract structured tables offline, inspect/OCR/edit/redact/combine PDFs, edit and enhance embedded PDF images, and navigate the live FerricPDF desktop window via MCP and ferricpdf-cli.
+description: Search folders of PDFs, extract structured tables offline, extract and edit handwriting offline (hybrid TrOCR + PP-OCRv6, style-matched editing, direct ink ops), clean-polish PDFs with zero metadata, inspect/OCR/edit/redact/combine PDFs, edit embedded images, and navigate the live FerricPDF desktop window via MCP and ferricpdf-cli.
 ---
 
 # FerricPDF Agent Skill
 
-Use this skill whenever the user wants to find information across PDF folders, extract tables or text, OCR scanned documents, inspect/enhance/edit embedded PDF images, redact sensitive data, fill forms, reorganize pages, or open and navigate documents live in the FerricPDF desktop app.
+Use this skill whenever the user wants to find information across PDF folders, extract tables or text, extract or edit handwritten PDFs offline, clean-polish PDFs to zero metadata/EXIF/editor traces, OCR scanned documents, inspect/enhance/edit embedded PDF images, redact sensitive data, fill forms, reorganize pages, or open and navigate documents live in the FerricPDF desktop app.
 
 ## Prerequisites
 
@@ -49,7 +49,15 @@ FerricPDF supports direct raster Image XObjects **and** single-image Form XObjec
    - **Replace / Extract / Delete**: `replace` (`path`), `delete`, or extract to disk via `image_save { "doc": <id>, "page": 1, "image": 1, "path": "<out.png>" }`.
 3. Every `image_edit` call is a single undoable step (`edit_undo`). Save with `doc_save` and call `gui_reload_active` if open in the desktop app.
 
-### 5. Driving the Live FerricPDF Desktop GUI
+### 5. Offline Handwriting Studio & Zero-Metadata Clean Polish
+
+1. **Extract Handwriting (`handwriting_extract`)**: Call `handwriting_extract { "doc": <id>, "pages": [1], "dpi": 240, "suppress_rules": true, "enhance_chromatic_ink": true, "use_trocr_fusion": true, "apply_searchable_layer": true, "out_ink_png": "ink.png", "out_vector_pdf": "vector.pdf" }`. Returns per-line text, Markdown, script classification (`handwritten | printed`), pen ink hex, slant, stroke width, and optional transparent RGBA ink PNG + even-odd cubic Bézier vector PDF.
+2. **Analyze Writer Style (`handwriting_analyze_style`)**: Call `tool_call { "name": "handwriting_analyze_style", "arguments": { "doc": <id>, "page": 1, "rect": [x0, y0, x1, y1] } }` to inspect pen RGB, paper RGB, nib width, slant, optical blur, detected ruled lines, and best-matching OFL handwriting face.
+3. **In-Place Style-Matched Handwriting Edit (`handwriting_edit`)**: Call `handwriting_edit { "doc": <id>, "page": 1, "rect": [x0, y0, x1, y1], "text": "$4,150.00", "mode": "match_writer" }` (modes: `match_writer`, `preset` with `style` from `Caveat | Kalam | Patrick Hand | Architects Daughter | Indie Flower | Shadows Into Light Two | Dancing Script`, or `typed`). Preserves shadowed paper gradients and reconstructs ruled lines seamlessly. Undoable.
+4. **Direct Ink Operations (`handwriting_ink_op`)**: Call `tool_call { "name": "handwriting_ink_op", "arguments": { "doc": <id>, "page": 1, "op": "recolor | erase | transform | move | weight_clean | vectorize | freehand_pen", ... } }` using `rect`, freeform `lasso` polygon, `brush_points`, or `strokes` — zero OCR required, undoable.
+5. **Zero-Metadata Clean Polish & Export (`doc_polish`)**: Call `doc_polish { "doc": <id>, "out": "clean.pdf", "maximum": true, "uniform_flatten_dpi": 300 }` (or pass `"path"` for a file on disk). Strips all `/Info`, `/ModDate`, XMP, `/PieceInfo`, thumbnails, JPEG/JP2 EXIF/IPTC/COM, internal editor markers, consolidates content streams into a single revision (`1 %%EOF`), and returns a mandatory byte-level `audit` receipt (`audit.passed == true`).
+
+### 6. Driving the Live FerricPDF Desktop GUI
 
 - **Check state**: `gui_status` returns open tabs (`documents`), `active` doc/page/zoom, `mode`, `left_panel`, `right_panel`, and `window` size.
 - **Open & jump**: `gui_open { "path": "...", "page": 4, "zoom": 125, "panel": "bookmarks" }`.

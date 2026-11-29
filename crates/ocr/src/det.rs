@@ -56,12 +56,28 @@ impl Detector {
     /// `scale` enlarges the image the model sees (small print reads better at 2), within the
     /// model's size limits.
     pub fn detect(&self, img: &Rgb, scale: f32) -> Result<Vec<RotatedRect>, String> {
-        self.detect_region(img, 0, 0, img.width(), img.height(), scale)
+        self.detect_region_with_params(img, [0, 0, img.width(), img.height()], scale, &self.params)
+    }
+
+    /// Like [`Self::detect`], with custom DBNet thresholding / unclipping parameters (e.g.
+    /// handwriting-tuned detection).
+    pub fn detect_with_params(&self, img: &Rgb, scale: f32, params: &DbParams) -> Result<Vec<RotatedRect>, String> {
+        self.detect_region_with_params(img, [0, 0, img.width(), img.height()], scale, params)
     }
 
     /// Detect text lines inside a sub-rectangle `(rx0, ry0, rw, rh)` of `img`, returning boxes in
     /// full-image pixel coordinates with gentle horizontal end padding so edge letters are not clipped.
     pub fn detect_region(&self, img: &Rgb, rx0: usize, ry0: usize, rw: usize, rh: usize, scale: f32) -> Result<Vec<RotatedRect>, String> {
+        self.detect_region_with_params(img, [rx0, ry0, rw, rh], scale, &self.params)
+    }
+
+    fn detect_region_with_params(
+        &self,
+        img: &Rgb,
+        [rx0, ry0, rw, rh]: [usize; 4],
+        scale: f32,
+        params: &DbParams,
+    ) -> Result<Vec<RotatedRect>, String> {
         let rw = rw.min(img.width().saturating_sub(rx0));
         let rh = rh.min(img.height().saturating_sub(ry0));
         if rw == 0 || rh == 0 {
@@ -115,7 +131,7 @@ impl Detector {
         let map: NdTensor<f32, 4> = out.try_into().map_err(|_| "the detection model gave an unexpected output".to_string())?;
         let [_, _, mh, mw] = map.shape();
         let probs: Vec<f32> = map.iter().copied().collect();
-        let boxes = boxes_from_map(&probs, mw, mh, &self.params);
+        let boxes = boxes_from_map(&probs, mw, mh, params);
         let (kx, ky) = (rw as f32 / mw.max(1) as f32, rh as f32 / mh.max(1) as f32);
         let max_w = img.width() as f32;
         let max_h = img.height() as f32;
@@ -299,7 +315,7 @@ fn pad_line_ends(r: RotatedRect, max_w: f32, max_h: f32) -> RotatedRect {
 
 /// Merge adjacent horizontal line fragments on the exact same baseline (heals DBNet mid-line splits
 /// and tile-seam cuts on long small-print lines without ever merging separate table columns).
-fn merge_colinear_fragments(boxes: Vec<RotatedRect>) -> Vec<RotatedRect> {
+pub(crate) fn merge_colinear_fragments(boxes: Vec<RotatedRect>) -> Vec<RotatedRect> {
     if boxes.len() < 2 {
         return boxes;
     }

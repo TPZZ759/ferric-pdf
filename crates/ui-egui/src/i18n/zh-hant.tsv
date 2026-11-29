@@ -2287,3 +2287,80 @@ animation effects	Off	關
 	Releases & downloads	版本與下載
 	Report an issue	回報問題
 	Upstream PdfCraft	上游專案 PdfCraft
+	Add invisible searchable text layer to PDF	向 PDF 新增不可見的可搜尋文字層
+	Also extract transparent ink PNG & vector ink paths	同時擷取透明筆跡 PNG 與向量筆跡路徑
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	一律清除：/Info 與 /ModDate、全部 XMP 中繼資料、應用程式私有資料、縮圖、編輯器標記與歷史修訂。
+	Apply edit	套用編輯
+	Bake strokes	融合筆劃
+	Blend into scanned paper	融入掃描紙張紋理
+	Clean Polish & Export	無痕清理並匯出
+	Clean Polish Verified	無痕清理已驗證
+	Clean Polish saved with remaining verification notices	已儲存（存在剩餘核驗提示）
+	Clean Polish verified and downloaded	無痕清理已驗證並下載
+	Clean Polish verified — zero metadata saved	無痕清理已驗證 — 已零中繼資料儲存
+	Clean polish & export	無痕清理並匯出
+	Clean polish & export…	無痕清理並匯出…
+	Clean smudges	清除污漬
+	Clean typed	轉為標準印刷體
+	Drag a box around handwritten text on the page.	在頁面上框選手寫文字區域。
+	Drag a box around handwritten text to edit it in place	框選手寫內容即可原地編輯
+	Drag a box or freeform lasso around ink strokes	使用方框或自由套索圈選筆跡
+	Drag a box or lasso around ink strokes.	使用方框或套索圈選筆跡。
+	Draw directly on the page, then bake your strokes.	直接在頁面上書寫，然後融合筆劃。
+	Edit handwriting	編輯手寫文字
+	Edit handwriting…	編輯手寫文字…
+	Edit handwritten ink	編輯手寫筆跡
+	Enhance blue / coloured pen ink	增強藍筆及彩色墨水
+	Erase ink	擦除筆跡
+	Export Ink PNG	匯出筆跡 PNG
+	Export Vector PDF	匯出向量筆跡 PDF
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	匯出單修訂純淨副本：零中繼資料、零圖片 EXIF、零編輯器標記，並附帶位元組級核驗報告。
+	Export handwriting	匯出手寫內容
+	Extract Handwriting	擷取手寫文字
+	Extract handwriting	擷取手寫文字
+	Extract handwriting…	擷取手寫文字…
+	Extracting handwriting… page {d} of {t}	正在擷取手寫文字… 第 {d} / {t} 頁
+	Extracting…	正在擷取…
+	Flatten annotations and form fields	平面化註解與表單欄位
+	Freeform lasso	自由套索
+	Freehand pen	手繪鋼筆
+	Handwriting Studio	手寫工作室
+	Handwriting extraction is already running	手寫文字擷取正在進行中
+	Handwriting font	手寫字體
+	Handwriting ink studio	手寫筆跡工作室
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	缺少手寫辨識模型。請重新安裝 FerricPDF，或將 PDFCRAFT_MODELS 設為模型所在資料夾。
+	Ink tools	筆跡工具
+	Ink:	墨水：
+	Keep invisible searchable text layer	保留不可見可搜尋文字層
+	Markdown format	Markdown 格式
+	Match writer	比對原筆跡
+	Maximum Privacy	最高隱私級別
+	Move (pt):	移動 (pt)：
+	Move / Transform	移動 / 變換
+	No foreground ink layer was extracted	未擷取到前景筆跡圖層
+	Off (preserve vectors)	關閉（保留向量與文字）
+	Offline Hybrid TrOCR + PP-OCRv6	離線混合 TrOCR + PP-OCRv6
+	PP-OCRv6 Only	僅 PP-OCRv6
+	Plain text	純文字
+	Polish & Export…	清理並匯出…
+	Recolor:	改色：
+	Remove bookmarks	移除書籤
+	Replacement text (leave blank to erase)	取代文字（留空則擦除原筆跡）
+	Review suspects	校對存疑詞
+	Rotate°:	旋轉°：
+	Save Clean Polished PDF	儲存無痕清理 PDF
+	Save Markdown	儲存 Markdown
+	Save Text	儲存文字
+	Scale %:	縮放 %：
+	Select:	選擇：
+	Signed documents cannot be polished in place without invalidating signatures.	已簽署的文件無法在不破壞簽章的情況下進行無痕清理。
+	Standard Clean	標準無痕
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	清除內嵌 JPEG / JP2 的 EXIF、IPTC 及註解
+	Suppress ruled notebook and form lines	抑制橫格本與表單底線
+	Thicken	加粗筆跡
+	Uniform Clean 300 DPI	統一淨頁 300 DPI
+	Uniform page flatten	統一頁面平面化
+	Use hybrid TrOCR cursive fusion	啟用混合 TrOCR 連筆融合辨識
+	Vectorize	向量化筆跡
+	Verification found remaining traces	核驗發現剩餘痕跡
+	Width (pt):	筆寬 (pt)：

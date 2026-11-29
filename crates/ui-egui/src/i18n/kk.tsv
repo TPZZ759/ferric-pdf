@@ -2411,3 +2411,80 @@ animation effects	Off	Өшірулі
 	Releases & downloads	Шығарылымдар және жүктеулер
 	Report an issue	Мәселе туралы хабарлау
 	Upstream PdfCraft	Бастапқы PdfCraft жобасы
+	Add invisible searchable text layer to PDF	PDF файлына көрінбейтін ізделетін мәтін қабатын қосу
+	Also extract transparent ink PNG & vector ink paths	Мөлдір сия PNG және векторлық сия контурларын да алу
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	Әрдайым өшіріледі: /Info және /ModDate, барлық XMP метадеректері, жеке деректер, нобайлар, өңдегіш белгілері және ескі нұсқалар.
+	Apply edit	Өңдеуді қолдану
+	Bake strokes	Штрихтарды бекіту
+	Blend into scanned paper	Сканерленген қағазға үйлестіру
+	Clean Polish & Export	Таза тазарту және экспорттау
+	Clean Polish Verified	Таза тазарту расталды
+	Clean Polish saved with remaining verification notices	Тексеру ескертулерімен сақталды
+	Clean Polish verified and downloaded	Таза тазарту расталды және жүктелді
+	Clean Polish verified — zero metadata saved	Таза тазарту расталды — метадерексіз сақталды
+	Clean polish & export	Таза тазарту және экспорттау
+	Clean polish & export…	Таза тазарту және экспорттау…
+	Clean smudges	Дақтарды тазалау
+	Clean typed	Таза баспа мәтіні
+	Drag a box around handwritten text on the page.	Беттегі қолжазба мәтіннің айналасына жақтау сызыңыз.
+	Drag a box around handwritten text to edit it in place	Қолжазбаны сол жерде өңдеу үшін айналасына жақтау сызыңыз
+	Drag a box or freeform lasso around ink strokes	Сия штрихтарының айналасына жақтау немесе еркін лассо сызыңыз
+	Drag a box or lasso around ink strokes.	Сия штрихтарының айналасына жақтау немесе лассо сызыңыз.
+	Draw directly on the page, then bake your strokes.	Бетке тікелей жазыңыз, содан кейін штрихтарды бекітіңіз.
+	Edit handwriting	Қолжазбаны өңдеу
+	Edit handwriting…	Қолжазбаны өңдеу…
+	Edit handwritten ink	Қолжазба сиясын өңдеу
+	Enhance blue / coloured pen ink	Көк / түсті қалам сиясын айқындау
+	Erase ink	Сияны өшіру
+	Export Ink PNG	Сия PNG экспорттау
+	Export Vector PDF	Векторлық PDF экспорттау
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	Метадеректерсіз, EXIF-сіз, өңдегіш белгілерінсіз және байт деңгейінде тексерілген бір нұсқалы таза көшірмені экспорттаңыз.
+	Export handwriting	Қолжазбаны экспорттау
+	Extract Handwriting	Қолжазбаны шығару
+	Extract handwriting	Қолжазбаны шығару
+	Extract handwriting…	Қолжазбаны шығару…
+	Extracting handwriting… page {d} of {t}	Қолжазбаны шығару… {d} / {t}-бет
+	Extracting…	Шығарылуда…
+	Flatten annotations and form fields	Түсініктемелер мен пішін өрістерін біріктіру
+	Freeform lasso	Еркін лассо
+	Freehand pen	Еркін қалам
+	Handwriting Studio	Қолжазба студиясы
+	Handwriting extraction is already running	Қолжазбаны шығару қазірдің өзінде орындалуда
+	Handwriting font	Қолжазба қарібі
+	Handwriting ink studio	Қолжазба сия студиясы
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	Қолжазба модельдері жоқ. FerricPDF бағдарламасын қайта орнатыңыз немесе PDFCRAFT_MODELS айнымалысын орнатыңыз.
+	Ink tools	Сия құралдары
+	Ink:	Сия:
+	Keep invisible searchable text layer	Көрінбейтін ізделетін мәтін қабатын сақтау
+	Markdown format	Markdown пішімі
+	Match writer	Жазушы стиліне сай
+	Maximum Privacy	Ең жоғары құпиялылық
+	Move (pt):	Жылжыту (pt):
+	Move / Transform	Жылжыту / түрлендіру
+	No foreground ink layer was extracted	Алдыңғы сия қабаты алынбады
+	Off (preserve vectors)	Өшірулі (векторларды сақтау)
+	Offline Hybrid TrOCR + PP-OCRv6	Офлайн гибридті TrOCR + PP-OCRv6
+	PP-OCRv6 Only	Тек PP-OCRv6
+	Plain text	Жай мәтін
+	Polish & Export…	Тазартып экспорттау…
+	Recolor:	Қайта бояу:
+	Remove bookmarks	Бетбелгілерді өшіру
+	Replacement text (leave blank to erase)	Ауыстыратын мәтін (өшіру үшін бос қалдырыңыз)
+	Review suspects	Күмәнді сөздерді тексеру
+	Rotate°:	Бұру°:
+	Save Clean Polished PDF	Тазартылған PDF сақтау
+	Save Markdown	Markdown сақтау
+	Save Text	Мәтінді сақтау
+	Scale %:	Масштаб %:
+	Select:	Таңдау:
+	Signed documents cannot be polished in place without invalidating signatures.	Қол қойылған құжаттарды қолтаңбаны бұзбай тазарту мүмкін емес.
+	Standard Clean	Стандартты тазарту
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	Ендірілген JPEG / JP2 суреттерінен EXIF, IPTC және түсініктемелерді жою
+	Suppress ruled notebook and form lines	Дәптер және бланк сызықтарын басу
+	Thicken	Қалыңдату
+	Uniform Clean 300 DPI	Біркелкі таза 300 DPI
+	Uniform page flatten	Беттерді біркелкі біріктіру
+	Use hybrid TrOCR cursive fusion	Курсивке арналған гибридті TrOCR біріктіруін қолдану
+	Vectorize	Векторлау
+	Verification found remaining traces	Тексеру қалған іздерді тапты
+	Width (pt):	Ені (pt):

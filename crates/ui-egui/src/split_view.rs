@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 
-use egui::{Align, Align2, Color32, CornerRadius, Id, Layout, Rect, Response, Sense, Stroke, Vec2, pos2, vec2};
+use egui::{Align, Align2, CornerRadius, Id, Layout, Rect, Response, Sense, Stroke, Vec2, pos2, vec2};
 use pdfcraft_engine::DocId;
 use pdfcraft_render::DocInfo;
 
@@ -649,7 +649,7 @@ pub fn render_split_header(
 
     // Subtle secondary pane badge in corner when narrow.
     if bar_rect.width() < 120.0 {
-        ui.painter().text(bar_rect.center(), Align2::CENTER_CENTER, "Split", theme::medium(11.0), Color32::from(t.text_muted));
+        ui.painter().text(bar_rect.center(), Align2::CENTER_CENTER, "Split", theme::medium(11.0), t.text_muted);
     }
 
     action

@@ -1432,6 +1432,109 @@ pub fn tools() -> Vec<ToolDef> {
                 "col_gap": {"type":"number","minimum":2,"maximum":200},
                 "rect": {"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}
             }), &[])),
+        t(
+            "handwriting_extract",
+            "Extract handwriting (offline HTR)",
+            "Recognize handwritten and mixed pages 100% offline using chromatic ink enhancement, descender-preserving ruled-line suppression, and hybrid PP-OCRv6 + TrOCR-small-handwritten fusion. Optionally applies a searchable text layer and exports a transparent foreground ink PNG or smooth cubic Bezier vector-ink PDF.",
+        )
+        .cmd("ocr.handwriting")
+        .with(schema(
+            json!({
+                "doc": doc(),
+                "pages": pages("to extract (default: all pages)"),
+                "dpi": {"type":"number","minimum":100,"maximum":450,"description":"Render DPI for handwriting extraction (default 240)."},
+                "suppress_rules": {"type":"boolean","description":"Suppress horizontal/vertical ruled lines while protecting descenders (default true)."},
+                "enhance_chromatic_ink": {"type":"boolean","description":"Boost blue/red/purple/green ballpoint and gel ink against cream/yellow paper (default true)."},
+                "use_trocr_fusion": {"type":"boolean","description":"Fuse PP-OCRv6 with TrOCR-small-handwritten on handwritten lines (default true)."},
+                "force_all_handwritten": {"type":"boolean","description":"Run handwriting fusion on every line even if it looks printed (default false)."},
+                "apply_searchable_layer": {"type":"boolean","description":"Write an invisible searchable PDF text layer onto the open document (default true)."},
+                "out_ink_png": {"type":"string","description":"Optional output path to save a transparent-background RGBA foreground ink PNG."},
+                "out_vector_pdf": {"type":"string","description":"Optional output path to save a standalone vector-ink PDF traced as smooth cubic Beziers."}
+            }),
+            &["doc"],
+        )),
+        t(
+            "handwriting_analyze_style",
+            "Analyze handwriting style",
+            "Measure pen colour, paper colour, stroke width, italic slant, cap/x-height, optical blur, detected ruled lines, and best-matching OFL handwriting font inside a region.",
+        )
+        .ro()
+        .with(schema(
+            json!({
+                "doc": doc(),
+                "page": {"type":"integer","minimum":1},
+                "rect": {"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"[x0, y0, x1, y1] in top-left-origin displayed points."}
+            }),
+            &["doc", "page", "rect"],
+        )),
+        t(
+            "handwriting_edit",
+            "Edit handwriting in place",
+            "Erase handwritten ink inside rect while preserving paper grain and reconstructing underlying ruled lines, then synthesize replacement text matching the writer's own letterforms, pen colour, slant, stroke weight, and blur (mode: match_writer), a handwriting preset (Caveat, Kalam, Patrick Hand, Architects Daughter, Indie Flower, Shadows Into Light Two, Dancing Script), or clean typed text (mode: typed). Undoable.",
+        )
+        .cmd("edit.handwriting")
+        .with(schema(
+            json!({
+                "doc": doc(),
+                "page": {"type":"integer","minimum":1},
+                "rect": {"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"[x0, y0, x1, y1] in top-left-origin displayed points."},
+                "text": {"type":"string","description":"Replacement text (empty string erases ink while keeping paper grain and ruled lines)."},
+                "mode": {"type":"string","enum":["match_writer","preset","typed"],"description":"Editing mode (default: match_writer)."},
+                "style": {"type":"string","description":"Handwriting font family for preset mode, or typed font family for typed mode."}
+            }),
+            &["doc", "page", "rect", "text"],
+        )),
+        t(
+            "handwriting_ink_op",
+            "Direct ink studio operation",
+            "Directly manipulate handwritten ink strokes on a scanned page with zero OCR required: erase (rule-preserving), recolor (preserving shading and rules), transform/move (lift, move, scale, rotate, or duplicate), weight_clean (thicken/thin/sharpen/smudge removal), vectorize (smooth cubic Bezier PDF paths), or freehand_pen (natural tapered handwriting). Undoable.",
+        )
+        .cmd("edit.handwriting_ink")
+        .with(schema(
+            json!({
+                "doc": doc(),
+                "page": {"type":"integer","minimum":1},
+                "op": {"type":"string","enum":["erase","recolor","transform","move","weight_clean","vectorize","freehand_pen"]},
+                "rect": {"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"Box selection [x0, y0, x1, y1] in displayed points."},
+                "lasso": {"type":"array","items":point(),"minItems":3,"description":"Freeform polygon selection [[x, y], ...] in displayed points."},
+                "brush_points": {"type":"array","items":point(),"minItems":1,"description":"Brush-stroke selection polyline [[x, y], ...] in displayed points."},
+                "brush_radius": {"type":"number","minimum":1,"maximum":120,"description":"Brush radius in points (default 8)."},
+                "color": color(),
+                "offset": point(),
+                "scale": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"[sx, sy] scale factors (default [1, 1])."},
+                "rotate_deg": {"type":"number","minimum":-360,"maximum":360},
+                "duplicate": {"type":"boolean","description":"Keep original ink when moving/transforming (default false)."},
+                "delta_px": {"type":"number","minimum":-4,"maximum":4,"description":"Stroke weight adjustment in pixels (>0 thickens, <0 thins)."},
+                "sharpen": {"type":"number","minimum":0,"maximum":1,"description":"Unsharp mask strength (0..1)."},
+                "clean_smudges": {"type":"boolean","description":"Remove stray background dust specks (default true)."},
+                "strokes": {"type":"array","items":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":3}},"description":"Freehand pen strokes [[[x, y, pressure?], ...]] in displayed points."},
+                "width_pt": {"type":"number","minimum":0.3,"maximum":24,"description":"Freehand pen stroke width in points (default 1.8)."},
+                "bake_into_scan": {"type":"boolean","description":"Bake freehand pen strokes into page scan pixels with paper grain & blur (default true; false emits vector paths)."}
+            }),
+            &["doc", "page", "op"],
+        )),
+        t(
+            "doc_polish",
+            "Clean polish & export (zero metadata)",
+            "Produce a privacy-sanitized, single-revision PDF with zero /Info keys, zero /ModDate, zero XMP streams, zero embedded JPEG/JP2 EXIF/IPTC/COM metadata, zero internal editor markers, normalized resource names, consolidated single content streams, optional uniform page flatten DPI, and a mandatory byte-level verification audit receipt.",
+        )
+        .destructive()
+        .cmd("protect.polish")
+        .with(schema(
+            json!({
+                "doc": doc(),
+                "path": path_arg(),
+                "password": {"type":"string","description":"Password when polishing a file on disk via path."},
+                "out": path_arg(),
+                "maximum": {"type":"boolean","description":"Use strictest clean profile (also strips bookmarks and hidden OCR text). Default false."},
+                "keep_searchable_text": {"type":"boolean","description":"Keep invisible searchable text layer (default true unless maximum=true)."},
+                "strip_bookmarks": {"type":"boolean","description":"Remove outline bookmarks (default false unless maximum=true)."},
+                "flatten_annotations_and_forms": {"type":"boolean","description":"Flatten annotations and interactive forms into static page appearance (default true)."},
+                "strip_image_metadata": {"type":"boolean","description":"Losslessly strip EXIF/XMP/IPTC/COM metadata from embedded JPEG/JP2 images while keeping ICC colour profiles (default true)."},
+                "uniform_flatten_dpi": {"type":"number","minimum":72,"maximum":600,"description":"Optional DPI (e.g. 200 or 300) to uniformly flatten every page into clean single-image pages with zero layer or compression seams."}
+            }),
+            &["out"],
+        )),
     ]
 }
 

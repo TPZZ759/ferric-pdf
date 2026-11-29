@@ -95,6 +95,7 @@ fn theme_chip(ui: &mut egui::Ui, t: &Tokens, colors: (Color32, Color32)) {
 
 /// One theme card: its title, Active when it is what shows now, a live preview of the chosen
 /// theme + accent colour, and radio rows for every variant.
+#[allow(clippy::too_many_arguments)]
 fn theme_card<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     t: &Tokens,

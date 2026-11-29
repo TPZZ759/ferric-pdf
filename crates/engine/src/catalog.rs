@@ -127,6 +127,8 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
                 title: "Add content",
                 items: &[
                     item("Edit text & images", "text-cursor-input", "edit.edit_text", Ready),
+                    item("Edit handwriting", "pen-line", "edit.handwriting", Ready),
+                    item("Handwriting ink studio", "pencil", "edit.handwriting_ink", Ready),
                     item("Find and replace", "replace", "edit.find_replace", Ready),
                     item("Text", "type", "edit.text", Ready),
                     item("Image", "image-plus", "edit.image", Ready),
@@ -252,6 +254,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
             title: "Recognize text",
             items: &[
                 item("In this file", "scan-text", "ocr.recognize", Ready),
+                item("Extract handwriting", "pen-line", "ocr.handwriting", Ready),
                 item("In multiple files", "files", "ocr.recognize_batch", Ready),
                 item("Enhance scanned file", "sparkles", "ocr.enhance", Ready),
                 item("Enhance camera image", "camera", "ocr.enhance_camera", Ready),
@@ -272,6 +275,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
                 items: &[
                     item("Protect with password", "lock", "protect.password", Ready),
                     item("Remove hidden information", "eye-off", "protect.remove_hidden", Ready),
+                    item("Clean polish & export", "sparkles", "protect.polish", Ready),
                 ],
             },
             ToolSection {
@@ -299,6 +303,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
                 item("Find text and redact", "file-search", "redact.search", Ready),
                 item("Set properties", "settings-2", "redact.properties", Ready),
                 item("Sanitize document", "sparkles", "redact.sanitize", Ready),
+                item("Clean polish & export", "sparkles", "protect.polish", Ready),
             ],
         }],
     },

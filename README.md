@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A clean-room, pure-Rust professional PDF workstation built on <a href="https://github.com/storytold/pdfcraft">PdfCraft</a>.</b><br>
-  Image Studio · Font-Matched Text Editing · 66-Language Offline OCR · Smart Redaction · Windows 11 &amp; Classic Outlook Previewer · Agent-Native MCP
+  Image Studio · Offline Handwriting Studio (TrOCR + PP-OCRv6) · Zero-Metadata Clean Polish · Font-Matched Text Editing · 66-Language OCR · Smart Redaction · Windows 11 &amp; Outlook Previewer · Agent-Native MCP
 </p>
 
 <p align="center">
@@ -33,6 +33,7 @@
   <a href="#3-9-curated-viewer-themes--7-accent-colours--crisp-white-pages-always">Themes</a> ·
   <a href="#4-high-fidelity-font-matched-text-editing--inline-format-bar">Text Editing</a> ·
   <a href="#5-world-class-offline-66-language-ocr--in-place-scan-enhancement">OCR &amp; Scans</a> ·
+  <a href="#5b-offline-handwriting-studio--zero-metadata-clean-polish">Handwriting &amp; Clean Polish</a> ·
   <a href="#6-multi-document--light-table-power-workflows">Split &amp; Search</a> ·
   <a href="#7-signing-printing-compression--verified-smart-redaction">Sign &amp; Redact</a> ·
   <a href="#8-deep-windows-11--64-bit-classic-outlook-integration">Windows &amp; Outlook</a> ·
@@ -157,6 +158,31 @@ Scanned contracts, receipts, and crooked multi-page invoices become razor-sharp,
 
 ---
 
+## 5b. Offline Handwriting Studio & Zero-Metadata Clean Polish
+
+FerricPDF v1.1 introduces a **100% offline pure-Rust Handwriting Studio** (zero Python, zero cloud APIs, `#![forbid(unsafe_code)]`) paired with a **Zero-Metadata Clean Polish & Export** privacy pipeline backed by a mandatory byte-level verification audit.
+
+<p align="center">
+  <img src="docs/images/showcase/12-handwriting-studio-and-polish.png" alt="Real FerricPDF engine output showing dirty shadowed yellow legal pad PDF transformed via style-matched in-place handwriting editing, ink recoloring, rule-preserving ink erasing, transparent foreground ink PNG, scalable even-odd cubic Bezier vector ink PDF, and 0-trace Clean Polish verification" width="100%">
+  <br>
+  <sub><b>Genuine Engine Output</b> — Rendered directly via <code>ferricpdf-cli</code>: hybrid offline TrOCR + PP-OCRv6 handwriting extraction (<b>3.20% CER</b> on real human IAM lines, <b>144/145 chars</b> on shadowed ruled pad), rule-preserving in-place handwriting edits, ink recoloring, transparent ink PNG, scalable cubic Bézier vector ink PDF, and verified <b>0-metadata / 0-EXIF / 0-marker</b> Clean Polish export.</sub>
+</p>
+
+### Offline Hybrid Handwriting Extraction (`Scan & OCR ▸ Extract handwriting`)
+- **Hybrid PP-OCRv6 + TrOCR-small-handwritten Fusion:** Runs chromatic ink enhancement (boosting blue/red/green/purple ballpoint & gel pen on cream/yellow paper), descender-preserving horizontal & vertical ruled-line suppression, handwriting-tuned DBNet detection, and Needleman-Wunsch word-aligned fusion between PP-OCRv6 (exact word boxes + rock-solid numbers/currency/codes) and compact Microsoft `TrOCR-small-handwritten` (FP16 ViT encoder + INT8 KV-cached decoder, `80.5 MB` total, MIT license) — achieving **`3.20% CER`** on real human IAM handwriting on CPU.
+- **Multi-Format Export & 2.5× Review:** Writes an invisible searchable PDF text layer, exports clean Markdown / plain text / JSON, extracts a **Transparent Foreground Ink PNG** (with ruled lines & paper shadows stripped), or traces ink into a **Scalable Cubic Bézier Vector Ink PDF** (half-edge outer + inner hole contours filled via PDF `f*` even-odd rule so every counter stays razor-open).
+
+### In-Place Style-Matched Handwriting Editing & Direct Ink Studio (`Edit a PDF ▸ Edit handwriting` / `Handwriting ink studio`)
+- **Ruled-Line & Lighting-Gradient Preserving Inpainting:** Fits a per-channel least-squares `PaperPlane` across uneven scanner/desk shadows, protects both rule cores and anti-aliased rule fringes, and reconstructs horizontal notebook lines & vertical margins seamlessly across erased strokes.
+- **Match Writer / 7 OFL Handwriting Faces / Convert to Typed:** Harvests untouched character allographs from the same page when available, fills missing letters from 7 pinned OFL-1.1 handwriting faces (`Caveat`, `Kalam`, `Patrick Hand`, `Architects Daughter`, `Indie Flower`, `Shadows Into Light Two`, `Dancing Script`) with measured pen RGB, cross-run nib width, residual slant, crisp edge blur, and natural wrist-wave baseline flow — or converts handwritten notes to clean typed text in 1 click.
+- **Direct Ink Tools (Zero OCR Required):** Box or freeform **Lasso** selection to **Lift & Move / Scale / Rotate / Duplicate** ink, **Recolor** pen ink (preserving pen pressure & ruled lines), **Thicken / Thin / Clean Smudges**, **Rule-Preserving Erase**, **Vectorize to PDF Paths**, or write directly on pages with a tapered **Freehand Pen** baked into scan paper grain.
+
+### Zero-Metadata Clean Polish & Export (`File ▸ Clean polish & export…`)
+- **Deep Privacy Sanitization:** Strips ALL `/Info` keys & suppresses `/ModDate`, recursively removes every XMP `/Metadata` stream (Catalog, Pages, XObjects, Images, Fonts), strips `/PieceInfo`, `/LastModified`, `/Thumb`, internal editor comments & marked-content tags, normalizes internal resource/font names, consolidates multi-stream `/Contents` into one compressed stream per page, losslessly strips embedded JPEG (`APP1` EXIF/XMP, `APP3..13` IPTC/Photoshop, `COM` — preserving JFIF & ICC profiles) and JP2 metadata, flattens annotations & form fields, and forces a garbage-collected single-revision full rewrite (`1 %%EOF`).
+- **Optional Uniform Clean Flatten (`200 / 300 / 600 DPI`) + Mandatory Verification Receipt:** Optionally flattens every page cleanly at uniform DPI to eliminate mixed-font or compression seams, then runs an independent post-write byte audit (`verify_polished_pdf`) confirming `0 /Info`, `0 XMP`, `0 EXIF`, `0 editor markers`, and `1 %%EOF`.
+
+---
+
 ## 6. Multi-Document & Light-Table Power Workflows
 
 Built for reviewing multi-document packs side-by-side, searching entire project folders, and reorganizing pages effortlessly across tabs.
@@ -232,7 +258,7 @@ FerricPDF contains **zero embedded LLMs**. Instead, external AI assistants (**Cl
 
 1. **Headless Offline MCP Server (`ferricpdf-cli mcp --compact`):**
    - Communicates over `stdin`/`stdout` (opens **no network port**), terminating automatically when the client disconnects.
-   - `--compact` exposes **24 high-signal tools** (22 core tools + `tool_search` and `tool_call`) to keep agent context lean while unlocking all **178** automation tools (including `page_images`, `image_edit`, `image_save`, `folder_search`, `table_extract`, `ocr`, `redact`, `sign`, `forms`, `comments`, `optimize`, and `doc_combine`/`split`).
+   - `--compact` exposes **27 high-signal tools** (25 core tools + `tool_search` and `tool_call`, including `handwriting_extract`, `handwriting_edit`, and `doc_polish`) to keep agent context lean while unlocking all **183** automation tools (including `handwriting_analyze_style`, `handwriting_ink_op`, `page_images`, `image_edit`, `image_save`, `folder_search`, `table_extract`, `ocr`, `redact`, `sign`, `forms`, `comments`, `optimize`, and `doc_combine`/`split`).
    - Supports `--root <DIR>` to strictly confine every file read, write, folder search, and GUI open path to one directory.
 2. **Opt-In Live GUI Bridge (`ferricpdf --ai-bridge`):**
    - Disabled by default. When enabled via `--ai-bridge` or **Settings**, binds strictly to loopback (`127.0.0.1`) with a per-session 128-bit random auth token stored in a private control file.
@@ -268,6 +294,15 @@ ferricpdf-cli run --script image_cleanup.json --root "C:\Work"
 
 # Batch deskew, adaptive B&W cleanup & offline OCR
 ferricpdf-cli batch-scan "C:\RawScans" "C:\SearchablePDFs" --deskew --bw --ocr --lang auto
+
+# Offline hybrid handwriting extraction (text/Markdown/JSON + searchable PDF + ink PNG + vector ink PDF)
+ferricpdf-cli handwriting-extract notes.pdf --format markdown --out-pdf searchable.pdf --out-ink ink.png --out-vector vector.pdf
+
+# In-place style-matched handwriting editing (preserves paper shadows & ruled lines)
+ferricpdf-cli handwriting-edit notes.pdf --page 1 --rect 126,65,199,83 --text "$4,150.00" --mode match_writer --out updated.pdf
+
+# Zero-metadata Clean Polish & Export with mandatory byte-level verification receipt
+ferricpdf-cli polish updated.pdf --out clean_release.pdf --maximum --flatten-dpi 300 --json
 
 # Audit any PDF for fake visual-only redactions
 ferricpdf-cli audit redacted_release.pdf

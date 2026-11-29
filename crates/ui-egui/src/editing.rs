@@ -236,6 +236,15 @@ impl PdfCraftApp {
                 self.leave_camera(i);
                 self.execute(command);
             }
+            Some(crate::canvas::ViewAction::CloseHandwriting) => {
+                if let Some(view) = self.views.get_mut(i) {
+                    view.handwriting.clear_selection();
+                    view.handwriting.pen_strokes.clear();
+                }
+                if self.quick_tool == crate::QuickTool::HandwritingEdit {
+                    self.quick_tool = crate::QuickTool::Select;
+                }
+            }
             None => {}
         }
         applied

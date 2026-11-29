@@ -7,7 +7,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Greek UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "db9109f4ea6b429e757acc6423e5e23ac6f856fa5912c88bde7d298f343c02e0"
+sha256 = "db090d4b91c7b37a6fb21ad1fce334637594afacc7badea946f71f14223dbdf3"
 
 # ATTRIBUTION.toml: one entry per asset (AGENTS.md §1). The source of truth for provenance and licences.
 # ATTRIBUTION.md is generated from this file: `cargo xtask assets --write`. Checked by `cargo xtask assets` (part of `xtask ci`).
@@ -30,7 +30,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Simplified Chinese UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "a0fb92c33478ac8f6a3cb02ee96ecdb44ccfca45c74899dd49fe4c36b4c09249"
+sha256 = "6dd3ee68443a27aad0b20f5b41cb4c41bd488a9ee4c6b800367086814b8acae9"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/zh-hant.tsv"
@@ -41,7 +41,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Traditional Chinese UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "2677a32f19f9535cc0a33cf5085bf0fa4f2354279c8340f6fb2e43c07d67e498"
+sha256 = "8ee47af632b93ed0a92f8c640f6a81cfcdbd6bb8e4f86f260c38f80f58835b40"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/cs.tsv"
@@ -52,7 +52,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Czech UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "7d2b5ddea9c3409401e89f22f6a97dfa2515cc2c40bccf86580919d92b169751"
+sha256 = "ab99f398677fa27a4aff2889c2886ba97817bf283493a09d428431806747b1b0"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/pt-br.tsv"
@@ -63,7 +63,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Brazilian Portuguese UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "4772844a26616ba40a1e2ff4e4cfb2c5049dfaac949537f90de5479e7c052f17"
+sha256 = "fa0e135f6cecd18be42d665a49edd07bff70c1c50780b201eae6bcba93d408b1"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/es.tsv"
@@ -74,7 +74,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Spanish UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "3c85970bec80346a68d1707254ba41e84b7f6bb2c7771a2abd184e30b54afd98"
+sha256 = "9cc396024314dce4a488439e5bba79dc698199256f3273a9a8d2cb296f92c8cd"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/fr.tsv"
@@ -85,7 +85,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "French UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "b81ea0cb11efd684f2dc2d855d7bc1ef1e63c8c22bf4bc34b2e0bd6e87f459a6"
+sha256 = "0abea4798e2f0e49dee9d30d9917a42f3da3f20d1ea50b18c89deab5fca3dd9d"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/de.tsv"
@@ -96,7 +96,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "German UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "33d5c6286524a67c41138d95b599972c6f7ecba5a571f78e426b875468b0a678"
+sha256 = "e73facfa7948f059f2812fa208bb98758579db7b97200eb3b250c6d31102396a"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/te.tsv"
@@ -107,7 +107,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Telugu UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "f8806f2b225a3f2a4bbebd478af9320be854e40bb14044af3dcf3ac23c4fe6a2"
+sha256 = "c5b5c72517703dfca5af1dd194c59bc6500ca4cce367110b7b58d83aae1a9116"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/it.tsv"
@@ -118,7 +118,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Italian UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "57c8d050aa8af07da2e3ff50c889ece2ca4b4f8d817908fc69fa7f5a64c55f50"
+sha256 = "6a5344a0ee7aaa64aaea1e835828ef01fee1ac65f86b003c217b0eaeff518db4"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/pl.tsv"
@@ -129,7 +129,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Polish UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "19b24cabe97a84ee7c751bb5e3c1a3f8650afbc1322a069bd5e665611e5737f5"
+sha256 = "02fd1d629f3cb28847e8a35cf15f859c93377989f962f49ad696147909e1409e"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/ru.tsv"
@@ -140,7 +140,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Russian UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "591ff4a7b731b83ac2de47d9a2b8ea62d1f3cb8afa57573342c2a8ddc278b40a"
+sha256 = "a3520a597ccc37d6aa7c30158c50b510ad3f6effdb8b89601c4ebf0e50b443f6"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/hu.tsv"
@@ -151,7 +151,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Hungarian UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "e8ca54417022e4f0cd3205a5b8ca2beb49a6865ca83fe5f4477b014d4f3ca8a6"
+sha256 = "360f1775d0454bcca2a51620a9f01c984e20d9068d44b877a7c625e3b0d4cf65"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/bg.tsv"
@@ -162,7 +162,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Bulgarian UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "264ec3e5d5dd68730ec877341cee1d33c8584b099516b38dab0ae1d881a318bd"
+sha256 = "8207cb0d0f5262a42bbdb46bc61092427b8f7a7bd044088fbea2854a6aee6544"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/kk.tsv"
@@ -173,7 +173,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Kazakh UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "fba74bfee3babb832f37b4f6e47d8e5ae92c39d810182f1c917bd47f69bac0ce"
+sha256 = "f34881fc858a30c056a134d9e6cfcb5da53d9bb602c9dcdf4412fece4ecab19b"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/ja.tsv"
@@ -184,7 +184,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Japanese UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "974e0aae90471747ca86223dd4d5dbae9288c187a73d73c6bcc11f694b8674be"
+sha256 = "e86281471dcff9a2bc1570389357127f643164d89e325bc5c03037dec2c42358"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/uk.tsv"
@@ -195,7 +195,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Ukrainian UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "2803b3e096d003c3b18db9b0750bfa2897000289c1b3ed32febf8db45f40b070"
+sha256 = "2053f2742ec6f46d21fe12698f433ca00fe204ddbe499a32c8a5ab192c411ef4"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/ar.tsv"
@@ -206,7 +206,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Arabic UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "ff38b9ffb0920693964da160f0a0a75086caece6afab5457ba86d413b4ef428d"
+sha256 = "67f1e16e254bad73c72a42397acb7bed76e40a7859c04f1386a2100321d18b47"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/tr.tsv"
@@ -217,7 +217,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Turkish UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "1b50650edc264406733fc216afc9182d48a45124e5810ce458ffac8f579e1928"
+sha256 = "8f10c4979bd47b16a44a464d76c86b23e6cf7395e2b6bdcd134680f0f7446d7f"
 
 [[asset]]
 path = "assets/icons/accessibility.svg"
@@ -3128,6 +3128,17 @@ usage = "README redaction showcase: Smart Patterns quick bar (Emails, Phones/AU,
 sha256 = "539060678b2da11081a65925b022fbb169d36eae0e8ed6e696c8250f2e34a3ca"
 
 [[asset]]
+path = "docs/images/showcase/12-handwriting-studio-and-polish.png"
+title = "FerricPDF showcase: Offline Handwriting Studio & Zero-Metadata Clean Polish"
+author = "FerricPDF contributors (generated directly via `ferricpdf-cli`)"
+source = "this repository (synthetic shadowed ruled legal pad specimen)"
+licence = "MIT OR Apache-2.0"
+licence_file = "LICENSE-MIT"
+kind = "image"
+usage = "README showcase: offline hybrid TrOCR + PP-OCRv6 handwriting extraction, rule-preserving in-place editing, transparent ink PNG, cubic Bezier vector ink PDF, and verified zero-metadata clean polish"
+sha256 = "5ebb7e4ceea4aa7e2100643850c3e5a318e3ba657927f9ca5f25217b7775b1a2"
+
+[[asset]]
 path = "assets/icons/pin.svg"
 title = "Lucide icon \"pin\""
 author = "Lucide Contributors (portions Cole Bemis, Feather)"
@@ -3331,6 +3342,45 @@ licence_sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d
 kind = "model"
 usage = "Scan & OCR: the characters it reads: Chinese, Japanese and Latin-alphabet text (cargo xtask models)"
 sha256 = "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1"
+
+[[fetched]]
+file = "trocr-handwritten-enc.onnx"
+url = "https://huggingface.co/Xenova/trocr-small-handwritten/resolve/02bea33ca09a70e2e2d91140a7e6e1a729606a5b/onnx/encoder_model_fp16.onnx"
+title = "TrOCR-small-handwritten ViT vision encoder (FP16 ONNX)"
+author = "Microsoft Research (TrOCR / UniLM); ONNX conversion by Xenova"
+source = "https://huggingface.co/Xenova/trocr-small-handwritten (upstream weights: https://huggingface.co/microsoft/trocr-small-handwritten; code: https://github.com/microsoft/unilm/tree/master/trocr)"
+licence = "MIT"
+licence_url = "https://raw.githubusercontent.com/microsoft/unilm/31c5b904ca1bf2afb4c234a6675c683a4e5fc7cd/LICENSE"
+licence_sha256 = "904dc4d8749877f1dba1cda48200d2462dccbeb7c134d5e4ef6fa75e0198c8fe"
+kind = "model"
+usage = "Handwriting Studio: encodes handwritten line images for offline Transformer handwriting recognition (cargo xtask models)"
+sha256 = "a6dfefa49aa9ec400f08a526e8c43b7ceb028bd6de14ac40f79250af8319cfda"
+
+[[fetched]]
+file = "trocr-handwritten-dec.onnx"
+url = "https://huggingface.co/Xenova/trocr-small-handwritten/resolve/02bea33ca09a70e2e2d91140a7e6e1a729606a5b/onnx/decoder_model_merged_quantized.onnx"
+title = "TrOCR-small-handwritten Transformer decoder with KV cache (INT8 merged ONNX)"
+author = "Microsoft Research (TrOCR / UniLM); ONNX conversion by Xenova"
+source = "https://huggingface.co/Xenova/trocr-small-handwritten (upstream weights: https://huggingface.co/microsoft/trocr-small-handwritten; code: https://github.com/microsoft/unilm/tree/master/trocr)"
+licence = "MIT"
+licence_url = "https://raw.githubusercontent.com/microsoft/unilm/31c5b904ca1bf2afb4c234a6675c683a4e5fc7cd/LICENSE"
+licence_sha256 = "904dc4d8749877f1dba1cda48200d2462dccbeb7c134d5e4ef6fa75e0198c8fe"
+kind = "model"
+usage = "Handwriting Studio: decodes cursive and freeform handwriting lines offline in pure Rust (cargo xtask models)"
+sha256 = "51076aa396ab5939c4668db9de901ad51765094b4c05c4c8c1f8ae2012ba1e08"
+
+[[fetched]]
+file = "trocr-handwritten-tokenizer.json"
+url = "https://huggingface.co/Xenova/trocr-small-handwritten/resolve/02bea33ca09a70e2e2d91140a7e6e1a729606a5b/tokenizer.json"
+title = "TrOCR-small-handwritten SentencePiece Unigram tokenizer vocabulary"
+author = "Microsoft Research (TrOCR / UniLM); tokenizer export by Xenova"
+source = "https://huggingface.co/Xenova/trocr-small-handwritten (upstream: https://huggingface.co/microsoft/trocr-small-handwritten)"
+licence = "MIT"
+licence_url = "https://raw.githubusercontent.com/microsoft/unilm/31c5b904ca1bf2afb4c234a6675c683a4e5fc7cd/LICENSE"
+licence_sha256 = "904dc4d8749877f1dba1cda48200d2462dccbeb7c134d5e4ef6fa75e0198c8fe"
+kind = "model"
+usage = "Handwriting Studio: maps TrOCR token IDs to UTF-8 handwritten text (cargo xtask models)"
+sha256 = "68bcb5468c854362a615f3d2ff6a5e4091a85f4c8198993ed9a30afe0b143737"
 
 [[fetched]]
 file = "ppocr-rec-korean.onnx"
@@ -4898,6 +4948,97 @@ kind = "edit-font"
 usage = "Edit text: draws Simplified Chinese characters a PDF's embedded Chinese text subset lacks, or stands in for it (cargo xtask models)"
 sha256 = "7a356605eb36c92e29cc64090e2856e4675694572a2ae4da84adbadffecae907"
 
+[[fetched]]
+file = "handwriting-caveat.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/caveat/Caveat%5Bwght%5D.ttf"
+title = "Caveat (variable handwriting font)"
+author = "Impallari Type"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/caveat"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/caveat/OFL.txt"
+licence_sha256 = "1f9d81d094273d82f3898a1ee8b598a717d050ecbf5ff7bede105b704880157b"
+kind = "edit-font"
+usage = "Handwriting Studio: natural cursive-print handwriting synthesis and style matching (cargo xtask models)"
+sha256 = "0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988"
+
+[[fetched]]
+file = "handwriting-kalam-regular.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/kalam/Kalam-Regular.ttf"
+title = "Kalam (regular handwriting font)"
+author = "Indian Type Foundry"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/kalam"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/kalam/OFL.txt"
+licence_sha256 = "f62ef357d3a1c3d27edd35a6e1ba350e8a8d13499797964eeadefbf0b3b15d1f"
+kind = "edit-font"
+usage = "Handwriting Studio: ballpoint-pen handwriting synthesis and style matching (cargo xtask models)"
+sha256 = "57cecb63d4608019371954274ae1d8c397764debd5b19d4a33c1efa4dc923c0b"
+
+[[fetched]]
+file = "handwriting-kalam-bold.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/kalam/Kalam-Bold.ttf"
+title = "Kalam (bold handwriting font)"
+author = "Indian Type Foundry"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/kalam"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/kalam/OFL.txt"
+licence_sha256 = "f62ef357d3a1c3d27edd35a6e1ba350e8a8d13499797964eeadefbf0b3b15d1f"
+kind = "edit-font"
+usage = "Handwriting Studio: bold ballpoint-pen handwriting synthesis and style matching (cargo xtask models)"
+sha256 = "2f6576601db015d4f6c08678120277fc8510b98c06e932ce7a6a9cbff4cbdded"
+
+[[fetched]]
+file = "handwriting-patrickhand.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/patrickhand/PatrickHand-Regular.ttf"
+title = "Patrick Hand (neat printed handwriting font)"
+author = "Patrick Wagesreiter"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/patrickhand"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/patrickhand/OFL.txt"
+licence_sha256 = "377f4f9c19e935228552478eb68cc2ed82910988a60ba60e2ac73b09f32d02d1"
+kind = "edit-font"
+usage = "Handwriting Studio: neat upright printed handwriting synthesis and style matching (cargo xtask models)"
+sha256 = "0f173b3e6cb6d1af25babf7f0057c5ac4ee11f9992b0469bb817e967ef4ad0fc"
+
+[[fetched]]
+file = "handwriting-architectsdaughter.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/architectsdaughter/ArchitectsDaughter-Regular.ttf"
+title = "Architects Daughter (architectural block handwriting font)"
+author = "Kimberly Geswein"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/architectsdaughter"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/architectsdaughter/OFL.txt"
+licence_sha256 = "0e441ae9f18ad0c294cc5b6ae3974c2db1614cab220598578b1b58c4cc334485"
+kind = "edit-font"
+usage = "Handwriting Studio: architectural block-print handwriting synthesis and style matching (cargo xtask models)"
+sha256 = "6159718a08898e34bc1cb7354086141a5f9a70b73e54dbec27ead0d59a697359"
+
+[[fetched]]
+file = "handwriting-indieflower.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/indieflower/IndieFlower-Regular.ttf"
+title = "Indie Flower (casual rounded handwriting font)"
+author = "Kimberly Geswein"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/indieflower"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/indieflower/OFL.txt"
+licence_sha256 = "d9cdb075679d15a99bab2a8541b9c4fdc71347502111fbe9affd1d462219d96b"
+kind = "edit-font"
+usage = "Handwriting Studio: casual open-loop handwriting synthesis and style matching (cargo xtask models)"
+sha256 = "ccc94b22b156e9c5dfe50fd051f01b097600b252c24473e624bb43a143140a94"
+
+[[fetched]]
+file = "handwriting-shadowsintolighttwo.ttf"
+url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/shadowsintolighttwo/ShadowsIntoLightTwo-Regular.ttf"
+title = "Shadows Into Light Two (tall slender handwriting font)"
+author = "Kimberly Geswein"
+source = "https://github.com/google/fonts/tree/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/shadowsintolighttwo"
+licence = "OFL-1.1"
+licence_url = "https://raw.githubusercontent.com/google/fonts/bd8f81ddb5c74d5c8897b36ad88b440266245103/ofl/shadowsintolighttwo/OFL.txt"
+licence_sha256 = "6a28d4d5d8b4d1ea89ace5a047ac6e0de182acdb8bfa22897bf7702102094f69"
+kind = "edit-font"
+usage = "Handwriting Studio: slender fine-pen handwriting synthesis and style matching (cargo xtask models)"
+sha256 = "d2540170b1b1df3094de433b4632755ba91ecb65626202a3c8affd2245e08405"
+
 [[build_input]]
 name = "craft-fonts"
 option = "CRAFT_FONTS_DIR"
@@ -4940,4 +5081,4 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Slovene UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "516c760d44f3fae8f96928556c122406036cca57e90c78e6fbef73a53ba14c6e"
+sha256 = "de605b3c2114fd55e68b150a6bbc136ae69a7c7f57ed23f78b2368d83ff825c5"

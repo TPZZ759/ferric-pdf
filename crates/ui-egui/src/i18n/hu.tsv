@@ -2412,3 +2412,80 @@ animation effects	Off	Ki
 	Releases & downloads	Kiadások és letöltések
 	Report an issue	Hiba bejelentése
 	Upstream PdfCraft	Eredeti PdfCraft projekt
+	Add invisible searchable text layer to PDF	Láthatatlan, kereshető szövegréteg hozzáadása a PDF-hez
+	Also extract transparent ink PNG & vector ink paths	Átlátszó tinta-PNG és vektoros tintaútvonalak kinyerése is
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	Mindig eltávolítva: /Info és /ModDate, minden XMP-metaadat, privát alkalmazásadat, bélyegkép, szerkesztői jelölés és korábbi verzió.
+	Apply edit	Szerkesztés alkalmazása
+	Bake strokes	Vonások rögzítése
+	Blend into scanned paper	Illesztés a szkennelt papírhoz
+	Clean Polish & Export	Tiszta polírozás és exportálás
+	Clean Polish Verified	Tiszta polírozás ellenőrizve
+	Clean Polish saved with remaining verification notices	Mentve fennmaradó ellenőrzési megjegyzésekkel
+	Clean Polish verified and downloaded	Tiszta polírozás ellenőrizve és letöltve
+	Clean Polish verified — zero metadata saved	Polírozás ellenőrizve — metaadatok nélkül mentve
+	Clean polish & export	Tiszta polírozás és exportálás
+	Clean polish & export…	Tiszta polírozás és exportálás…
+	Clean smudges	Maszatok tisztítása
+	Clean typed	Tiszta gépelt szöveg
+	Drag a box around handwritten text on the page.	Húzzon keretet a kézírásos szöveg köré az oldalon.
+	Drag a box around handwritten text to edit it in place	Húzzon keretet a kézírás köré a helybeni szerkesztéshez
+	Drag a box or freeform lasso around ink strokes	Húzzon keretet vagy szabad lasszót a tintavonások köré
+	Drag a box or lasso around ink strokes.	Húzzon keretet vagy lasszót a tintavonások köré.
+	Draw directly on the page, then bake your strokes.	Rajzoljon közvetlenül az oldalra, majd rögzítse a vonásokat.
+	Edit handwriting	Kézírás szerkesztése
+	Edit handwriting…	Kézírás szerkesztése…
+	Edit handwritten ink	Kézírásos tinta szerkesztése
+	Enhance blue / coloured pen ink	Kék / színes tolltinta kiemelése
+	Erase ink	Tinta törlése
+	Export Ink PNG	Tinta-PNG exportálása
+	Export Vector PDF	Vektoros PDF exportálása
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	Tiszta, egyetlen verziójú másolat exportálása metaadatok, kép-EXIF és szerkesztői jelölések nélkül, bájtszintű ellenőrzéssel.
+	Export handwriting	Kézírás exportálása
+	Extract Handwriting	Kézírás kinyerése
+	Extract handwriting	Kézírás kinyerése
+	Extract handwriting…	Kézírás kinyerése…
+	Extracting handwriting… page {d} of {t}	Kézírás kinyerése… {d} / {t}. oldal
+	Extracting…	Kinyerés…
+	Flatten annotations and form fields	Megjegyzések és űrlapmezők egyesítése
+	Freeform lasso	Szabad lasszó
+	Freehand pen	Szabadkézi toll
+	Handwriting Studio	Kézírás Stúdió
+	Handwriting extraction is already running	A kézírás kinyerése már folyamatban van
+	Handwriting font	Kézírásos betűtípus
+	Handwriting ink studio	Kézírásos tintastúdió
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	Hiányoznak a kézírás-modellek. Telepítse újra a FerricPDF-et, vagy állítsa a PDFCRAFT_MODELS változót a mappájukra.
+	Ink tools	Tintaeszközök
+	Ink:	Tinta:
+	Keep invisible searchable text layer	Láthatatlan, kereshető szövegréteg megtartása
+	Markdown format	Markdown formátum
+	Match writer	Íráskép követése
+	Maximum Privacy	Maximális adatvédelem
+	Move (pt):	Mozgatás (pt):
+	Move / Transform	Mozgatás / átalakítás
+	No foreground ink layer was extracted	Nem történt előtér-tintaréteg kinyerése
+	Off (preserve vectors)	Ki (vektorok megőrzése)
+	Offline Hybrid TrOCR + PP-OCRv6	Offline hibrid TrOCR + PP-OCRv6
+	PP-OCRv6 Only	Csak PP-OCRv6
+	Plain text	Egyszerű szöveg
+	Polish & Export…	Polírozás és exportálás…
+	Recolor:	Átszínezés:
+	Remove bookmarks	Könyvjelzők eltávolítása
+	Replacement text (leave blank to erase)	Csereszöveg (törléshez hagyja üresen)
+	Review suspects	Bizonytalan szavak ellenőrzése
+	Rotate°:	Forgatás°:
+	Save Clean Polished PDF	Tisztított PDF mentése
+	Save Markdown	Markdown mentése
+	Save Text	Szöveg mentése
+	Scale %:	Méret %:
+	Select:	Kijelölés:
+	Signed documents cannot be polished in place without invalidating signatures.	Az aláírt dokumentumok nem polírozhatók az aláírások érvénytelenítése nélkül.
+	Standard Clean	Normál tisztítás
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	Beágyazott JPEG / JP2 EXIF, IPTC és megjegyzések eltávolítása
+	Suppress ruled notebook and form lines	Füzet- és űrlapvonalak elnyomása
+	Thicken	Vastagítás
+	Uniform Clean 300 DPI	Egységes tiszta 300 DPI
+	Uniform page flatten	Egységes oldalegyesítés
+	Use hybrid TrOCR cursive fusion	Hibrid TrOCR folyóírás-fúzió használata
+	Vectorize	Vektorizálás
+	Verification found remaining traces	Az ellenőrzés fennmaradó nyomokat talált
+	Width (pt):	Vastagság (pt):

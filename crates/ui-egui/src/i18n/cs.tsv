@@ -2487,3 +2487,80 @@ animation effects	Off	Vypnuto
 	Releases & downloads	Vydání a stažení
 	Report an issue	Nahlásit problém
 	Upstream PdfCraft	Výchozí projekt PdfCraft
+	Add invisible searchable text layer to PDF	Přidat do PDF neviditelnou vrstvu pro vyhledávání textu
+	Also extract transparent ink PNG & vector ink paths	Extrahovat také průhledné PNG inkoustu a vektorové křivky
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	Vždy odstraněno: /Info a /ModDate, všechna XMP metadata, soukromá data aplikací, miniatury, značky editoru a předchozí revize.
+	Apply edit	Použít úpravu
+	Bake strokes	Zapsat tahy
+	Blend into scanned paper	Sladit se skenovaným papírem
+	Clean Polish & Export	Čisté vyčištění a export
+	Clean Polish Verified	Čisté vyčištění ověřeno
+	Clean Polish saved with remaining verification notices	Uloženo se zbývajícími upozorněními ověření
+	Clean Polish verified and downloaded	Čisté vyčištění ověřeno a staženo
+	Clean Polish verified — zero metadata saved	Čisté vyčištění ověřeno — uloženo bez metadat
+	Clean polish & export	Čisté vyčištění a export
+	Clean polish & export…	Čisté vyčištění a export…
+	Clean smudges	Vyčistit šmouhy
+	Clean typed	Čistý tištěný text
+	Drag a box around handwritten text on the page.	Nakreslete rámeček kolem rukopisného textu na stránce.
+	Drag a box around handwritten text to edit it in place	Nakreslete rámeček kolem rukopisu pro úpravu na místě
+	Drag a box or freeform lasso around ink strokes	Nakreslete rámeček nebo laso kolem tahů inkoustu
+	Drag a box or lasso around ink strokes.	Nakreslete rámeček nebo laso kolem tahů inkoustu.
+	Draw directly on the page, then bake your strokes.	Pište přímo na stránku a poté tahy zapište.
+	Edit handwriting	Upravit rukopis
+	Edit handwriting…	Upravit rukopis…
+	Edit handwritten ink	Upravit rukopisný inkoust
+	Enhance blue / coloured pen ink	Zvýraznit modrý / barevný inkoust
+	Erase ink	Vymazat inkoust
+	Export Ink PNG	Exportovat inkoust PNG
+	Export Vector PDF	Exportovat vektorové PDF
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	Exportujte čistou kopii s jednou revizí bez metadat, bez EXIF, bez značek editoru a s ověřením na úrovni bajtů.
+	Export handwriting	Exportovat rukopis
+	Extract Handwriting	Extrahovat rukopis
+	Extract handwriting	Extrahovat rukopis
+	Extract handwriting…	Extrahovat rukopis…
+	Extracting handwriting… page {d} of {t}	Extrakce rukopisu… strana {d} z {t}
+	Extracting…	Extrahuji…
+	Flatten annotations and form fields	Sloučit anotace a pole formuláře
+	Freeform lasso	Volné laso
+	Freehand pen	Pero od ruky
+	Handwriting Studio	Studio rukopisu
+	Handwriting extraction is already running	Extrakce rukopisu již běží
+	Handwriting font	Rukopisné písmo
+	Handwriting ink studio	Studio rukopisného inkoustu
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	Modely pro rukopis chybí. Přeinstalujte FerricPDF nebo nastavte PDFCRAFT_MODELS na složku s modely.
+	Ink tools	Nástroje inkoustu
+	Ink:	Inkoust:
+	Keep invisible searchable text layer	Zachovat neviditelnou vrstvu pro vyhledávání textu
+	Markdown format	Formát Markdown
+	Match writer	Podle pisatele
+	Maximum Privacy	Maximální soukromí
+	Move (pt):	Posun (pt):
+	Move / Transform	Posunout / transformovat
+	No foreground ink layer was extracted	Nebyla extrahována žádná vrstva inkoustu
+	Off (preserve vectors)	Vypnuto (zachovat vektory)
+	Offline Hybrid TrOCR + PP-OCRv6	Offline hybridní TrOCR + PP-OCRv6
+	PP-OCRv6 Only	Pouze PP-OCRv6
+	Plain text	Prostý text
+	Polish & Export…	Vyčistit a exportovat…
+	Recolor:	Přebarvit:
+	Remove bookmarks	Odstranit záložky
+	Replacement text (leave blank to erase)	Náhradní text (ponechte prázdné pro vymazání)
+	Review suspects	Zkontrolovat nejistá slova
+	Rotate°:	Otočení°:
+	Save Clean Polished PDF	Uložit vyčištěné PDF
+	Save Markdown	Uložit Markdown
+	Save Text	Uložit text
+	Scale %:	Měřítko %:
+	Select:	Výběr:
+	Signed documents cannot be polished in place without invalidating signatures.	Podepsané dokumenty nelze vyčistit bez zneplatnění podpisů.
+	Standard Clean	Standardní vyčištění
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	Odstranit EXIF, IPTC a komentáře z vložených obrázků JPEG / JP2
+	Suppress ruled notebook and form lines	Potlačit linky sešitů a formulářů
+	Thicken	Zesílit
+	Uniform Clean 300 DPI	Jednotné čisté 300 DPI
+	Uniform page flatten	Jednotné sloučení stránek
+	Use hybrid TrOCR cursive fusion	Použít hybridní fúzi TrOCR pro kurzívu
+	Vectorize	Vektorizovat
+	Verification found remaining traces	Ověření nalezlo zbývající stopy
+	Width (pt):	Šířka (pt):

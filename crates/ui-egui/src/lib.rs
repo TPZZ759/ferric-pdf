@@ -46,6 +46,7 @@ mod credits;
 mod crop;
 mod drag_pointer;
 mod export_ui;
+pub mod handwriting_ui;
 mod js_ui;
 mod marks_ui;
 mod measure_ui;
@@ -53,6 +54,7 @@ mod ocr_review_ui;
 pub use ocr_review_ui::OcrReview;
 mod ocr_ui;
 mod optimize_ui;
+pub mod polish_ui;
 mod scan_clean_ui;
 mod search_ui;
 mod sign_ui;
@@ -230,6 +232,8 @@ pub enum QuickTool {
     AddText,
     /// Edit a PDF ▸ Edit text: click a line of existing text to edit it.
     EditText,
+    /// Edit a PDF ▸ Edit handwriting / Ink studio: select ink or draw natural pen strokes.
+    HandwritingEdit,
     /// Add a stamp: click to place this stamp.
     Stamp(pdfcraft_engine::StampKind),
     /// A custom stamp from the library (its index).
@@ -328,6 +332,10 @@ pub enum Dialog {
     AccessibilityOptions,
     /// Scan & OCR ▸ Recognize text.
     RecognizeText,
+    /// Scan & OCR ▸ Extract handwriting.
+    ExtractHandwriting,
+    /// File / Protect / Redact ▸ Clean polish & export (zero metadata).
+    CleanPolish,
     /// Scan & OCR ▸ Enhance scanned file.
     EnhanceScan,
     /// The JavaScript console (⌘J).
@@ -761,6 +769,13 @@ pub struct PdfCraftApp {
     pub pages_thumb_scale: f32,
     /// Post-redaction verification receipt displayed in the Redact panel.
     pub last_redaction_receipt: Option<redact_ui::RedactionReceipt>,
+    /// Handwriting extraction dialog settings, background job, and latest results.
+    pub handwriting_draft: handwriting_ui::HandwritingExtractDraft,
+    pub handwriting_run: Option<handwriting_ui::HandwritingRun>,
+    pub handwriting_result: Option<handwriting_ui::HandwritingExtractResult>,
+    /// Clean Polish & Export dialog settings and latest verification receipt.
+    pub polish_draft: polish_ui::PolishDraft,
+    pub last_polish_receipt: Option<polish_ui::PolishReceipt>,
 }
 
 /// Where in a document a request to open an address came from.
@@ -1010,6 +1025,11 @@ impl PdfCraftApp {
             page_drag: page_dnd::PageDragState::default(),
             pages_thumb_scale: page_dnd::THUMB_SCALE_DEFAULT,
             last_redaction_receipt: None,
+            handwriting_draft: handwriting_ui::HandwritingExtractDraft::default(),
+            handwriting_run: None,
+            handwriting_result: None,
+            polish_draft: polish_ui::PolishDraft::default(),
+            last_polish_receipt: None,
         }
     }
 
@@ -2258,6 +2278,8 @@ impl PdfCraftApp {
                     "export-all-images" => Some(Dialog::Export(export_ui::ExportKind::AllImages)),
                     "accessibility-options" => Some(Dialog::AccessibilityOptions),
                     "recognize-text" => Some(Dialog::RecognizeText),
+                    "extract-handwriting" => Some(Dialog::ExtractHandwriting),
+                    "clean-polish" => Some(Dialog::CleanPolish),
                     "enhance-scan" => Some(Dialog::EnhanceScan),
                     "js-console" => Some(Dialog::JsConsole),
                     "document-js" => Some(Dialog::DocumentJs),
@@ -2395,6 +2417,7 @@ impl PdfCraftApp {
                     "redact" => QuickTool::Redact,
                     "add-text" => QuickTool::AddText,
                     "edit-text" => QuickTool::EditText,
+                    "handwriting" => QuickTool::HandwritingEdit,
                     "link" => QuickTool::Link,
                     "sign" => QuickTool::SignArea { certify: false },
                     "marquee-zoom" => QuickTool::MarqueeZoom,
@@ -2960,6 +2983,7 @@ impl eframe::App for PdfCraftApp {
         }
         self.poll_export();
         self.poll_ocr();
+        self.poll_handwriting();
         self.poll_scan_clean();
         self.poll_optimize();
         self.poll_action();

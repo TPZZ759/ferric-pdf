@@ -20,10 +20,13 @@ pub mod codes;
 mod image;
 mod interp;
 pub mod patterns;
+pub mod polish;
 pub mod sanitize;
 mod tags;
 #[cfg(test)]
 mod tests;
+
+pub use polish::{PolishAudit, PolishOptions, PolishReport, polish_and_write, polish_document, verify_polished_pdf};
 
 use interp::{Mode, Scope, process};
 

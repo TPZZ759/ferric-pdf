@@ -377,6 +377,7 @@ impl PdfCraftApp {
             "export.text" => self.dialog = Some(Dialog::Export(crate::export_ui::ExportKind::Text)),
             "a11y.check" => self.start_accessibility_check(),
             "ocr.recognize" => self.dialog = Some(Dialog::RecognizeText),
+            "ocr.handwriting" => self.dialog = Some(Dialog::ExtractHandwriting),
             "ocr.enhance" => self.dialog = Some(Dialog::EnhanceScan),
             "ocr.correct" => self.open_ocr_review(),
             "tools.js_console" => self.dialog = Some(Dialog::JsConsole),
@@ -391,6 +392,24 @@ impl PdfCraftApp {
                 self.left = crate::LeftPanel::Tool("edit");
                 self.reveal_tools();
                 self.notify_tr("Click text or an image to edit it");
+            }
+            "edit.handwriting" => {
+                self.quick_tool = crate::QuickTool::HandwritingEdit;
+                if let Some(i) = self.active {
+                    let v = &mut self.views[i];
+                    v.handwriting.tab = crate::handwriting_ui::StudioTab::Replace;
+                    v.handwriting.select_mode = crate::handwriting_ui::CanvasSelectMode::Box;
+                }
+                self.notify_tr("Drag a box around handwritten text to edit it in place");
+            }
+            "edit.handwriting_ink" => {
+                self.quick_tool = crate::QuickTool::HandwritingEdit;
+                if let Some(i) = self.active {
+                    let v = &mut self.views[i];
+                    v.handwriting.tab = crate::handwriting_ui::StudioTab::InkStudio;
+                    v.handwriting.select_mode = crate::handwriting_ui::CanvasSelectMode::Box;
+                }
+                self.notify_tr("Drag a box or freeform lasso around ink strokes");
             }
             "edit.advanced_search" => {
                 if let Some(i) = self.active {
@@ -454,6 +473,10 @@ impl PdfCraftApp {
                 }
             }
             "protect.remove_hidden" => self.open_remove_hidden(),
+            "protect.polish" => {
+                self.last_polish_receipt = None;
+                self.dialog = Some(Dialog::CleanPolish);
+            }
             "print.dialog" => self.open_print(),
             "redact.sanitize" => self.dialog = Some(Dialog::Sanitize),
             "redact.clear" => {

@@ -16,12 +16,20 @@
 
 mod det;
 mod fill;
+pub mod handwriting;
 mod image;
 mod lists;
 mod mixed;
 mod order;
 mod prep;
 mod rec;
+mod trocr;
+
+pub use handwriting::{
+    CubicSegment, HandwritingLine, HandwritingOptions, HandwritingPage, InkLayer, LineStyleMetrics, ScriptKind, VectorInkContour, extract_ink_layer,
+    vectorize_ink_paths,
+};
+pub use trocr::{TROCR_DECODER_MODEL, TROCR_ENCODER_MODEL, TROCR_TOKENIZER};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -300,6 +308,11 @@ impl Models {
         (det.is_file().then_some(det), (onnx.is_file() && yml.is_file()).then_some((onnx, yml)))
     }
 
+    /// Whether the offline TrOCR Transformer handwriting models are installed beside the OCR models.
+    pub fn has_handwriting(&self) -> bool {
+        self.dir.join(TROCR_ENCODER_MODEL).is_file() && self.dir.join(TROCR_DECODER_MODEL).is_file() && self.dir.join(TROCR_TOKENIZER).is_file()
+    }
+
     /// The languages whose recognition model is installed.
     pub fn languages(&self) -> Vec<&'static str> {
         LANGUAGES.iter().filter(|(code, _)| script(code).is_some_and(|s| self.recognizer(s).is_some())).map(|l| l.0).collect()
@@ -492,6 +505,7 @@ pub struct Ocr {
     main: Arc<rec::Recognizer>,
     packs: Mutex<HashMap<Script, Arc<rec::Recognizer>>>,
     accurate: Mutex<Option<Arc<Accurate>>>,
+    trocr: Mutex<Option<Arc<trocr::TrOcr>>>,
 }
 
 /// The larger models, those of them that are installed.
@@ -580,7 +594,14 @@ impl Ocr {
     pub fn load(models: &Models) -> Result<Ocr, OcrError> {
         let detector = det::Detector::new(load_model(&models.detection)?);
         let main = load_recognizer(&models.recognition, &models.dir.join(RECOGNITION_DICT))?;
-        Ok(Ocr { models: models.clone(), detector, main: Arc::new(main), packs: Mutex::new(HashMap::new()), accurate: Mutex::new(None) })
+        Ok(Ocr {
+            models: models.clone(),
+            detector,
+            main: Arc::new(main),
+            packs: Mutex::new(HashMap::new()),
+            accurate: Mutex::new(None),
+            trocr: Mutex::new(None),
+        })
     }
 
     /// Load the models found by [`Models::find`].
@@ -625,6 +646,101 @@ impl Ocr {
         let a = Arc::new(Accurate { detector, main });
         *slot = Some(a.clone());
         Ok(a)
+    }
+
+    /// Load (once) the offline TrOCR handwriting recognizer when installed beside the OCR models.
+    fn trocr(&self) -> Result<Option<Arc<trocr::TrOcr>>, OcrError> {
+        if !self.models.has_handwriting() {
+            return Ok(None);
+        }
+        let mut slot = self.trocr.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = slot.as_ref() {
+            return Ok(Some(t.clone()));
+        }
+        let loaded = Arc::new(trocr::TrOcr::load(&self.models.dir).map_err(|e| OcrError::Load(TROCR_ENCODER_MODEL.into(), e))?);
+        *slot = Some(loaded.clone());
+        Ok(Some(loaded))
+    }
+
+    /// Dedicated offline Handwriting Extraction pipeline:
+    /// 1. Chromatic ink enhancement & descender-preserving ruled-line suppression.
+    /// 2. Handwriting-tuned DBNet line detection.
+    /// 3. Per-line handwritten vs. printed classification & pen-style measurement.
+    /// 4. Hybrid PP-OCRv6 + TrOCR-small-handwritten word-aligned ensemble fusion.
+    /// 5. Optional transparent RGBA foreground ink extraction and smooth Bézier ink vectorization.
+    pub fn recognize_handwriting(&self, pixels: &[u8], width: u32, height: u32, options: &HandwritingOptions) -> Result<HandwritingPage, OcrError> {
+        let orig = image::Rgb::new(pixels, width, height).ok_or(OcrError::EmptyImage)?;
+        let (clean, dark_map, rules_suppressed) = handwriting::preprocess_handwriting(&orig, options.enhance_chromatic_ink, options.suppress_rules);
+
+        let max_side = clean.width().max(clean.height()).max(1) as f32;
+        let scale = if max_side > 2048.0 { 2048.0 / max_side } else { 1.0 };
+        let raw_boxes = self.detector.detect_with_params(&clean, scale, &handwriting::HANDWRITING_DB_PARAMS).map_err(OcrError::Recognize)?;
+        let boxes = det::merge_colinear_fragments(handwriting::dedup_overlapping_boxes(raw_boxes));
+        let crops: Vec<rec::Crop> = boxes.iter().map(rec::Crop::new).collect();
+
+        let chosen_script = if options.language == AUTO {
+            Script::Main
+        } else {
+            script(&options.language).ok_or_else(|| OcrError::UnknownLanguage(options.language.clone()))?
+        };
+        let recognizer = if chosen_script == Script::Main { self.main.clone() } else { self.recognizer(chosen_script)? };
+        let mut reads = recognizer.read(&clean, &crops).map_err(OcrError::Recognize)?;
+        for r in &mut reads {
+            rec::split_at_gaps_on(r, None);
+            rec::add_full_stops(r);
+            rec::spaced_dashes(r);
+        }
+
+        let trocr_engine = if options.use_trocr_fusion && chosen_script == Script::Main { self.trocr()? } else { None };
+        let mut trocr_used = false;
+
+        let mut hw_lines: Vec<HandwritingLine> = Vec::with_capacity(reads.len());
+        for (line_read, crop) in reads.iter().zip(&crops) {
+            if !rec::kept(line_read) {
+                continue;
+            }
+            let (pp_words, _rtl) = rec::words_dir(&line_read.glyphs, crop, chosen_script.rtl());
+            if pp_words.is_empty() {
+                continue;
+            }
+            let ppocr_text = Line { words: pp_words.clone() }.text();
+            let style = handwriting::classify_line_style(&orig, &dark_map, crop);
+            let mean_pp_conf = pp_words.iter().map(|w| w.confidence).sum::<f32>() / pp_words.len().max(1) as f32;
+            let run_trocr = options.force_all_handwritten || style.kind == ScriptKind::Handwritten || mean_pp_conf < 0.94;
+
+            let (words, trocr_text) = if run_trocr
+                && let Some(tr) = trocr_engine.as_ref()
+                && let Ok(tr_line) = tr.recognize_crop(&clean, crop)
+                && !tr_line.words.is_empty()
+            {
+                trocr_used = true;
+                let fused = handwriting::fuse_ppocr_and_trocr(&pp_words, &tr_line);
+                (fused, Some(tr_line.text))
+            } else {
+                (pp_words, None)
+            };
+
+            hw_lines.push(HandwritingLine { line: Line { words }, style, ppocr_text, trocr_text });
+        }
+
+        // Order lines in clean top-to-bottom, left-to-right reading order.
+        hw_lines.sort_by(|a, b| {
+            let ay = a.line.words.first().map_or(0.0, |w| (w.rect[1] + w.rect[3]) * 0.5);
+            let by = b.line.words.first().map_or(0.0, |w| (w.rect[1] + w.rect[3]) * 0.5);
+            let ah = a.line.words.first().map_or(16.0, |w| (w.rect[3] - w.rect[1]).max(8.0));
+            if (ay - by).abs() < ah * 0.55 {
+                let ax = a.line.words.first().map_or(0.0, |w| w.rect[0]);
+                let bx = b.line.words.first().map_or(0.0, |w| w.rect[0]);
+                ax.total_cmp(&bx)
+            } else {
+                ay.total_cmp(&by)
+            }
+        });
+
+        let ink_layer = if options.extract_ink_layer { handwriting::extract_ink_layer(pixels, width, height, options.suppress_rules) } else { None };
+        let vector_contours = if options.vectorize_ink { handwriting::vectorize_from_dark_map(&orig, &dark_map) } else { Vec::new() };
+
+        Ok(HandwritingPage { lines: hw_lines, width, height, trocr_used, rules_suppressed, ink_layer, vector_contours })
     }
 
     /// Recognise the text in an RGBA (or RGB, or grey) image, `width` × `height` pixels, as

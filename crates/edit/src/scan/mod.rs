@@ -34,11 +34,12 @@ mod cache;
 mod covered;
 mod family;
 mod fit;
-mod ink;
+pub(crate) mod ink;
+pub(crate) mod inpaint;
 pub(crate) mod layer;
-mod look;
-mod placed;
-mod raster;
+pub(crate) mod look;
+pub(crate) mod placed;
+pub(crate) mod raster;
 mod stored;
 
 use pdfcraft_content::{Matrix, Pieces};

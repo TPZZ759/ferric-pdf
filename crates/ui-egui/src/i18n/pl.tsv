@@ -2393,3 +2393,80 @@ animation effects	Off	Wyłączone
 	Releases & downloads	Wydania i pobieranie
 	Report an issue	Zgłoś problem
 	Upstream PdfCraft	Projekt źródłowy PdfCraft
+	Add invisible searchable text layer to PDF	Dodaj niewidoczną warstwę tekstu do wyszukiwania w PDF
+	Also extract transparent ink PNG & vector ink paths	Wyodrębnij także przezroczysty PNG tuszu i ścieżki wektorowe
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	Zawsze usuwane: /Info i /ModDate, wszystkie metadane XMP, prywatne dane aplikacji, miniatury, znaczniki edytora i poprzednie wersje.
+	Apply edit	Zastosuj edycję
+	Bake strokes	Utrwal pociągnięcia
+	Blend into scanned paper	Wtop w zeskanowany papier
+	Clean Polish & Export	Czyste czyszczenie i eksport
+	Clean Polish Verified	Czyste czyszczenie zweryfikowane
+	Clean Polish saved with remaining verification notices	Zapisano z pozostałymi uwagami weryfikacji
+	Clean Polish verified and downloaded	Czyste czyszczenie zweryfikowane i pobrane
+	Clean Polish verified — zero metadata saved	Weryfikacja zakończona — zapisano bez metadanych
+	Clean polish & export	Czyste czyszczenie i eksport
+	Clean polish & export…	Czyste czyszczenie i eksport…
+	Clean smudges	Usuń smugi
+	Clean typed	Czysty tekst drukowany
+	Drag a box around handwritten text on the page.	Przeciągnij ramkę wokół pisma odręcznego na stronie.
+	Drag a box around handwritten text to edit it in place	Zaznacz ramką pismo odręczne, aby edytować je w miejscu
+	Drag a box or freeform lasso around ink strokes	Zaznacz ramką lub swobodnym lassem pociągnięcia tuszu
+	Drag a box or lasso around ink strokes.	Zaznacz ramką lub lassem pociągnięcia tuszu.
+	Draw directly on the page, then bake your strokes.	Rysuj bezpośrednio na stronie, a następnie utrwal pociągnięcia.
+	Edit handwriting	Edytuj pismo odręczne
+	Edit handwriting…	Edytuj pismo odręczne…
+	Edit handwritten ink	Edytuj tusz pisma odręcznego
+	Enhance blue / coloured pen ink	Wzmocnij niebieski / kolorowy tusz długopisu
+	Erase ink	Wymaż tusz
+	Export Ink PNG	Eksportuj PNG tuszu
+	Export Vector PDF	Eksportuj wektorowy PDF
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	Wyeksportuj czystą kopię z jedną rewizją, bez metadanych, bez EXIF obrazów, bez znaczników edytora i z weryfikacją na poziomie bajtów.
+	Export handwriting	Eksportuj pismo odręczne
+	Extract Handwriting	Wyodrębnij pismo odręczne
+	Extract handwriting	Wyodrębnij pismo odręczne
+	Extract handwriting…	Wyodrębnij pismo odręczne…
+	Extracting handwriting… page {d} of {t}	Wyodrębnianie pisma odręcznego… strona {d} z {t}
+	Extracting…	Wyodrębnianie…
+	Flatten annotations and form fields	Spłaszcz adnotacje i pola formularza
+	Freeform lasso	Swobodne lasso
+	Freehand pen	Pióro odręczne
+	Handwriting Studio	Studio pisma odręcznego
+	Handwriting extraction is already running	Wyodrębnianie pisma odręcznego już trwa
+	Handwriting font	Czcionka odręczna
+	Handwriting ink studio	Studio tuszu pisma odręcznego
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	Brakuje modeli pisma odręcznego. Zainstaluj ponownie FerricPDF lub ustaw PDFCRAFT_MODELS na folder z modelami.
+	Ink tools	Narzędzia tuszu
+	Ink:	Tusz:
+	Keep invisible searchable text layer	Zachowaj niewidoczną warstwę tekstu do wyszukiwania
+	Markdown format	Format Markdown
+	Match writer	Dopasuj do pisma
+	Maximum Privacy	Maksymalna prywatność
+	Move (pt):	Przesuń (pt):
+	Move / Transform	Przesuń / Przekształć
+	No foreground ink layer was extracted	Nie wyodrębniono warstwy tuszu pierwszego planu
+	Off (preserve vectors)	Wył. (zachowaj wektory)
+	Offline Hybrid TrOCR + PP-OCRv6	Hybrydowy offline TrOCR + PP-OCRv6
+	PP-OCRv6 Only	Tylko PP-OCRv6
+	Plain text	Zwykły tekst
+	Polish & Export…	Wyczyść i eksportuj…
+	Recolor:	Zmień kolor:
+	Remove bookmarks	Usuń zakładki
+	Replacement text (leave blank to erase)	Tekst zastępczy (zostaw puste, aby wymazać)
+	Review suspects	Sprawdź niepewne słowa
+	Rotate°:	Obrót°:
+	Save Clean Polished PDF	Zapisz wyczyszczony PDF
+	Save Markdown	Zapisz Markdown
+	Save Text	Zapisz tekst
+	Scale %:	Skala %:
+	Select:	Zaznaczanie:
+	Signed documents cannot be polished in place without invalidating signatures.	Podpisanych dokumentów nie można wyczyścić bez unieważnienia podpisów.
+	Standard Clean	Standardowe czyszczenie
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	Usuń EXIF, IPTC i komentarze z osadzonych obrazów JPEG / JP2
+	Suppress ruled notebook and form lines	Tłumienie linii zeszytu i formularzy
+	Thicken	Pogrub
+	Uniform Clean 300 DPI	Jednolite czyszczenie 300 DPI
+	Uniform page flatten	Jednolite spłaszczanie stron
+	Use hybrid TrOCR cursive fusion	Użyj hybrydowej fuzji TrOCR dla pisma odręcznego
+	Vectorize	Wektoryzuj
+	Verification found remaining traces	Weryfikacja wykryła pozostałe ślady
+	Width (pt):	Grubość (pt):

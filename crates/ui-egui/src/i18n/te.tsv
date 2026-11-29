@@ -2326,3 +2326,80 @@ animation effects	Off	ఆఫ్
 	Releases & downloads	విడుదలలు & డౌన్‌లోడ్‌లు
 	Report an issue	సమస్యను నివేదించండి
 	Upstream PdfCraft	మూల ప్రాజెక్ట్ PdfCraft
+	Add invisible searchable text layer to PDF	PDFకి కనిపించని శోధించదగిన టెక్స్ట్ లేయర్‌ను జోడించు
+	Also extract transparent ink PNG & vector ink paths	పారదర్శక సిరా PNG మరియు వెక్టర్ సిరా మార్గాలను కూడా సంగ్రహించు
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	ఎల్లప్పుడూ తొలగించబడతాయి: /Info & /ModDate, అన్ని XMP మెటాడేటా, ప్రైవేట్ డేటా, థంబ్‌నెయిల్స్, ఎడిటర్ గుర్తులు, మునుపటి సవరణలు.
+	Apply edit	సవరణను వర్తింపజేయి
+	Bake strokes	స్ట్రోక్‌లను విలీనం చేయి
+	Blend into scanned paper	స్కాన్ చేసిన కాగితంలో కలపండి
+	Clean Polish & Export	క్లీన్ పాలిష్ & ఎగుమతి
+	Clean Polish Verified	క్లీన్ పాలిష్ ధృవీకరించబడింది
+	Clean Polish saved with remaining verification notices	మిగిలిన ధృవీకరణ గమనికలతో సేవ్ చేయబడింది
+	Clean Polish verified and downloaded	క్లీన్ పాలిష్ ధృవీకరించబడింది మరియు డౌన్‌లోడ్ అయింది
+	Clean Polish verified — zero metadata saved	క్లీన్ పాలిష్ ధృవీకరించబడింది — మెటాడేటా లేకుండా సేవ్ అయింది
+	Clean polish & export	క్లీన్ పాలిష్ & ఎగుమతి
+	Clean polish & export…	క్లీన్ పాలిష్ & ఎగుమతి…
+	Clean smudges	మరకలను శుభ్రం చేయి
+	Clean typed	శుభ్రమైన టైప్ టెక్స్ట్
+	Drag a box around handwritten text on the page.	పేజీలోని చేతిరాత చుట్టూ ఒక పెట్టెను గీయండి.
+	Drag a box around handwritten text to edit it in place	చేతిరాతను అక్కడే సవరించడానికి చుట్టూ పెట్టె గీయండి
+	Drag a box or freeform lasso around ink strokes	సిరా స్ట్రోక్‌ల చుట్టూ పెట్టె లేదా ఫ్రీఫారమ్ లాసో గీయండి
+	Drag a box or lasso around ink strokes.	సిరా స్ట్రోక్‌ల చుట్టూ పెట్టె లేదా లాసో గీయండి.
+	Draw directly on the page, then bake your strokes.	పేజీపై నేరుగా గీయండి, ఆపై మీ స్ట్రోక్‌లను విలీనం చేయండి.
+	Edit handwriting	చేతిరాతను సవరించు
+	Edit handwriting…	చేతిరాతను సవరించు…
+	Edit handwritten ink	చేతిరాత సిరాను సవరించు
+	Enhance blue / coloured pen ink	నీలం / రంగు పెన్ సిరాను మెరుగుపరచు
+	Erase ink	సిరాను తుడిచివేయి
+	Export Ink PNG	సిరా PNG ఎగుమతి చేయి
+	Export Vector PDF	వెక్టర్ PDF ఎగుమతి చేయి
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	మెటాడేటా, చిత్ర EXIF, ఎడిటర్ గుర్తులు లేకుండా బైట్-స్థాయి ధృవీకరణతో శుభ్రమైన కాపీని ఎగుమతి చేయండి.
+	Export handwriting	చేతిరాతను ఎగుమతి చేయి
+	Extract Handwriting	చేతిరాతను సంగ్రహించు
+	Extract handwriting	చేతిరాతను సంగ్రహించు
+	Extract handwriting…	చేతిరాతను సంగ్రహించు…
+	Extracting handwriting… page {d} of {t}	చేతిరాత సంగ్రహించబడుతోంది… పేజీ {d} / {t}
+	Extracting…	సంగ్రహిస్తోంది…
+	Flatten annotations and form fields	వ్యాఖ్యలు మరియు ఫారమ్ ఫీల్డ్‌లను ఫ్లాట్ చేయి
+	Freeform lasso	ఫ్రీఫారమ్ లాసో
+	Freehand pen	ఫ్రీహ్యాండ్ పెన్
+	Handwriting Studio	చేతిరాత స్టూడియో
+	Handwriting extraction is already running	చేతిరాత సంగ్రహణ ఇప్పటికే నడుస్తోంది
+	Handwriting font	చేతిరాత ఫాంట్
+	Handwriting ink studio	చేతిరాత సిరా స్టూడియో
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	చేతిరాత మోడల్స్ లేవు. FerricPDFని మళ్ళీ ఇన్‌స్టాల్ చేయండి లేదా PDFCRAFT_MODELS ఫోల్డర్‌ను సెట్ చేయండి.
+	Ink tools	సిరా సాధనాలు
+	Ink:	సిరా:
+	Keep invisible searchable text layer	కనిపించని శోధించదగిన టెక్స్ట్ లేయర్‌ను ఉంచు
+	Markdown format	Markdown ఫార్మాట్
+	Match writer	రచయిత శైలికి సరిపోల్చు
+	Maximum Privacy	గరిష్ట గోప్యత
+	Move (pt):	కదుపు (pt):
+	Move / Transform	కదుపు / మార్చు
+	No foreground ink layer was extracted	ముందుభాగం సిరా లేయర్ సంగ్రహించబడలేదు
+	Off (preserve vectors)	ఆఫ్ (వెక్టర్‌లను ఉంచు)
+	Offline Hybrid TrOCR + PP-OCRv6	ఆఫ్‌లైన్ హైబ్రిడ్ TrOCR + PP-OCRv6
+	PP-OCRv6 Only	PP-OCRv6 మాత్రమే
+	Plain text	సాదా టెక్స్ట్
+	Polish & Export…	పాలిష్ & ఎగుమతి…
+	Recolor:	రంగు మార్చు:
+	Remove bookmarks	బుక్‌మార్క్‌లను తొలగించు
+	Replacement text (leave blank to erase)	ప్రత్యామ్నాయ టెక్స్ట్ (తుడిచేందుకు ఖాళీగా ఉంచండి)
+	Review suspects	సందేహాస్పద పదాలను సమీక్షించు
+	Rotate°:	తిప్పు°:
+	Save Clean Polished PDF	శుభ్రమైన పాలిష్ PDFని సేవ్ చేయి
+	Save Markdown	Markdown సేవ్ చేయి
+	Save Text	టెక్స్ట్ సేవ్ చేయి
+	Scale %:	స్కేల్ %:
+	Select:	ఎంచుకోండి:
+	Signed documents cannot be polished in place without invalidating signatures.	సంతకం చేసిన పత్రాలను సంతకాలు చెల్లకుండా చేయకుండా పాలిష్ చేయలేము.
+	Standard Clean	ప్రామాణిక క్లీన్
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	పొందుపరిచిన JPEG / JP2 EXIF, IPTC & వ్యాఖ్యలను తొలగించు
+	Suppress ruled notebook and form lines	నోట్‌బుక్ మరియు ఫారమ్ గీతలను తొలగించు
+	Thicken	మందం చేయి
+	Uniform Clean 300 DPI	ఏకరీతి క్లీన్ 300 DPI
+	Uniform page flatten	ఏకరీతి పేజీ ఫ్లాటెన్
+	Use hybrid TrOCR cursive fusion	కర్సివ్ కోసం హైబ్రిడ్ TrOCR ఫ్యూజన్‌ను ఉపయోగించు
+	Vectorize	వెక్టరైజ్ చేయి
+	Verification found remaining traces	ధృవీకరణలో మిగిలిన ఆనవాళ్లు కనిపించాయి
+	Width (pt):	వెడల్పు (pt):

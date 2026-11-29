@@ -27,7 +27,10 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 const INSTRUCTIONS: &str = "FerricPDF edits PDFs. Open a file with doc_open to get a document id, then inspect \
-(doc_info, text_extract, text_find, table_extract, page_render) or edit it (page_*, image_*, doc_set_info). Edits are undoable \
+(doc_info, text_extract, text_find, table_extract, page_render) or edit it (page_*, image_*, doc_set_info). \
+For handwritten PDFs, use handwriting_extract (offline hybrid PP-OCRv6 + TrOCR), handwriting_edit (in-place style-matched editing over ruled lines), \
+handwriting_analyze_style, and handwriting_ink_op (direct lasso/recolor/move/erase/vectorize/freehand pen). \
+Use doc_polish to export a verified zero-metadata, single-revision clean PDF. Edits are undoable \
 (edit_undo) and stay in memory until doc_save. Page numbers are 1-based. Use folder_search to search directories of PDFs \
 in parallel. When the FerricPDF desktop app is running with --ai-bridge / --control, drive it live with gui_status, \
 gui_open, gui_navigate, gui_screenshot and gui_reload_active. Open documents are also resources: \
@@ -44,12 +47,15 @@ pub const COMPACT_CORE_TOOLS: &[&str] = &[
     "doc_open",
     "doc_info",
     "doc_save",
+    "doc_polish",
     "doc_close",
     "page_render",
     "text_extract",
     "text_find",
     "folder_search",
     "table_extract",
+    "handwriting_extract",
+    "handwriting_edit",
     "doc_combine",
     "doc_split",
     "edit_undo",
@@ -488,7 +494,7 @@ fn tool_json(t: &crate::ToolDef) -> Value {
         "title": t.title,
         "description": t.description,
         "inputSchema": t.input_schema,
-        "annotations": { "title": t.title, "readOnlyHint": t.read_only, "destructiveHint": t.destructive, "idempotentHint": t.read_only || matches!(t.name, "doc_save" | "doc_optimize" | "doc_export_data" | "measure_export" | "doc_export_images" | "doc_export_office" | "doc_export_all_images" | "doc_export_text" | "image_save"), "openWorldHint": false },
+        "annotations": { "title": t.title, "readOnlyHint": t.read_only, "destructiveHint": t.destructive, "idempotentHint": t.read_only || matches!(t.name, "doc_save" | "doc_polish" | "doc_optimize" | "doc_export_data" | "measure_export" | "doc_export_images" | "doc_export_office" | "doc_export_all_images" | "doc_export_text" | "image_save"), "openWorldHint": false },
     })
 }
 
@@ -598,7 +604,7 @@ mod tests {
                     let Ok(r) = stream.try_clone() else { return };
                     let mut w = stream;
                     let mut authed = false;
-                    for line in BufReader::new(r).lines().flatten() {
+                    for line in BufReader::new(r).lines().map_while(Result::ok) {
                         let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { break };
                         let id = msg["id"].clone();
                         let method = msg["method"].as_str().unwrap_or("");

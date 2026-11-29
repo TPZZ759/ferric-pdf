@@ -55,6 +55,13 @@ ferricpdf-cli text   <file.pdf> [--page N]                  extracted text (page
 ferricpdf-cli search-folder <dir> <query> [--json] [--case-sensitive] [--whole-word]
                       [--max-matches N] [--max-files N] [--max-depth N] [--glob PATTERN]
 ferricpdf-cli extract-tables <file.pdf> [--pages 1-3] [--format json|csv|markdown] [--password PW]
+ferricpdf-cli handwriting-extract <file.pdf> [--pages 1-3] [--format text|markdown|json]
+                      [--dpi 240] [--out-pdf searchable.pdf] [--out-ink ink.png] [--out-vector vec.pdf]
+                      [--no-rules] [--no-trocr] [--password PW]
+ferricpdf-cli handwriting-edit <in.pdf> --page N --rect x0,y0,x1,y1 --text TEXT --out out.pdf
+                      [--mode match_writer|preset|typed] [--style Caveat] [--password PW]
+ferricpdf-cli polish  <in.pdf> --out clean.pdf [--maximum] [--keep-searchable-text]
+                      [--strip-bookmarks] [--keep-annotations] [--flatten-dpi 300] [--json] [--password PW]
 ferricpdf-cli batch-scan <input-dir> <output-dir> [--ocr] [--lang auto] [--bw] [--deskew] [--json]
 ferricpdf-cli edit   <in.pdf> --out out.pdf [--rotate 1,3:90] [--delete 2,4] [--move 5:1]
                       [--insert-blank 1] [--title T] [--author A] [--full]
@@ -89,6 +96,9 @@ fn main() -> ExitCode {
         Some("text") => text(&args[1..]),
         Some("search-folder") => search_folder_cmd(&args[1..]),
         Some("extract-tables") => extract_tables_cmd(&args[1..]),
+        Some("handwriting-extract") => handwriting_extract_cmd(&args[1..]),
+        Some("handwriting-edit") => handwriting_edit_cmd(&args[1..]),
+        Some("polish") => polish_cmd(&args[1..]),
         Some("batch-scan") => batch_scan_cmd(&args[1..]),
         Some("edit") => edit(&args[1..]),
         Some("combine") => combine(&args[1..]),
@@ -284,6 +294,36 @@ const INSTALL_MCP_OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--config", takes_value: true },
     OptionSpec { name: "--root", takes_value: true },
     OptionSpec { name: "--full", takes_value: false },
+];
+const HANDWRITING_EXTRACT_OPTIONS: &[OptionSpec] = &[
+    OptionSpec { name: "--pages", takes_value: true },
+    OptionSpec { name: "--dpi", takes_value: true },
+    OptionSpec { name: "--format", takes_value: true },
+    OptionSpec { name: "--out-pdf", takes_value: true },
+    OptionSpec { name: "--out-ink", takes_value: true },
+    OptionSpec { name: "--out-vector", takes_value: true },
+    OptionSpec { name: "--no-rules", takes_value: false },
+    OptionSpec { name: "--no-trocr", takes_value: false },
+    OptionSpec { name: "--password", takes_value: true },
+];
+const HANDWRITING_EDIT_OPTIONS: &[OptionSpec] = &[
+    OptionSpec { name: "--page", takes_value: true },
+    OptionSpec { name: "--rect", takes_value: true },
+    OptionSpec { name: "--text", takes_value: true },
+    OptionSpec { name: "--mode", takes_value: true },
+    OptionSpec { name: "--style", takes_value: true },
+    OptionSpec { name: "--out", takes_value: true },
+    OptionSpec { name: "--password", takes_value: true },
+];
+const POLISH_OPTIONS: &[OptionSpec] = &[
+    OptionSpec { name: "--out", takes_value: true },
+    OptionSpec { name: "--maximum", takes_value: false },
+    OptionSpec { name: "--keep-searchable-text", takes_value: false },
+    OptionSpec { name: "--strip-bookmarks", takes_value: false },
+    OptionSpec { name: "--keep-annotations", takes_value: false },
+    OptionSpec { name: "--flatten-dpi", takes_value: true },
+    OptionSpec { name: "--json", takes_value: false },
+    OptionSpec { name: "--password", takes_value: true },
 ];
 
 #[cfg(feature = "mcp")]
@@ -1398,6 +1438,226 @@ fn install_mcp_cmd(args: &[String]) -> Result<(), CliError> {
         })
     ))?;
     Ok(())
+}
+
+/// `ferricpdf-cli handwriting-extract <file.pdf> [--pages 1-3] [--dpi 240] [--format text|markdown|json] [--out-pdf searchable.pdf] [--out-ink ink.png] [--out-vector vec.pdf] [--no-rules] [--no-trocr]`
+fn handwriting_extract_cmd(args: &[String]) -> Result<(), CliError> {
+    use pdfcraft_engine::handwriting::{HandwritingExtractSettings, encode_ink_layer_png, export_vector_ink_pdf};
+
+    validate_options("handwriting-extract", args, HANDWRITING_EXTRACT_OPTIONS)?;
+    let pos = positional_with_specs(args, HANDWRITING_EXTRACT_OPTIONS);
+    let path = *pos.first().ok_or("handwriting-extract: missing file")?;
+    let bytes = read(path)?;
+    let password = flag(args, "--password");
+    let format = flag(args, "--format").unwrap_or("text");
+    if !matches!(format, "text" | "markdown" | "json") {
+        return Err(format!("handwriting-extract: unknown --format {format:?} (expected: text, markdown, json)").into());
+    }
+    let pages = match flag(args, "--pages") {
+        Some(spec) => parse_page_spec(spec)?,
+        None => Vec::new(),
+    };
+    let mut settings = HandwritingExtractSettings::default();
+    if let Some(d) = flag(args, "--dpi") {
+        settings.dpi = d.parse::<f32>().map_err(|_| format!("handwriting-extract: invalid --dpi {d:?}"))?.clamp(100.0, 450.0);
+    }
+    if has_flag(args, "--no-rules") {
+        settings.options.suppress_rules = false;
+    }
+    if has_flag(args, "--no-trocr") {
+        settings.options.use_trocr_fusion = false;
+    }
+    let out_pdf = flag(args, "--out-pdf");
+    let out_ink = flag(args, "--out-ink");
+    let out_vector = flag(args, "--out-vector");
+    settings.apply_searchable_layer = out_pdf.is_some();
+    settings.options.extract_ink_layer = out_ink.is_some();
+    settings.options.vectorize_ink = out_vector.is_some();
+
+    let mut session = pdfcraft_engine::Session::new();
+    let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let id = session.open(name, Some(path.to_owned()), bytes, password).map_err(|e| format!("{path}: {e}"))?;
+    let extracted = session.extract_handwriting(id, &pages, settings).map_err(|e| format!("handwriting-extract: {e}"))?;
+
+    if let Some(pdf_out) = out_pdf {
+        let saved = session.save_full_bytes(id).map_err(|e| format!("handwriting-extract: {e}"))?;
+        write_file_atomic(Path::new(pdf_out), &saved)?;
+    }
+    if let Some(ink_out) = out_ink {
+        for (i, ep) in extracted.iter().enumerate() {
+            if let Some(ref layer) = ep.ink_layer {
+                let png = encode_ink_layer_png(layer).map_err(|e| format!("handwriting-extract: {e}"))?;
+                let target = if extracted.len() == 1 {
+                    PathBuf::from(ink_out)
+                } else {
+                    PathBuf::from(format!("{}_p{}.png", ink_out.trim_end_matches(".png"), i + 1))
+                };
+                write_file_atomic(&target, &png)?;
+            }
+        }
+    }
+    if let Some(vec_out) = out_vector {
+        let vpdf = export_vector_ink_pdf(&extracted).map_err(|e| format!("handwriting-extract: {e}"))?;
+        write_file_atomic(Path::new(vec_out), &vpdf)?;
+    }
+
+    match format {
+        "text" => {
+            let joined = extracted.iter().map(|e| e.plain_text()).collect::<Vec<_>>().join("\n\n");
+            stdout_line(format_args!("{joined}"))?;
+        }
+        "markdown" => {
+            let joined = extracted.iter().map(|e| e.markdown()).collect::<Vec<_>>().join("\n\n---\n\n");
+            stdout_line(format_args!("{joined}"))?;
+        }
+        "json" => {
+            let pages_json: Vec<serde_json::Value> = extracted
+                .iter()
+                .map(|ep| {
+                    serde_json::json!({
+                        "page": ep.page + 1,
+                        "mean_confidence": ep.mean_confidence,
+                        "handwritten_lines": ep.handwritten_lines,
+                        "printed_lines": ep.printed_lines,
+                        "trocr_used": ep.trocr_used,
+                        "rules_suppressed": ep.rules_suppressed,
+                        "text": ep.plain_text(),
+                        "markdown": ep.markdown(),
+                        "error": ep.error,
+                    })
+                })
+                .collect();
+            let out = serde_json::json!({ "file": path, "pages_processed": extracted.len(), "pages": pages_json });
+            stdout_line(format_args!("{}", serde_json::to_string_pretty(&out).unwrap_or_default()))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `ferricpdf-cli handwriting-edit <in.pdf> --page N --rect x0,y0,x1,y1 --text TEXT --out out.pdf [--mode match_writer|preset|typed] [--style Caveat]`
+fn handwriting_edit_cmd(args: &[String]) -> Result<(), CliError> {
+    use pdfcraft_engine::{Edit, HandwritingEditMode};
+
+    validate_options("handwriting-edit", args, HANDWRITING_EDIT_OPTIONS)?;
+    let pos = positional_with_specs(args, HANDWRITING_EDIT_OPTIONS);
+    let path = *pos.first().ok_or("handwriting-edit: missing input file")?;
+    let out_path = flag(args, "--out").ok_or("handwriting-edit: missing --out")?;
+    let page_1: usize =
+        flag(args, "--page").ok_or("handwriting-edit: missing --page")?.parse().map_err(|_| "handwriting-edit: --page must be a positive integer")?;
+    if page_1 == 0 {
+        return Err("handwriting-edit: --page is 1-based".into());
+    }
+    let rect_str = flag(args, "--rect").ok_or("handwriting-edit: missing --rect x0,y0,x1,y1")?;
+    let nums: Vec<f64> = rect_str
+        .split(',')
+        .map(|s| s.trim().parse::<f64>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "handwriting-edit: --rect must be 4 comma-separated numbers (x0,y0,x1,y1)")?;
+    let r = <[f64; 4]>::try_from(nums).map_err(|_| "handwriting-edit: --rect must have 4 numbers")?;
+    let text = flag(args, "--text").ok_or("handwriting-edit: missing --text")?.to_owned();
+    let mode = match flag(args, "--mode").unwrap_or("match_writer") {
+        "match_writer" => HandwritingEditMode::MatchWriter,
+        "preset" => HandwritingEditMode::StylePreset(flag(args, "--style").unwrap_or("Caveat").to_owned()),
+        "typed" => HandwritingEditMode::ConvertToTyped { family: flag(args, "--style").map(str::to_owned) },
+        other => return Err(format!("handwriting-edit: unknown --mode {other:?} (match_writer, preset, typed)").into()),
+    };
+
+    let bytes = read(path)?;
+    let mut session = pdfcraft_engine::Session::new();
+    let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let id = session.open(name, Some(path.to_owned()), bytes, flag(args, "--password")).map_err(|e| format!("{path}: {e}"))?;
+    let page = page_1 - 1;
+    let info =
+        session.get(id).and_then(|d| d.info.pages.get(page)).cloned().ok_or_else(|| format!("handwriting-edit: page {page_1} out of range"))?;
+    let a = info.view_to_user(r[0] as f32, r[1] as f32);
+    let b = info.view_to_user(r[2] as f32, r[3] as f32);
+    let user_box = [f64::from(a[0].min(b[0])), f64::from(a[1].min(b[1])), f64::from(a[0].max(b[0])), f64::from(a[1].max(b[1]))];
+
+    session.apply(id, Edit::EditHandwriting { page, rect: user_box, text, mode }).map_err(|e| format!("handwriting-edit: {e}"))?;
+    let saved = session.save_full_bytes(id).map_err(|e| format!("handwriting-edit: {e}"))?;
+    write_file_atomic(Path::new(out_path), &saved)?;
+    stdout_line(format_args!("{}", serde_json::json!({ "saved": out_path, "page": page_1, "bytes": saved.len() })))?;
+    Ok(())
+}
+
+/// `ferricpdf-cli polish <in.pdf> --out clean.pdf [--maximum] [--keep-searchable-text] [--strip-bookmarks] [--keep-annotations] [--flatten-dpi 300] [--json]`
+fn polish_cmd(args: &[String]) -> Result<(), CliError> {
+    use pdfcraft_engine::polish::{PolishOptions, PolishSettings, polish_pdf_bytes};
+
+    validate_options("polish", args, POLISH_OPTIONS)?;
+    let pos = positional_with_specs(args, POLISH_OPTIONS);
+    let path = *pos.first().ok_or("polish: missing input file")?;
+    let out_path = flag(args, "--out").ok_or("polish: missing --out")?;
+    let bytes = read(path)?;
+
+    let mut options = if has_flag(args, "--maximum") { PolishOptions::maximum() } else { PolishOptions::default() };
+    if has_flag(args, "--keep-searchable-text") {
+        options.keep_searchable_text = true;
+    }
+    if has_flag(args, "--strip-bookmarks") {
+        options.strip_bookmarks = true;
+    }
+    if has_flag(args, "--keep-annotations") {
+        options.flatten_annotations_and_forms = false;
+    }
+    let uniform_flatten_dpi = match flag(args, "--flatten-dpi") {
+        Some(v) => Some(v.parse::<f32>().map_err(|_| format!("polish: invalid --flatten-dpi {v:?}"))?.clamp(72.0, 600.0)),
+        None => None,
+    };
+    let settings = PolishSettings { options, uniform_flatten_dpi, flatten_jpeg_quality: 92 };
+    let outcome = polish_pdf_bytes(bytes, flag(args, "--password"), &settings).map_err(|e| format!("polish: {e}"))?;
+    write_file_atomic(Path::new(out_path), &outcome.bytes)?;
+
+    if has_flag(args, "--json") {
+        let j = serde_json::json!({
+            "saved": out_path,
+            "bytes": outcome.bytes.len(),
+            "passed": outcome.audit.passed,
+            "report": {
+                "info_entries_removed": outcome.report.info_entries_removed,
+                "xmp_streams_removed": outcome.report.xmp_streams_removed,
+                "private_data_removed": outcome.report.private_data_removed,
+                "thumbnails_removed": outcome.report.thumbnails_removed,
+                "editor_markers_removed": outcome.report.editor_markers_removed,
+                "resources_normalized": outcome.report.resources_normalized,
+                "pages_consolidated": outcome.report.pages_consolidated,
+                "image_metadata_segments_removed": outcome.report.image_metadata_segments_removed,
+                "hidden_items_removed": outcome.report.hidden_items_removed,
+            },
+            "audit": {
+                "passed": outcome.audit.passed,
+                "pages": outcome.audit.pages,
+                "eof_count": outcome.audit.eof_count,
+                "info_keys": outcome.audit.info_keys,
+                "xmp_streams": outcome.audit.xmp_streams,
+                "piece_info_count": outcome.audit.piece_info_count,
+                "thumbnails_remaining": outcome.audit.thumbnails_remaining,
+                "editor_markers": outcome.audit.editor_markers,
+                "image_metadata_segments": outcome.audit.image_metadata_segments,
+                "multi_stream_pages": outcome.audit.multi_stream_pages,
+                "annotations_remaining": outcome.audit.annotations_remaining,
+                "form_fields_remaining": outcome.audit.form_fields_remaining,
+                "attachments_remaining": outcome.audit.attachments_remaining,
+                "javascript_remaining": outcome.audit.javascript_remaining,
+            }
+        });
+        stdout_line(format_args!("{}", serde_json::to_string_pretty(&j).unwrap_or_default()))?;
+    } else {
+        stdout_line(format_args!(
+            "Clean Polish {}: {} ({} bytes, {} page(s), {} EOF, {} /Info, {} XMP, {} EXIF, {} markers)",
+            if outcome.audit.passed { "VERIFIED" } else { "FAILED" },
+            out_path,
+            outcome.bytes.len(),
+            outcome.audit.pages,
+            outcome.audit.eof_count,
+            outcome.audit.info_keys,
+            outcome.audit.xmp_streams,
+            outcome.audit.image_metadata_segments,
+            outcome.audit.editor_markers,
+        ))?;
+    }
+    if outcome.audit.passed { Ok(()) } else { Err("polish: post-write verification audit detected remaining traces".into()) }
 }
 
 #[cfg(test)]

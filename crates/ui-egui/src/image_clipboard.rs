@@ -129,12 +129,13 @@ pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 break;
             }
             let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
-            if is_sof && seg_len >= 7 {
-                if let Some(dim) = bytes.get(i + 3..i + 7) {
-                    let h = u32::from(u16::from_be_bytes([dim[0], dim[1]]));
-                    let w = u32::from(u16::from_be_bytes([dim[2], dim[3]]));
-                    return (w > 0 && h > 0).then_some((w, h));
-                }
+            if is_sof
+                && seg_len >= 7
+                && let Some(dim) = bytes.get(i + 3..i + 7)
+            {
+                let h = u32::from(u16::from_be_bytes([dim[0], dim[1]]));
+                let w = u32::from(u16::from_be_bytes([dim[2], dim[3]]));
+                return (w > 0 && h > 0).then_some((w, h));
             }
             i += seg_len;
         }

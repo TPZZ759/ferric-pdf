@@ -2418,3 +2418,80 @@ animation effects	Off	Izklopljeni
 	Releases & downloads	Izdaje in prenosi
 	Report an issue	Prijavi težavo
 	Upstream PdfCraft	Izvorni projekt PdfCraft
+	Add invisible searchable text layer to PDF	Dodaj neviden sloj besedila z možnostjo iskanja v PDF
+	Also extract transparent ink PNG & vector ink paths	Izvleci tudi prosojen PNG črnila in vektorske poti
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	Vedno odstranjeno: /Info in /ModDate, vsi metapodatki XMP, zasebni podatki, sličice, oznake urejevalnika in prejšnje revizije.
+	Apply edit	Uporabi urejanje
+	Bake strokes	Vtisni poteze
+	Blend into scanned paper	Zlij s skeniranim papirjem
+	Clean Polish & Export	Čisto čiščenje in izvoz
+	Clean Polish Verified	Čisto čiščenje potrjeno
+	Clean Polish saved with remaining verification notices	Shranjeno s preostalimi opombami preverjanja
+	Clean Polish verified and downloaded	Čisto čiščenje potrjeno in preneseno
+	Clean Polish verified — zero metadata saved	Čiščenje potrjeno — shranjeno brez metapodatkov
+	Clean polish & export	Čisto čiščenje in izvoz
+	Clean polish & export…	Čisto čiščenje in izvoz…
+	Clean smudges	Očisti madeže
+	Clean typed	Čisto natipkano
+	Drag a box around handwritten text on the page.	Povlecite okvir okoli rokopisnega besedila na strani.
+	Drag a box around handwritten text to edit it in place	Povlecite okvir okoli rokopisa za urejanje na mestu
+	Drag a box or freeform lasso around ink strokes	Povlecite okvir ali prostoročni laso okoli potez črnila
+	Drag a box or lasso around ink strokes.	Povlecite okvir ali laso okoli potez črnila.
+	Draw directly on the page, then bake your strokes.	Rišite neposredno na stran in nato vtisnite poteze.
+	Edit handwriting	Uredi rokopis
+	Edit handwriting…	Uredi rokopis…
+	Edit handwritten ink	Uredi rokopisno črnilo
+	Enhance blue / coloured pen ink	Ojači modro / barvno črnilo pisala
+	Erase ink	Izbriši črnilo
+	Export Ink PNG	Izvozi PNG črnila
+	Export Vector PDF	Izvozi vektorski PDF
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	Izvozite čisto kopijo z eno revizijo brez metapodatkov, brez EXIF slik, brez oznak urejevalnika in z bajtnim preverjanjem.
+	Export handwriting	Izvozi rokopis
+	Extract Handwriting	Izvleci rokopis
+	Extract handwriting	Izvleci rokopis
+	Extract handwriting…	Izvleci rokopis…
+	Extracting handwriting… page {d} of {t}	Izvlečenje rokopisa… stran {d} od {t}
+	Extracting…	Izvlečenje…
+	Flatten annotations and form fields	Splošči opombe in polja obrazca
+	Freeform lasso	Prostoročni laso
+	Freehand pen	Prostoročno pero
+	Handwriting Studio	Studio za rokopis
+	Handwriting extraction is already running	Izvlečenje rokopisa že poteka
+	Handwriting font	Rokopisna pisava
+	Handwriting ink studio	Studio za rokopisno črnilo
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	Modeli za rokopis manjkajo. Znova namestite FerricPDF ali nastavite PDFCRAFT_MODELS na njihovo mapo.
+	Ink tools	Orodja za črnilo
+	Ink:	Črnilo:
+	Keep invisible searchable text layer	Ohrani neviden sloj besedila za iskanje
+	Markdown format	Oblika Markdown
+	Match writer	Uskladi s pisavo
+	Maximum Privacy	Največja zasebnost
+	Move (pt):	Premakni (pt):
+	Move / Transform	Premakni / preoblikuj
+	No foreground ink layer was extracted	Noben sloj črnila v ospredju ni bil izvlečen
+	Off (preserve vectors)	Izklopljeno (ohrani vektorje)
+	Offline Hybrid TrOCR + PP-OCRv6	Brezpovezavni hibrid TrOCR + PP-OCRv6
+	PP-OCRv6 Only	Samo PP-OCRv6
+	Plain text	Navadno besedilo
+	Polish & Export…	Očisti in izvozi…
+	Recolor:	Prebarvaj:
+	Remove bookmarks	Odstrani zaznamke
+	Replacement text (leave blank to erase)	Nadomestno besedilo (pustite prazno za brisanje)
+	Review suspects	Preglej negotove besede
+	Rotate°:	Zasuk°:
+	Save Clean Polished PDF	Shrani očiščen PDF
+	Save Markdown	Shrani Markdown
+	Save Text	Shrani besedilo
+	Scale %:	Merilo %:
+	Select:	Izbira:
+	Signed documents cannot be polished in place without invalidating signatures.	Podpisanih dokumentov ni mogoče očistiti brez razveljavitve podpisov.
+	Standard Clean	Standardno čiščenje
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	Odstrani EXIF, IPTC in komentarje iz vdelanih slik JPEG / JP2
+	Suppress ruled notebook and form lines	Zatri črte zvezka in obrazcev
+	Thicken	Odebeli
+	Uniform Clean 300 DPI	Enotno čisto 300 DPI
+	Uniform page flatten	Enotno sploščenje strani
+	Use hybrid TrOCR cursive fusion	Uporabi hibridno združevanje TrOCR za pisano pisavo
+	Vectorize	Vektoriziraj
+	Verification found remaining traces	Preverjanje je našlo preostale sledi
+	Width (pt):	Širina (pt):

@@ -1464,13 +1464,16 @@ pub(crate) fn ink_mask(r: &Raster, frame: &Frame, word: (f64, f64), lim: (f64, f
     let idx = |x: usize, y: usize| (y - y0) * bw + (x - x0);
     let local = |x: usize, y: usize| frame.local([x as f64 + 0.5, y as f64 + 0.5]);
     let not_paper = |r: &Raster, x: usize, y: usize| (r.lum(y * r.w + x) - m.bg_lum).abs() > m.erase_dev;
+    let rules = super::inpaint::detect_rules(r, x0, y0, x1, y1, m.noise);
+    let rule_tol = (3.5 * m.noise).clamp(14.0, 28.0);
     let mut region = vec![false; bw * bh];
     let mut seed = vec![false; bw * bh];
     for y in y0..=y1 {
         for x in x0..=x1 {
             if local(x, y).is_some_and(|(ps, pt)| (s.0..=s.1).contains(&ps) && (t.0..=t.1).contains(&m.across(ps, pt))) {
                 region[idx(x, y)] = true;
-                seed[idx(x, y)] = not_paper(r, x, y);
+                let on_pure_rule = !rules.is_empty() && rules.iter().any(|rule| rule.is_pure_rule_pixel(r, x, y, rule_tol));
+                seed[idx(x, y)] = !on_pure_rule && not_paper(r, x, y);
             }
         }
     }
@@ -1578,14 +1581,17 @@ pub(crate) fn ink_mask(r: &Raster, frame: &Frame, word: (f64, f64), lim: (f64, f
     mask.iter().any(|v| *v).then_some(InkMask { x0, y0, bw, bh, mask })
 }
 
-/// Repaint the pixels of `mask` from the paper around them (with its grain).
+/// Repaint the pixels of `mask` from the paper around them (with its grain), preserving any
+/// structural horizontal/vertical ruled lines, form underlines, or grid borders crossing the box.
 pub(crate) fn fill(r: &mut Raster, mask: &InkMask, m: &Measure, rng: &mut Rng) -> Erased {
     let InkMask { x0, y0, bw, bh, .. } = *mask;
-    let mask = &mask.mask;
-    if bw == 0 || bh == 0 || mask.len() != bw * bh || x0 + bw > r.w || y0 + bh > r.h {
+    let mask_bits = &mask.mask;
+    if bw == 0 || bh == 0 || mask_bits.len() != bw * bh || x0 + bw > r.w || y0 + bh > r.h {
         return Erased::default();
     }
     let (x1, y1) = (x0 + bw - 1, y0 + bh - 1);
+    let rules = super::inpaint::detect_rules(r, x0, y0, x1, y1, m.noise);
+    let mask = mask_bits;
     let idx = |x: usize, y: usize| (y - y0) * bw + (x - x0);
     let weak_dev = (3.0 * m.noise).max(3.0);
     // Known pixels a fill may draw on: not masked and paper (ink next to the region, such as a
@@ -1694,6 +1700,11 @@ pub(crate) fn fill(r: &mut Raster, mask: &InkMask, m: &Measure, rng: &mut Rng) -
             painted += 1;
             bbox = [bbox[0].min(x), bbox[1].min(y), bbox[2].max(x), bbox[3].max(y)];
         }
+    }
+    // Reconstruct any notebook ruled lines / form underlines / grid lines that crossed the erased ink.
+    if !rules.is_empty() {
+        let im = InkMask { x0, y0, bw, bh, mask: mask.to_vec() };
+        super::inpaint::reconstruct_rules(r, &im, &rules);
     }
     Erased { bbox: (painted > 0).then_some(bbox), pixels: painted }
 }

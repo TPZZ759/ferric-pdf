@@ -1121,11 +1121,10 @@ impl CompiledRegex {
         add_closure(self.start, start_pos, gen_id, &mut gen_mark, &mut current);
         let mut best_end: Option<usize> = if current.iter().any(|&s| matches!(self.states[s], NfaState::Match)) { Some(start_pos) } else { None };
 
-        for pos in start_pos..text.len() {
+        for (pos, &ch) in text.iter().enumerate().skip(start_pos) {
             if current.is_empty() {
                 break;
             }
-            let ch = text[pos];
             gen_id = gen_id.wrapping_add(1);
             if gen_id == 0 {
                 gen_mark.fill(0);

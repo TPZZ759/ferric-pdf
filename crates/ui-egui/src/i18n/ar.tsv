@@ -2434,3 +2434,80 @@ animation effects	Off	معطّلة
 	Releases & downloads	الإصدارات والتنزيلات
 	Report an issue	الإبلاغ عن مشكلة
 	Upstream PdfCraft	مشروع PdfCraft الأصلي
+	Add invisible searchable text layer to PDF	إضافة طبقة نصية مخفية قابلة للبحث إلى PDF
+	Also extract transparent ink PNG & vector ink paths	استخراج صورة PNG شفافة للحبر ومسارات حبر متجهة أيضاً
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	يُزال دائماً: /Info و/ModDate وجميع بيانات XMP والبيانات الخاصة والصور المصغرة وعلامات المحرر والمراجعات السابقة.
+	Apply edit	تطبيق التعديل
+	Bake strokes	دمج الضربات
+	Blend into scanned paper	دمج مع ورق المسح الضوئي
+	Clean Polish & Export	التنظيف العميق والتصدير
+	Clean Polish Verified	تم التحقق من التنظيف الكامل
+	Clean Polish saved with remaining verification notices	تم الحفظ مع ملاحظات تحقق متبقية
+	Clean Polish verified and downloaded	تم التحقق من التنظيف الكامل وتنزيل الملف
+	Clean Polish verified — zero metadata saved	تم التحقق من التنظيف — تم الحفظ بدون أي بيانات وصفية
+	Clean polish & export	تنظيف عميق وتصدير
+	Clean polish & export…	تنظيف عميق وتصدير…
+	Clean smudges	تنظيف اللطخات
+	Clean typed	نص مطبوع نظيف
+	Drag a box around handwritten text on the page.	اسحب مربعاً حول النص المكتوب بخط اليد على الصفحة.
+	Drag a box around handwritten text to edit it in place	اسحب مربعاً حول النص اليدوي لتعديله في مكانه
+	Drag a box or freeform lasso around ink strokes	اسحب مربعاً أو تحديداً حراً حول ضربات الحبر
+	Drag a box or lasso around ink strokes.	اسحب مربعاً أو تحديداً حراً حول ضربات الحبر.
+	Draw directly on the page, then bake your strokes.	ارسم مباشرة على الصفحة ثم ادمج ضرباتك.
+	Edit handwriting	تعديل خط اليد
+	Edit handwriting…	تعديل خط اليد…
+	Edit handwritten ink	تعديل حبر خط اليد
+	Enhance blue / coloured pen ink	تحسين حبر القلم الأزرق والملون
+	Erase ink	مسح الحبر
+	Export Ink PNG	تصدير حبر PNG
+	Export Vector PDF	تصدير PDF متجه
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	تصدير نسخة نظيفة بمراجعة واحدة بدون أي بيانات وصفية أو EXIF أو علامات محرر، مع تحقق على مستوى البايت.
+	Export handwriting	تصدير خط اليد
+	Extract Handwriting	استخراج خط اليد
+	Extract handwriting	استخراج خط اليد
+	Extract handwriting…	استخراج خط اليد…
+	Extracting handwriting… page {d} of {t}	جارٍ استخراج خط اليد… صفحة {d} من {t}
+	Extracting…	جارٍ الاستخراج…
+	Flatten annotations and form fields	تسوية التعليقات وحقول النماذج
+	Freeform lasso	تحديد حر
+	Freehand pen	قلم حر
+	Handwriting Studio	استوديو خط اليد
+	Handwriting extraction is already running	استخراج خط اليد قيد التشغيل بالفعل
+	Handwriting font	خط يدوي
+	Handwriting ink studio	استوديو حبر خط اليد
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	نماذج خط اليد مفقودة. أعد تثبيت FerricPDF أو اضبط PDFCRAFT_MODELS على المجلد الذي يحتوي عليها.
+	Ink tools	أدوات الحبر
+	Ink:	الحبر:
+	Keep invisible searchable text layer	الاحتفاظ بطبقة النص المخفية القابلة للبحث
+	Markdown format	تنسيق Markdown
+	Match writer	مطابقة الكاتب
+	Maximum Privacy	أقصى خصوصية
+	Move (pt):	نقل (نقطة):
+	Move / Transform	نقل / تحويل
+	No foreground ink layer was extracted	لم يتم استخراج طبقة حبر أمامية
+	Off (preserve vectors)	إيقاف (حفظ المتجهات)
+	Offline Hybrid TrOCR + PP-OCRv6	محرك هجين دون إنترنت TrOCR + PP-OCRv6
+	PP-OCRv6 Only	PP-OCRv6 فقط
+	Plain text	نص عادي
+	Polish & Export…	تنظيف وتصدير…
+	Recolor:	إعادة التلوين:
+	Remove bookmarks	إزالة الإشارات المرجعية
+	Replacement text (leave blank to erase)	النص البديل (اتركه فارغاً للمسح)
+	Review suspects	مراجعة الكلمات المشكوك بها
+	Rotate°:	تدوير°:
+	Save Clean Polished PDF	حفظ ملف PDF منظّف
+	Save Markdown	حفظ Markdown
+	Save Text	حفظ النص
+	Scale %:	المقياس %:
+	Select:	تحديد:
+	Signed documents cannot be polished in place without invalidating signatures.	لا يمكن تنظيف المستندات الموقّعة دون إبطال التوقيعات الرقمية.
+	Standard Clean	تنظيف قياسي
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	إزالة بيانات EXIF وIPTC والتعليقات من صور JPEG / JP2 المضمنة
+	Suppress ruled notebook and form lines	إخفاء سطور الدفاتر وخطوط النماذج
+	Thicken	تسميك
+	Uniform Clean 300 DPI	تنظيف موحّد 300 DPI
+	Uniform page flatten	تسوية موحدة للصفحات
+	Use hybrid TrOCR cursive fusion	استخدام دمج TrOCR الهجين للخط المتصل
+	Vectorize	تحويل لمتجهات
+	Verification found remaining traces	عثر التحقق على آثار متبقية
+	Width (pt):	العرض (نقطة):

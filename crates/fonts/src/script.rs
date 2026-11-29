@@ -4,7 +4,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
-static FONT: &[u8] = include_bytes!("../../../assets/fonts/DancingScript.ttf");
+pub(crate) static FONT: &[u8] = include_bytes!("../../../assets/fonts/DancingScript.ttf");
 
 /// Inter Regular, the interface font. Typed signatures fall back to it, slanted, for characters
 /// the script font lacks (Dancing Script is Latin and Vietnamese only: no Cyrillic or Greek).

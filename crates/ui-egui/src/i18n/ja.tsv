@@ -2413,3 +2413,80 @@ animation effects	Off	オフ
 	Releases & downloads	リリースとダウンロード
 	Report an issue	問題を報告
 	Upstream PdfCraft	アップストリーム PdfCraft
+	Add invisible searchable text layer to PDF	検索可能な透明テキストレイヤーをPDFに追加
+	Also extract transparent ink PNG & vector ink paths	透過インクPNGとベクターインクパスも抽出
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	常に削除: /Info と /ModDate、すべてのXMPメタデータ、プライベートデータ、サムネイル、編集マーカー、過去の履歴。
+	Apply edit	編集を適用
+	Bake strokes	ストロークを焼き込む
+	Blend into scanned paper	スキャン用紙になじませる
+	Clean Polish & Export	クリーン仕上げとエクスポート
+	Clean Polish Verified	クリーン仕上げ検証済み
+	Clean Polish saved with remaining verification notices	検証上の注意点を含めて保存しました
+	Clean Polish verified and downloaded	クリーン仕上げを検証してダウンロードしました
+	Clean Polish verified — zero metadata saved	クリーン仕上げ検証済み — メタデータなしで保存しました
+	Clean polish & export	クリーン仕上げとエクスポート
+	Clean polish & export…	クリーン仕上げとエクスポート…
+	Clean smudges	にじみを除去
+	Clean typed	きれいな活字
+	Drag a box around handwritten text on the page.	ページ上の手書き文字を囲むようにドラッグしてください。
+	Drag a box around handwritten text to edit it in place	手書き文字をドラッグで囲んでその場で編集できます
+	Drag a box or freeform lasso around ink strokes	インクの線をボックスまたは自由な投げ縄で囲んでください
+	Drag a box or lasso around ink strokes.	インクの線をボックスまたは投げ縄で囲んでください。
+	Draw directly on the page, then bake your strokes.	ページに直接書いてからストロークを焼き込んでください。
+	Edit handwriting	手書き文字を編集
+	Edit handwriting…	手書き文字を編集…
+	Edit handwritten ink	手書きインクを編集
+	Enhance blue / coloured pen ink	青・カラーペンのインクを強調
+	Erase ink	インクを消去
+	Export Ink PNG	インクPNGを書き出し
+	Export Vector PDF	ベクターPDFを書き出し
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	メタデータ・画像EXIF・編集マーカーをすべて除去した単一リビジョンのクリーンなコピーをバイト検証付きで書き出します。
+	Export handwriting	手書きを書き出し
+	Extract Handwriting	手書き文字の抽出
+	Extract handwriting	手書き文字を抽出
+	Extract handwriting…	手書き文字を抽出…
+	Extracting handwriting… page {d} of {t}	手書きを抽出中… {d} / {t} ページ
+	Extracting…	抽出中…
+	Flatten annotations and form fields	注釈とフォームフィールドを統合
+	Freeform lasso	自由投げ縄
+	Freehand pen	フリーハンドペン
+	Handwriting Studio	手書きスタジオ
+	Handwriting extraction is already running	手書き抽出はすでに実行中です
+	Handwriting font	手書きフォント
+	Handwriting ink studio	手書きインクスタジオ
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	手書きモデルが見つかりません。FerricPDFを再インストールするか、PDFCRAFT_MODELSにフォルダを設定してください。
+	Ink tools	インクツール
+	Ink:	インク:
+	Keep invisible searchable text layer	検索可能な透明テキストレイヤーを残す
+	Markdown format	Markdown形式
+	Match writer	筆跡に合わせる
+	Maximum Privacy	最大プライバシー
+	Move (pt):	移動 (pt):
+	Move / Transform	移動・変形
+	No foreground ink layer was extracted	前景インクレイヤーが抽出されていません
+	Off (preserve vectors)	オフ（ベクター保持）
+	Offline Hybrid TrOCR + PP-OCRv6	オフラインハイブリッド TrOCR + PP-OCRv6
+	PP-OCRv6 Only	PP-OCRv6のみ
+	Plain text	プレーンテキスト
+	Polish & Export…	仕上げてエクスポート…
+	Recolor:	色の変更:
+	Remove bookmarks	しおりを削除
+	Replacement text (leave blank to erase)	置換テキスト（空欄で消去）
+	Review suspects	低信頼の語を確認
+	Rotate°:	回転°:
+	Save Clean Polished PDF	クリーン仕上げPDFを保存
+	Save Markdown	Markdownを保存
+	Save Text	テキストを保存
+	Scale %:	拡大率 %:
+	Select:	選択:
+	Signed documents cannot be polished in place without invalidating signatures.	署名済みドキュメントは署名を無効にせずにクリーン仕上げできません。
+	Standard Clean	標準クリーン
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	埋め込みJPEG/JP2のEXIF・IPTC・コメントを除去
+	Suppress ruled notebook and form lines	ノートや書式の罫線を抑制
+	Thicken	太くする
+	Uniform Clean 300 DPI	均一クリーン 300 DPI
+	Uniform page flatten	均一ページフラット化
+	Use hybrid TrOCR cursive fusion	ハイブリッドTrOCR筆記体融合を使用
+	Vectorize	ベクター化
+	Verification found remaining traces	検証で残存データが検出されました
+	Width (pt):	太さ (pt):

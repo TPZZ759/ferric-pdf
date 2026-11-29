@@ -65,6 +65,8 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
     let mut open_revision: Option<usize> = None;
     let mut a11y_now = false;
     let mut ocr_now = false;
+    let mut handwriting_now = false;
+    let mut polish_now = false;
     let mut scan_clean_now = false;
     let mut compare_now = false;
     let mut images_now = false;
@@ -920,6 +922,20 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
                 close = go || cancel;
                 return;
             }
+            Dialog::ExtractHandwriting => {
+                ui.set_width(580.0);
+                let (go, cancel) = crate::handwriting_ui::extract_body(ui, app, &t);
+                handwriting_now = go;
+                close = cancel;
+                return;
+            }
+            Dialog::CleanPolish => {
+                ui.set_width(560.0);
+                let (go, cancel) = crate::polish_ui::body(ui, app, &t);
+                polish_now = go;
+                close = cancel;
+                return;
+            }
             Dialog::EnhanceScan => {
                 let (go, cancel) = crate::scan_clean_ui::body(ui, app, &t);
                 scan_clean_now = go;
@@ -1330,6 +1346,12 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
     }
     if ocr_now {
         app.start_ocr();
+    }
+    if handwriting_now {
+        app.start_handwriting_extract();
+    }
+    if polish_now {
+        app.start_clean_polish();
     }
     if scan_clean_now {
         app.start_scan_clean();

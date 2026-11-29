@@ -22,12 +22,14 @@ pub mod commands;
 pub mod compare;
 pub mod dates;
 pub mod export;
+pub mod handwriting;
 pub mod js;
 pub mod links;
 mod object_layout;
 pub mod ocr;
 pub mod optimizer;
 pub mod outlook_guard;
+pub mod polish;
 pub mod scan_clean;
 pub mod signature_image;
 pub mod signature_scan;
@@ -69,7 +71,9 @@ pub use pdfcraft_xfa::Report as XfaLayout;
 pub use object_layout::ObjectAlign;
 pub use pdfcraft_edit::{Arrange, EditableObject, MAX_MOVE_OBJECTS, ObjectKind, ObjectTarget, PathChange, PathObject, PathStyle};
 pub use pdfcraft_edit::{DpiRating, ImageAdjustments, ImageQualityInfo, RemoveBgOptions, effective_dpi, process_rgba};
+pub use pdfcraft_edit::{FreehandStroke, HandwritingEditMode, HandwritingEditResult, HandwritingStyle, InkOp, InkOpReport, InkSelection};
 pub use pdfcraft_edit::{rect_to_rect, rotate_about_centre, turn_about_centre};
+pub use polish::{PolishAudit, PolishOptions, PolishOutcome, PolishReport, PolishSettings, polish_pdf_bytes, verify_polished_pdf};
 
 /// A change to an existing page image.
 #[derive(Clone, Debug, PartialEq)]
@@ -261,6 +265,8 @@ fn scope_of(edit: &Edit) -> Scope {
         | Edit::EditTextLine { .. }
         | Edit::EditTextWord { .. }
         | Edit::EditScanText { .. }
+        | Edit::EditHandwriting { .. }
+        | Edit::HandwritingInkOp { .. }
         | Edit::AcceptOcrWords { .. }
         | Edit::CorrectOcrWord { .. }
         | Edit::EditTextBlock { .. }
@@ -1446,6 +1452,22 @@ pub enum Edit {
         text: String,
         ink: pdfcraft_edit::ScanInk,
     },
+    /// Handwriting Studio: replace handwritten text in user-space `rect` on `page` with
+    /// style-matched handwriting (using same-page writer allographs + shape-matched OFL
+    /// handwriting faces, preserving paper grain and ruled lines) or clean typed text.
+    EditHandwriting {
+        page: usize,
+        rect: [f64; 4],
+        text: String,
+        mode: HandwritingEditMode,
+    },
+    /// Handwriting Studio: direct ink-stroke manipulation (lift/move/resize/rotate/duplicate,
+    /// recolor, thicken/thin/cleanup, rule-preserving erase, vectorize to PDF paths, or natural
+    /// tapered freehand pen writing).
+    HandwritingInkOp {
+        page: usize,
+        op: InkOp,
+    },
     /// Scan & OCR ▸ Correct recognized text ▸ Accept: count the recognised words `words`
     /// (positions in `Document::ocr_suspects`' `index`) of `page` as right, as they are.
     AcceptOcrWords {
@@ -1855,12 +1877,15 @@ pub const EDIT_LABELS: &[&str] = &[
     "Flatten Fill & Sign",
     "Protect with password",
     "Remove security",
+    "Edit handwriting",
+    "Edit handwritten ink",
 ];
 
 /// The names of the batches built below L7, which an interface shows in the same places as
 /// [`EDIT_LABELS`] and so translates the same way. A batch built in the interface itself arrives
 /// already worded in the interface's language.
-pub const BATCH_LABELS: &[&str] = &["Set document title", "Mark differences", "Detect form fields", "Run JavaScript", "Recognize text"];
+pub const BATCH_LABELS: &[&str] =
+    &["Set document title", "Mark differences", "Detect form fields", "Run JavaScript", "Recognize text", "Extract handwriting"];
 
 impl Edit {
     /// Label for the Edit menu and history ("Undo Rotate pages").
@@ -1934,6 +1959,8 @@ impl Edit {
             Edit::MoveTag { .. } => Label::of("Move object"),
             Edit::MarkDecorative { .. } => Label::of("Mark figure as decorative"),
             Edit::AddOcrText { .. } => Label::of("Recognize text"),
+            Edit::EditHandwriting { .. } => Label::of("Edit handwriting"),
+            Edit::HandwritingInkOp { .. } => Label::of("Edit handwritten ink"),
             Edit::ApplyScriptChanges { .. } => Label::of("Run JavaScript"),
             Edit::XfaEvent { .. } => Label::of("Run form script"),
             // The level is the standard's own name ("PDF/A-2b"), so it goes in as it stands.
@@ -2155,6 +2182,8 @@ fn check_permission(edit: &Edit, p: &pdfcraft_cos::Permissions) -> Result<(), Ed
         | Edit::EditTextLine { .. }
         | Edit::EditTextWord { .. }
         | Edit::EditScanText { .. }
+        | Edit::EditHandwriting { .. }
+        | Edit::HandwritingInkOp { .. }
         | Edit::AcceptOcrWords { .. }
         | Edit::CorrectOcrWord { .. }
         | Edit::EditTextBlock { .. }
@@ -2438,6 +2467,12 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
         }
         Edit::EditTextLine { page, line, text } => {
             pdfcraft_edit::replace_line(doc, *page, *line, text)?;
+        }
+        Edit::EditHandwriting { page, rect, text, mode } => {
+            pdfcraft_edit::edit_handwritten_region(doc, *page, *rect, text, mode)?;
+        }
+        Edit::HandwritingInkOp { page, op } => {
+            pdfcraft_edit::apply_ink_op(doc, *page, op)?;
         }
         Edit::EditTextWord { page, line, word, text } => {
             pdfcraft_edit::replace_word(doc, *page, *line, *word, text)?;
@@ -4953,7 +4988,7 @@ mod image_studio_tests {
     fn nested_form_image_adjust_replace_and_save_as_preserve_other_placement() {
         let mut cos = pdfcraft_cos::Document::new_empty();
         // Solid blue 16×16 raster wrapped inside a Form XObject placed twice on the page.
-        let blue = vec![0u8, 0, 255, 255].repeat(16 * 16);
+        let blue = [0u8, 0, 255, 255].repeat(16 * 16);
         let img = pdfcraft_edit::embed_rgba_xobject(&mut cos, 16, 16, &blue, None).unwrap();
         let mut f_xo = Dict::new();
         f_xo.set(b"Im1".to_vec(), Object::Ref(img));
@@ -4997,7 +5032,7 @@ mod image_studio_tests {
     #[test]
     fn added_image_adjust_opacity_angle_and_border_render_and_round_trip() {
         // 20×20 pure green PNG added on top of a red backdrop.
-        let green = vec![0u8, 220, 0, 255].repeat(20 * 20);
+        let green = [0u8, 220, 0, 255].repeat(20 * 20);
         let png = png_from_rgba(20, 20, &green);
         let cos = pdfcraft_cos::Document::new_empty();
         let pdf = red_backdrop_pdf(cos, b"", Dict::new());

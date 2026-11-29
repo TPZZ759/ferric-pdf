@@ -843,6 +843,13 @@ const ALIKES: &[Alike] = &[
     alike("lookalike-sansmath", "Noto Sans Math", Kind::VarUpright),
     alike("lookalike-sanssymbols", "Noto Sans Symbols", Kind::VarUpright),
     alike("lookalike-sanssymbols2", "Noto Sans Symbols 2", Kind::VarUpright),
+    // OFL-1.1 Handwriting Studio faces.
+    alike("handwriting-caveat", "Caveat", Kind::VarUpright),
+    alike("handwriting-kalam", "Kalam", Kind::Static2),
+    alike("handwriting-patrickhand", "Patrick Hand", Kind::VarUpright),
+    alike("handwriting-architectsdaughter", "Architects Daughter", Kind::VarUpright),
+    alike("handwriting-indieflower", "Indie Flower", Kind::VarUpright),
+    alike("handwriting-shadowsintolighttwo", "Shadows Into Light Two", Kind::VarUpright),
 ];
 
 /// Mathematical symbols: General Punctuation's math marks aside, Letterlike Symbols, Arrows,
@@ -972,6 +979,19 @@ const NAMES: &[(&str, &str, bool)] = &[
     ("jost*", "lookalike-jost", true),
     ("comicsans*", "lookalike-comicneue", false),
     ("comicneue*", "lookalike-comicneue", true),
+    // Handwriting / script faces.
+    ("caveat*", "handwriting-caveat", true),
+    ("kalam*", "handwriting-kalam", true),
+    ("patrickhand*", "handwriting-patrickhand", true),
+    ("architectsdaughter*", "handwriting-architectsdaughter", true),
+    ("indieflower*", "handwriting-indieflower", true),
+    ("shadowsintolight*", "handwriting-shadowsintolighttwo", true),
+    ("segoescript*", "handwriting-kalam", false),
+    ("segoeprint*", "handwriting-patrickhand", false),
+    ("inkfree*", "handwriting-indieflower", false),
+    ("bradleyhand*", "handwriting-caveat", false),
+    ("lucidahandwriting*", "handwriting-caveat", false),
+    ("kristen*", "handwriting-indieflower", false),
     // Serif.
     ("garamond*", "lookalike-ebgaramond", false),
     ("adobegaramond*", "lookalike-ebgaramond", false),
@@ -1562,6 +1582,71 @@ pub fn family_name(base_font: &str) -> String {
             out.push(' ');
         }
         out.push(c);
+    }
+    out
+}
+
+/// Available OFL-1.1 handwriting faces for Handwriting Studio synthesis and style matching:
+/// `(family_name, short_description)`.
+pub const HANDWRITING_FAMILIES: &[(&str, &str)] = &[
+    ("Caveat", "Flowing cursive-print handwriting"),
+    ("Kalam", "Natural ballpoint-pen handwriting"),
+    ("Patrick Hand", "Neat upright printed handwriting"),
+    ("Architects Daughter", "Crisp architectural block print"),
+    ("Indie Flower", "Casual open-loop handwriting"),
+    ("Shadows Into Light Two", "Slender fine-pen handwriting"),
+    ("Dancing Script", "Formal connected script"),
+];
+
+/// Return the bundled `Dancing Script` face (always available offline even without `assets/models`).
+pub fn dancing_script_face(skew: f64) -> Option<Face> {
+    let bytes = Arc::new(crate::script::FONT.to_vec());
+    FontRef::from_index(&bytes, 0).ok()?;
+    Some(Face {
+        bytes,
+        index: 0,
+        axes: Vec::new(),
+        skew: if skew.is_finite() { skew.clamp(-0.6, 0.6) } else { 0.0 },
+        exact: true,
+        family: "Dancing Script".to_string(),
+        source: Source::LookAlike,
+        fallbacks: Vec::new(),
+    })
+}
+
+/// Load a handwriting face by `family` (e.g. `"Caveat"`, `"Kalam"`, `"Patrick Hand"`,
+/// `"Architects Daughter"`, `"Indie Flower"`, `"Shadows Into Light Two"`, `"Dancing Script"`),
+/// with optional bold weight and custom horizontal slant tangent `skew`.
+pub fn handwriting_face(family: &str, bold: bool, skew: f64) -> Option<Face> {
+    let clean_skew = if skew.is_finite() { skew.clamp(-0.6, 0.6) } else { 0.0 };
+    if family.eq_ignore_ascii_case("Dancing Script") || family.eq_ignore_ascii_case("DancingScript") {
+        return dancing_script_face(clean_skew);
+    }
+    let want = Want { bold, italic: false, weight: if bold { 700.0 } else { 400.0 } };
+    let stem = match fold(family).as_str() {
+        "caveat" => "handwriting-caveat",
+        "kalam" => "handwriting-kalam",
+        "patrickhand" => "handwriting-patrickhand",
+        "architectsdaughter" => "handwriting-architectsdaughter",
+        "indieflower" => "handwriting-indieflower",
+        "shadowsintolighttwo" | "shadowsintolight" => "handwriting-shadowsintolighttwo",
+        _ => return alike_for_name(family).and_then(|(a, exact)| open_alike(a, want, exact)).or_else(|| dancing_script_face(clean_skew)),
+    };
+    let mut face = alike_by_stem(stem).and_then(|a| open_alike(a, want, true)).or_else(|| dancing_script_face(clean_skew))?;
+    face.skew = clean_skew;
+    Some(face)
+}
+
+/// Load every available OFL-1.1 handwriting face for automatic style correlation. Always includes
+/// at least bundled `Dancing Script`.
+pub fn all_handwriting_faces(bold: bool, skew: f64) -> Vec<Face> {
+    let mut out = Vec::new();
+    for &(family, _) in HANDWRITING_FAMILIES {
+        if let Some(f) = handwriting_face(family, bold, skew)
+            && !out.iter().any(|existing: &Face| existing.family == f.family)
+        {
+            out.push(f);
+        }
     }
     out
 }

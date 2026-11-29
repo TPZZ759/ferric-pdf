@@ -2413,3 +2413,80 @@ animation effects	Off	Désactivés
 	Releases & downloads	Versions et téléchargements
 	Report an issue	Signaler un problème
 	Upstream PdfCraft	Projet source PdfCraft
+	Add invisible searchable text layer to PDF	Ajouter une couche de texte invisible interrogeable au PDF
+	Also extract transparent ink PNG & vector ink paths	Extraire aussi le PNG d'encre transparente et les tracés vectoriels
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	Toujours supprimé : /Info et /ModDate, toutes les métadonnées XMP, données privées, vignettes, marqueurs d'édition et révisions antérieures.
+	Apply edit	Appliquer la modification
+	Bake strokes	Intégrer les traits
+	Blend into scanned paper	Fondre dans le papier numérisé
+	Clean Polish & Export	Nettoyage complet et export
+	Clean Polish Verified	Nettoyage complet vérifié
+	Clean Polish saved with remaining verification notices	Enregistré avec des avis de vérification restants
+	Clean Polish verified and downloaded	Nettoyage complet vérifié et téléchargé
+	Clean Polish verified — zero metadata saved	Nettoyage vérifié — enregistré sans métadonnées
+	Clean polish & export	Nettoyage complet et export
+	Clean polish & export…	Nettoyage complet et export…
+	Clean smudges	Nettoyer les taches
+	Clean typed	Texte saisi propre
+	Drag a box around handwritten text on the page.	Tracez un cadre autour du texte manuscrit sur la page.
+	Drag a box around handwritten text to edit it in place	Tracez un cadre autour de l'écriture manuscrite pour la modifier sur place
+	Drag a box or freeform lasso around ink strokes	Tracez un cadre ou un lasso libre autour des traits d'encre
+	Drag a box or lasso around ink strokes.	Tracez un cadre ou un lasso autour des traits d'encre.
+	Draw directly on the page, then bake your strokes.	Écrivez directement sur la page, puis intégrez vos traits.
+	Edit handwriting	Modifier l'écriture manuscrite
+	Edit handwriting…	Modifier l'écriture manuscrite…
+	Edit handwritten ink	Modifier l'encre manuscrite
+	Enhance blue / coloured pen ink	Renforcer l'encre de stylo bleue ou colorée
+	Erase ink	Effacer l'encre
+	Export Ink PNG	Exporter le PNG d'encre
+	Export Vector PDF	Exporter le PDF vectoriel
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	Exportez une copie propre en une seule révision, sans métadonnées, sans EXIF d'image, sans marqueurs d'édition et vérifiée octet par octet.
+	Export handwriting	Exporter l'écriture manuscrite
+	Extract Handwriting	Extraire l'écriture manuscrite
+	Extract handwriting	Extraire l'écriture manuscrite
+	Extract handwriting…	Extraire l'écriture manuscrite…
+	Extracting handwriting… page {d} of {t}	Extraction de l'écriture manuscrite… page {d} sur {t}
+	Extracting…	Extraction…
+	Flatten annotations and form fields	Aplatir les annotations et champs de formulaire
+	Freeform lasso	Lasso libre
+	Freehand pen	Stylo à main levée
+	Handwriting Studio	Studio d'écriture manuscrite
+	Handwriting extraction is already running	L'extraction d'écriture manuscrite est déjà en cours
+	Handwriting font	Police manuscrite
+	Handwriting ink studio	Studio d'encre manuscrite
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	Les modèles d'écriture manuscrite sont manquants. Réinstallez FerricPDF ou définissez PDFCRAFT_MODELS sur leur dossier.
+	Ink tools	Outils d'encre
+	Ink:	Encre :
+	Keep invisible searchable text layer	Conserver la couche de texte invisible interrogeable
+	Markdown format	Format Markdown
+	Match writer	Imiter le scripteur
+	Maximum Privacy	Confidentialité maximale
+	Move (pt):	Déplacer (pt) :
+	Move / Transform	Déplacer / Transformer
+	No foreground ink layer was extracted	Aucune couche d'encre de premier plan n'a été extraite
+	Off (preserve vectors)	Désactivé (garder les vecteurs)
+	Offline Hybrid TrOCR + PP-OCRv6	Hybride hors ligne TrOCR + PP-OCRv6
+	PP-OCRv6 Only	PP-OCRv6 uniquement
+	Plain text	Texte brut
+	Polish & Export…	Nettoyer et exporter…
+	Recolor:	Recolorer :
+	Remove bookmarks	Supprimer les signets
+	Replacement text (leave blank to erase)	Texte de remplacement (laisser vide pour effacer)
+	Review suspects	Vérifier les mots incertains
+	Rotate°:	Rotation° :
+	Save Clean Polished PDF	Enregistrer le PDF nettoyé
+	Save Markdown	Enregistrer Markdown
+	Save Text	Enregistrer le texte
+	Scale %:	Échelle % :
+	Select:	Sélection :
+	Signed documents cannot be polished in place without invalidating signatures.	Les documents signés ne peuvent pas être nettoyés sans invalider les signatures.
+	Standard Clean	Nettoyage standard
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	Supprimer les données EXIF, IPTC et commentaires des images JPEG / JP2 intégrées
+	Suppress ruled notebook and form lines	Supprimer les lignes de cahier et de formulaire
+	Thicken	Épaissir
+	Uniform Clean 300 DPI	Nettoyage uniforme 300 DPI
+	Uniform page flatten	Aplatissement uniforme des pages
+	Use hybrid TrOCR cursive fusion	Utiliser la fusion hybride TrOCR cursive
+	Vectorize	Vectoriser
+	Verification found remaining traces	La vérification a détecté des traces restantes
+	Width (pt):	Épaisseur (pt) :

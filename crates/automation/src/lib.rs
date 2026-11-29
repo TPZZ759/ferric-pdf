@@ -18,6 +18,7 @@ mod conventions;
 pub mod folder_search;
 mod forms;
 pub mod gui_bridge;
+mod handwriting;
 mod links;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -975,6 +976,11 @@ impl Automation {
             "gui_reload_active" => self.gui_reload_active(&a)?,
             "folder_search" => self.folder_search(&a)?,
             "table_extract" => self.table_extract(&a)?,
+            "handwriting_extract" => self.handwriting_extract(&a)?,
+            "handwriting_analyze_style" => self.handwriting_analyze_style(&a)?,
+            "handwriting_edit" => self.handwriting_edit(&a)?,
+            "handwriting_ink_op" => self.handwriting_ink_op(&a)?,
+            "doc_polish" => self.doc_polish(&a)?,
             other => return Err(ToolError::UnknownTool(other.into())),
         };
         Ok(vec![Content::Json(out)])
@@ -2880,7 +2886,7 @@ mod tests {
         img1_dict.set(b"Height".to_vec(), Object::Int(300));
         img1_dict.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
         img1_dict.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-        let img1_pixels = vec![40u8, 120, 220].repeat(300 * 300);
+        let img1_pixels = [40u8, 120, 220].repeat(300 * 300);
         let img1 = cos.add(Object::Stream(Stream::flate(img1_dict, &img1_pixels)));
 
         let mut img2_dict = Dict::new();

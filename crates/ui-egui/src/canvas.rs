@@ -414,6 +414,7 @@ pub struct DocView {
     pub image_studio: crate::image_studio_ui::ImageStudioState,
     /// Cached live-preview texture + original pixel dimensions for the selected/dragged image:
     /// `(cache_key, Option<(orig_w, orig_h, TextureHandle)>)`.
+    #[allow(clippy::type_complexity)]
     pub(crate) image_preview_tex: Option<(u64, Option<(u32, u32, TextureHandle)>)>,
     /// A paragraph box being dragged (moved, or resized from its right edge) in Edit text.
     pub block_drag: Option<crate::edit_text_ui::BlockDrag>,
@@ -438,6 +439,8 @@ pub struct DocView {
     /// Enhance ▸ Camera image: the page just enhanced, while the bar offers rotate, crop and
     /// organize.
     pub camera_done: Option<crate::camera_ui::CameraDone>,
+    /// Handwriting Studio: box/lasso selection, pen strokes, and style swatch.
+    pub handwriting: crate::handwriting_ui::HandwritingCanvas,
     /// Use a certificate: a signature rectangle being drawn, or an empty signature field clicked.
     pub sign: crate::sign_ui::SignView,
     /// Organize: the pages being dragged to a new place.
@@ -544,6 +547,8 @@ pub enum ViewAction {
     CameraLevel,
     /// After Enhance page: leave the tool for this command (Crop pages, Organize pages).
     CameraNext(&'static str),
+    /// Leave Handwriting Studio (Edit handwriting / Ink tools / Freehand pen).
+    CloseHandwriting,
 }
 
 impl DocView {
@@ -848,6 +853,7 @@ impl DocView {
             crop_drag: None,
             camera: None,
             camera_done: None,
+            handwriting: Default::default(),
             sign: Default::default(),
             org_drag: None,
             panel_drag: None,
@@ -2940,6 +2946,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         | QuickTool::Field(_)
         | QuickTool::AddText
         | QuickTool::EditText
+        | QuickTool::HandwritingEdit
         | QuickTool::Stamp(_)
         | QuickTool::CustomStamp(_)
         | QuickTool::Link
@@ -3297,6 +3304,9 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             if tool == QuickTool::EnhanceCamera {
                 crate::camera_ui::page_input(ui, &resp, &xf, i, view, can_modify);
             }
+            if tool == QuickTool::HandwritingEdit {
+                crate::handwriting_ui::page_input(ui, &resp, &xf, i, view, can_modify);
+            }
             if tool == QuickTool::Crop && crate::crop::page_input(ui, &resp, &xf, i, info, view, can_crop) {
                 view.current = i;
                 open_boxes = true;
@@ -3578,6 +3588,9 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             }
             if tool == QuickTool::EnhanceCamera {
                 crate::camera_ui::paint(painter, &xf, i, view);
+            }
+            if tool == QuickTool::HandwritingEdit {
+                crate::handwriting_ui::paint(painter, &xf, i, view);
             }
             if tool == QuickTool::Link {
                 crate::link_ui::paint(ui, painter, &xf, i, info, &doc_links, view);
@@ -3885,6 +3898,9 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     crate::replace_ui::panel(ui.ctx(), view, doc, avail, &t, can_modify);
     if tool == QuickTool::EnhanceCamera {
         crate::camera_ui::bar(ui.ctx(), view, avail, &t, can_modify);
+    }
+    if tool == QuickTool::HandwritingEdit {
+        crate::handwriting_ui::bar(ui.ctx(), view, info, avail, &t, can_modify);
     }
     if let Some(e) = comments::composer(ui.ctx(), view, info, prefs) {
         view.pending_edit = Some(e);

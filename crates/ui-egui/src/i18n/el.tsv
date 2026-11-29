@@ -2429,3 +2429,80 @@ animation effects	Off	Ανενεργά
 	Releases & downloads	Εκδόσεις & λήψεις
 	Report an issue	Αναφορά προβλήματος
 	Upstream PdfCraft	Αρχικό έργο PdfCraft
+	Add invisible searchable text layer to PDF	Προσθήκη αόρατου επιπέδου αναζητήσιμου κειμένου στο PDF
+	Also extract transparent ink PNG & vector ink paths	Εξαγωγή επίσης διαφανούς PNG μελανιού και διανυσματικών διαδρομών
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	Αφαιρούνται πάντα: /Info & /ModDate, όλα τα μεταδεδομένα XMP, ιδιωτικά δεδομένα, μικρογραφίες, δείκτες επεξεργασίας και παλαιές αναθεωρήσεις.
+	Apply edit	Εφαρμογή επεξεργασίας
+	Bake strokes	Ενσωμάτωση πινελιών
+	Blend into scanned paper	Ανάμειξη με το σαρωμένο χαρτί
+	Clean Polish & Export	Καθαρός καθαρισμός & εξαγωγή
+	Clean Polish Verified	Επαληθεύτηκε καθαρός καθαρισμός
+	Clean Polish saved with remaining verification notices	Αποθηκεύτηκε με εναπομείναντες ειδοποιήσεις ελέγχου
+	Clean Polish verified and downloaded	Ο καθαρισμός επαληθεύτηκε και λήφθηκε
+	Clean Polish verified — zero metadata saved	Ο καθαρισμός επαληθεύτηκε — αποθηκεύτηκε χωρίς μεταδεδομένα
+	Clean polish & export	Καθαρός καθαρισμός & εξαγωγή
+	Clean polish & export…	Καθαρός καθαρισμός & εξαγωγή…
+	Clean smudges	Καθαρισμός μουτζουρών
+	Clean typed	Καθαρό δακτυλογραφημένο
+	Drag a box around handwritten text on the page.	Σύρετε ένα πλαίσιο γύρω από το χειρόγραφο κείμενο στη σελίδα.
+	Drag a box around handwritten text to edit it in place	Σύρετε πλαίσιο γύρω από το χειρόγραφο για επιτόπια επεξεργασία
+	Drag a box or freeform lasso around ink strokes	Σύρετε πλαίσιο ή ελεύθερο λάσο γύρω από τις γραμμές μελανιού
+	Drag a box or lasso around ink strokes.	Σύρετε πλαίσιο ή λάσο γύρω από τις γραμμές μελανιού.
+	Draw directly on the page, then bake your strokes.	Γράψτε απευθείας στη σελίδα και μετά ενσωματώστε τις γραμμές σας.
+	Edit handwriting	Επεξεργασία χειρογράφου
+	Edit handwriting…	Επεξεργασία χειρογράφου…
+	Edit handwritten ink	Επεξεργασία μελανιού χειρογράφου
+	Enhance blue / coloured pen ink	Ενίσχυση μπλε / έγχρωμου μελανιού στυλό
+	Erase ink	Σβήσιμο μελανιού
+	Export Ink PNG	Εξαγωγή PNG μελανιού
+	Export Vector PDF	Εξαγωγή διανυσματικού PDF
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	Εξαγωγή καθαρού αντιγράφου μίας αναθεώρησης χωρίς μεταδεδομένα, EXIF εικόνων, δείκτες επεξεργασίας και με επαλήθευση επιπέδου byte.
+	Export handwriting	Εξαγωγή χειρογράφου
+	Extract Handwriting	Εξαγωγή χειρογράφου
+	Extract handwriting	Εξαγωγή χειρογράφου
+	Extract handwriting…	Εξαγωγή χειρογράφου…
+	Extracting handwriting… page {d} of {t}	Εξαγωγή χειρογράφου… σελίδα {d} από {t}
+	Extracting…	Εξαγωγή…
+	Flatten annotations and form fields	Επιπέδωση σχολίων και πεδίων φόρμας
+	Freeform lasso	Ελεύθερο λάσο
+	Freehand pen	Ελεύθερο στυλό
+	Handwriting Studio	Στούντιο χειρογράφου
+	Handwriting extraction is already running	Η εξαγωγή χειρογράφου εκτελείται ήδη
+	Handwriting font	Γραμματοσειρά χειρογράφου
+	Handwriting ink studio	Στούντιο μελανιού χειρογράφου
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	Λείπουν τα μοντέλα χειρογράφου. Επανεγκαταστήστε το FerricPDF ή ορίστε το PDFCRAFT_MODELS στον φάκελό τους.
+	Ink tools	Εργαλεία μελανιού
+	Ink:	Μελάνι:
+	Keep invisible searchable text layer	Διατήρηση αόρατου επιπέδου αναζητήσιμου κειμένου
+	Markdown format	Μορφή Markdown
+	Match writer	Ταίριασμα γραφής
+	Maximum Privacy	Μέγιστο απόρρητο
+	Move (pt):	Μετακίνηση (pt):
+	Move / Transform	Μετακίνηση / Μετασχηματισμός
+	No foreground ink layer was extracted	Δεν εξήχθη επίπεδο μελανιού προσκηνίου
+	Off (preserve vectors)	Ανενεργό (διατήρηση διανυσμάτων)
+	Offline Hybrid TrOCR + PP-OCRv6	Υβριδικό εκτός σύνδεσης TrOCR + PP-OCRv6
+	PP-OCRv6 Only	Μόνο PP-OCRv6
+	Plain text	Απλό κείμενο
+	Polish & Export…	Καθαρισμός & εξαγωγή…
+	Recolor:	Επαναχρωματισμός:
+	Remove bookmarks	Αφαίρεση σελιδοδεικτών
+	Replacement text (leave blank to erase)	Κείμενο αντικατάστασης (αφήστε κενό για διαγραφή)
+	Review suspects	Έλεγχος αμφίβολων λέξεων
+	Rotate°:	Περιστροφή°:
+	Save Clean Polished PDF	Αποθήκευση καθαρού PDF
+	Save Markdown	Αποθήκευση Markdown
+	Save Text	Αποθήκευση κειμένου
+	Scale %:	Κλίμακα %:
+	Select:	Επιλογή:
+	Signed documents cannot be polished in place without invalidating signatures.	Τα υπογεγραμμένα έγγραφα δεν μπορούν να καθαριστούν χωρίς να ακυρωθούν οι υπογραφές.
+	Standard Clean	Τυπικός καθαρισμός
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	Αφαίρεση EXIF, IPTC και σχολίων από ενσωματωμένες εικόνες JPEG / JP2
+	Suppress ruled notebook and form lines	Καταστολή γραμμών τετραδίου και φορμών
+	Thicken	Πάχυνση
+	Uniform Clean 300 DPI	Ομοιόμορφος καθαρισμός 300 DPI
+	Uniform page flatten	Ομοιόμορφη επιπέδωση σελίδων
+	Use hybrid TrOCR cursive fusion	Χρήση υβριδικής συγχώνευσης TrOCR για καλλιγραφικά
+	Vectorize	Διανυσματοποίηση
+	Verification found remaining traces	Η επαλήθευση εντόπισε εναπομείναντα ίχνη
+	Width (pt):	Πλάτος (pt):

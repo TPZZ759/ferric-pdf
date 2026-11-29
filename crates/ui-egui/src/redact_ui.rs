@@ -143,7 +143,7 @@ pub fn is_valid_abn(digits: &[u8]) -> bool {
     for (d, w) in digits[1..].iter().zip(&WEIGHTS[1..]) {
         sum += u32::from(*d) * w;
     }
-    sum % 89 == 0
+    sum.is_multiple_of(89)
 }
 
 /// Official ASIC ACN check (9 digits, weighted mod 10).
@@ -163,12 +163,12 @@ pub fn is_valid_tfn(digits: &[u8]) -> bool {
         9 => {
             const WEIGHTS: [u32; 9] = [1, 4, 3, 7, 5, 8, 6, 9, 10];
             let sum: u32 = digits.iter().zip(&WEIGHTS).map(|(d, w)| u32::from(*d) * w).sum();
-            sum > 0 && sum % 11 == 0
+            sum > 0 && sum.is_multiple_of(11)
         }
         8 => {
             const WEIGHTS: [u32; 8] = [10, 7, 8, 4, 6, 3, 5, 1];
             let sum: u32 = digits.iter().zip(&WEIGHTS).map(|(d, w)| u32::from(*d) * w).sum();
-            sum > 0 && sum % 11 == 0
+            sum > 0 && sum.is_multiple_of(11)
         }
         _ => false,
     }

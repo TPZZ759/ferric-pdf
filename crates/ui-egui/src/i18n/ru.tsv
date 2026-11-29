@@ -2326,3 +2326,80 @@ animation effects	Off	Выкл
 	Releases & downloads	Релизы и загрузки
 	Report an issue	Сообщить о проблеме
 	Upstream PdfCraft	Исходный проект PdfCraft
+	Add invisible searchable text layer to PDF	Добавить невидимый текстовый слой для поиска в PDF
+	Also extract transparent ink PNG & vector ink paths	Также извлечь прозрачный PNG чернил и векторные контуры
+	Always stripped: /Info & /ModDate, all XMP metadata, private app data, thumbnails, editor markers, and prior revisions.	Всегда удаляется: /Info и /ModDate, все метаданные XMP, личные данные приложений, миниатюры, метки редактора и прошлые ревизии.
+	Apply edit	Применить правку
+	Bake strokes	Впечь штрихи
+	Blend into scanned paper	Вписать в скан бумаги
+	Clean Polish & Export	Чистая полировка и экспорт
+	Clean Polish Verified	Чистая полировка подтверждена
+	Clean Polish saved with remaining verification notices	Сохранено с оставшимися замечаниями проверки
+	Clean Polish verified and downloaded	Чистая полировка подтверждена и загружена
+	Clean Polish verified — zero metadata saved	Полировка подтверждена — сохранено без метаданных
+	Clean polish & export	Чистая полировка и экспорт
+	Clean polish & export…	Чистая полировка и экспорт…
+	Clean smudges	Убрать помарки
+	Clean typed	Чистый печатный текст
+	Drag a box around handwritten text on the page.	Выделите рамкой рукописный текст на странице.
+	Drag a box around handwritten text to edit it in place	Выделите рамкой рукописный текст для редактирования на месте
+	Drag a box or freeform lasso around ink strokes	Выделите рамкой или свободным лассо штрихи чернил
+	Drag a box or lasso around ink strokes.	Выделите рамкой или лассо штрихи чернил.
+	Draw directly on the page, then bake your strokes.	Пишите прямо на странице, затем впеките штрихи.
+	Edit handwriting	Редактировать рукописный текст
+	Edit handwriting…	Редактировать рукописный текст…
+	Edit handwritten ink	Редактировать рукописные чернила
+	Enhance blue / coloured pen ink	Усилить синие / цветные чернила ручки
+	Erase ink	Стереть чернила
+	Export Ink PNG	Экспорт PNG чернил
+	Export Vector PDF	Экспорт векторного PDF
+	Export a clean, single-revision copy with zero metadata, zero image EXIF, zero editor markers, and byte-level verification.	Экспорт чистой копии в одну ревизию без метаданных, EXIF изображений и меток редактора с побайтовой проверкой.
+	Export handwriting	Экспорт рукописного текста
+	Extract Handwriting	Распознать рукописный текст
+	Extract handwriting	Распознать рукописный текст
+	Extract handwriting…	Распознать рукописный текст…
+	Extracting handwriting… page {d} of {t}	Распознавание рукописи… страница {d} из {t}
+	Extracting…	Распознавание…
+	Flatten annotations and form fields	Свести аннотации и поля форм
+	Freeform lasso	Свободное лассо
+	Freehand pen	Перо от руки
+	Handwriting Studio	Студия рукописного текста
+	Handwriting extraction is already running	Распознавание рукописи уже выполняется
+	Handwriting font	Рукописный шрифт
+	Handwriting ink studio	Студия рукописных чернил
+	Handwriting models are missing. Reinstall FerricPDF, or set PDFCRAFT_MODELS to the folder that holds them.	Модели распознавания рукописи не найдены. Переустановите FerricPDF или укажите папку в PDFCRAFT_MODELS.
+	Ink tools	Инструменты чернил
+	Ink:	Чернила:
+	Keep invisible searchable text layer	Сохранить невидимый текстовый слой для поиска
+	Markdown format	Формат Markdown
+	Match writer	Под почерк автора
+	Maximum Privacy	Максимум приватности
+	Move (pt):	Сдвиг (pt):
+	Move / Transform	Сдвинуть / преобразовать
+	No foreground ink layer was extracted	Слой чернил переднего плана не был извлечён
+	Off (preserve vectors)	Выкл. (сохранить векторы)
+	Offline Hybrid TrOCR + PP-OCRv6	Офлайн-гибрид TrOCR + PP-OCRv6
+	PP-OCRv6 Only	Только PP-OCRv6
+	Plain text	Обычный текст
+	Polish & Export…	Отполировать и экспортировать…
+	Recolor:	Перекрасить:
+	Remove bookmarks	Удалить закладки
+	Replacement text (leave blank to erase)	Текст замены (оставьте пустым для стирания)
+	Review suspects	Проверить сомнительные слова
+	Rotate°:	Поворот°:
+	Save Clean Polished PDF	Сохранить очищенный PDF
+	Save Markdown	Сохранить Markdown
+	Save Text	Сохранить текст
+	Scale %:	Масштаб %:
+	Select:	Выделение:
+	Signed documents cannot be polished in place without invalidating signatures.	Подписанные документы нельзя очистить без нарушения цифровых подписей.
+	Standard Clean	Стандартная очистка
+	Strip embedded JPEG / JP2 EXIF, IPTC & comments	Удалить EXIF, IPTC и комментарии из встроенных изображений JPEG / JP2
+	Suppress ruled notebook and form lines	Подавлять линии тетрадей и бланков
+	Thicken	Утолщить
+	Uniform Clean 300 DPI	Единая чистая 300 DPI
+	Uniform page flatten	Единое сведение страниц
+	Use hybrid TrOCR cursive fusion	Использовать гибридное слияние TrOCR для прописи
+	Vectorize	Векторизовать
+	Verification found remaining traces	Проверка обнаружила оставшиеся следы
+	Width (pt):	Толщина (pt):
